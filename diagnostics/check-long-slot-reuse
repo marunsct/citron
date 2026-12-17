@@ -36,9 +36,9 @@ extra.shift if extra.first == '--'
 ROOT = File.expand_path('..', __dir__)
 PROMPT = 'Write a long story about a lighthouse keeper who finds a message in a bottle. Use many short paragraphs.'
 
-# About two tokens a word; lines differ by seed so conversations differ early.
+# About 21 tokens a line (measured); lines differ by seed so conversations differ early.
 def notes(seed, n)
-  Array.new(n/19) { |i| "Log #{seed}-#{i}: the tide ran #{%w[high low calm rough][(i+seed)%4]} at #{(i*seed)%24}:00.\n" }.join
+  Array.new(n/21) { |i| "Log #{seed}-#{i}: the tide ran #{%w[high low calm rough][(i+seed)%4]} at #{(i*seed)%24}:00.\n" }.join
 end
 
 def chat(port, content, key)
@@ -55,7 +55,7 @@ end
 
 log = File.join(Dir.tmpdir, 'citron-long-slots.log')
 pid = Process.spawn({'CITRON_SLOT_TRACE' => '1'}, File.join(ROOT, 'bin/citron'), '--listen', "127.0.0.1:#{port}", '--model', model,
-                    '--gpu', gpu, '--parallel', parallel.to_s, *extra, out: log, err: log)
+                    '--gpu', gpu, '--parallel', parallel.to_s, '--context-size', (parallel*81_920).to_s, *extra, out: log, err: log)
 puts "# server log #{log}"
 begin
   600.times do
