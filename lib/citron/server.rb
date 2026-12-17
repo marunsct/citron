@@ -372,8 +372,9 @@ module Citron
           replicas.fetch(plan.move_from).release(plan.slot, plan.key, plan.size) if plan&.move_from
           # Prefill progress is written by the requesting thread, like tokens.
           report = timings.on_progress
-          # Timings are read where they change, on the GPU thread.
-          deliver = ->(field, value, now) { field.equal?(PROGRESS) ? report.call(value) : emit.call(field, value, now) }
+          # Timings are read where they change, on the GPU thread. Progress
+          # events carry no timings, so now is optional.
+          deliver = ->(field, value, now = nil) { field.equal?(PROGRESS) ? report.call(value) : emit.call(field, value, now) }
           work = lambda do |pause, out|
             timings.on_progress = report && ->(fields) { out.call(PROGRESS, fields) }
             reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key,
