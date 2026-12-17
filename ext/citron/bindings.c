@@ -104,6 +104,17 @@ static VALUE buffer_write(VALUE self, VALUE offset, VALUE length, VALUE input) {
     return input;
 }
 
+// Copy into an existing string, so that a recycled one is reused rather
+// than a fresh allocation faulted in page by page.
+static VALUE buffer_read_into(VALUE self, VALUE offset, VALUE output) {
+    Check_Type(output, T_STRING);
+    long n = RSTRING_LEN(output);
+    const void *src = address(self, NUM2SIZET(offset), n, 0);
+    rb_str_modify(output);
+    memcpy(RSTRING_PTR(output), src, n);
+    return output;
+}
+
 // Both Metal's shared arena and Vulkan's mapped staging buffer are CPU accessible.
 void citron_transfer_file(int fd, int64_t pos, char *p, size_t left, int restore) {
     if (pos < 0 || left > (size_t)(INT64_MAX - pos))
@@ -130,6 +141,7 @@ void Init_citron_native(void) {
     rb_define_method(buffer_class, "+", buffer_add, 1);
     rb_define_method(buffer_class, "[]", buffer_read, 2);
     rb_define_method(buffer_class, "[]=", buffer_write, 3);
+    rb_define_method(buffer_class, "read_into", buffer_read_into, 2);
     citron_init_compute(citron);
     citron_init_weights(citron);
     citron_init_vocab(citron);

@@ -777,6 +777,40 @@ int citron_swap_regions(Compute *c, const uint64_t *triples, uint32_t count, uin
     return rc;
 }
 
+// Zero recurrent state ranges of the live slot on the device. A new
+// sequence starts from zeros; this avoids writing zeros into host staging
+// and copying them up. Each pair is (offset, bytes) in the resident arena.
+int citron_zero_regions(Compute *c, const uint64_t *pairs, uint32_t count) {
+    if (!count) return VK_SUCCESS;
+    if (!c->local_buffer) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t a = pairs[2*i], n = pairs[2*i+1];
+        if (((a | n) & 3) || !n || a > c->bytes || n > c->bytes - a) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkCommandBuffer cmd;
+    VkCommandBufferAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkResult rc = vkAllocateCommandBuffers(c->device, &alloc, &cmd);
+    if (rc != VK_SUCCESS) return rc;
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    rc = vkBeginCommandBuffer(cmd, &begin);
+    if (rc == VK_SUCCESS) {
+        memory_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (uint32_t i = 0; i < count; ++i)
+            vkCmdFillBuffer(cmd, c->local_buffer, pairs[2*i], pairs[2*i+1], 0);
+        memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        rc = vkEndCommandBuffer(cmd);
+    }
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+    if (rc == VK_SUCCESS) rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
+    if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(c->queue);
+    vkFreeCommandBuffers(c->device, c->commands, 1, &cmd);
+    return rc;
+}
+
 // Submit complete device-side schedules in order, with a single host wait for
 // the result. A speculative round can restore, checkpoint and verify here.
 static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n) {

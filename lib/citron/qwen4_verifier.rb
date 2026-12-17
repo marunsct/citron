@@ -331,26 +331,45 @@ module Citron
       Profile.time('state/kv transfer') { @active.each { |g,ctx,_| pos = g.transfer_kv(ctx,tokens,kv,stored_tokens,pos) } }
     end
 
-    def snapshot
+    # into: the states of an earlier snapshot that nothing uses any more;
+    # their strings are filled again instead of allocating new ones.
+    def snapshot(into: nil)
       if @deferred_restore
         Compute.check(Compute.run_chain(@chain,@active.size-1,@deferred_restore))
         @deferred_restore = nil
       end
       Profile.time('state/save gpu') { Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::SAVE_STATE)) }
-      states = Profile.time('state/read host') { @active[0...-1].flat_map { |g,_,arena| Compute.read_state(arena,g.zero) } }
+      states = Profile.time('state/read host') do
+        first = 0
+        @active[0...-1].flat_map do |g,_,arena|
+          reuse = into&.[](first,g.zero.size)
+          first += g.zero.size
+          Compute.read_state(arena,g.zero,reuse)
+        end
+      end
       [states,@embedding.checkpoint]
     end
 
     def rewind(position, snapshot)
       raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
       states, history = snapshot
-      reader = states&.each
-      Profile.time('state/write host') do
-        @active[0...-1].each do |g,_,arena|
-          Compute.write_state(arena,g.zero,reader && Array.new(g.zero.size) { reader.next })
+      if states
+        reader = states.each
+        Profile.time('state/write host') do
+          @active[0...-1].each do |g,_,arena|
+            Compute.write_state(arena,g.zero,Array.new(g.zero.size) { reader.next })
+          end
+        end
+        Profile.time('state/load gpu') { Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE)) }
+      else
+        # A new sequence: fill the live state with zeros on the device.
+        Profile.time('state/zero gpu') do
+          @zero_ranges ||= @active[0...-1].map { |g,_,_| Compute.pack_ranges(g.zero) }
+          @active[0...-1].each_with_index do |(g,ctx,_),i|
+            Compute.zero_regions(ctx,@zero_ranges[i],g.zero.size) unless g.zero.empty?
+          end
         end
       end
-      Profile.time('state/load gpu') { Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE)) }
       @tokens.slice!(position..)
       @position = position
       # Restoring a parked session replaces the history, which may be longer.

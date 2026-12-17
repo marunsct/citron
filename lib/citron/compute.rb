@@ -23,9 +23,22 @@ module Citron
       end
     end
 
-    def self.read_state(arena, ranges)
-      ranges.map { |offset,words| arena[offset*4,words*4] }
+    # into: strings to reuse, one per range, as a previous read_state
+    # returned them. Copying into memory that is already faulted in is
+    # several times faster than filling fresh allocations.
+    def self.read_state(arena, ranges, into = nil)
+      ranges.each_with_index.map do |(offset,words),i|
+        buffer = into&.[](i)
+        if buffer && buffer.bytesize == words*4 && !buffer.frozen?
+          arena.read_into(offset*4,buffer)
+        else
+          arena[offset*4,words*4]
+        end
+      end
     end
+
+    # (offset, bytes) pairs packed for Compute.zero_regions.
+    def self.pack_ranges(ranges) = ranges.flat_map { |offset,words| [offset*4,words*4] }.pack('Q*')
 
     def self.write_state(arena, ranges, data)
       ranges.each_with_index do |(offset,words),i|
@@ -56,6 +69,7 @@ module Citron
       end
 
       def [](offset, length) = pointer(offset,length)[0,length]
+      def read_into(offset, string) = pointer(offset,string.bytesize).read_into(0,string)
 
       def []=(offset, length, value)
         pointer(offset,length)[0,length] = value

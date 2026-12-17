@@ -15,7 +15,7 @@ class SlotsTest < Minitest::Test
     def position = tokens.size
     def state_bytes = 16
     def kv_bytes(n) = 8*n
-    def snapshot = position
+    def snapshot(into: nil) = position
     def slot_tokens(region) = @regions[region][0]
     def swap_slot(region)
       @swaps << region
