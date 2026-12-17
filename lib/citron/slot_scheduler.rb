@@ -142,9 +142,16 @@ module Citron
         warn format('citron step: %d rows, %.1f ms', group.size, Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)-started)
       end
       group.each { |member| member.step = nil }
-      others = @mutex.synchronize { !@active.empty? || (!@waiting.empty? && @active.size + group.size < @slots) }
+      others, newcomer = @mutex.synchronize do
+        # Admit now, ahead of the group, rather than behind it in next_job.
+        admit(@slots - group.size)
+        [!@active.empty?, @active.any? { |other| !other.fiber }]
+      end
       @rounds = others ? @rounds + 1 : 0
-      front = @rounds < @quantum
+      # A request that has not started yet runs its first turn before the
+      # next step, so that it joins the batch as soon as it can instead of
+      # trailing it by a quantum (and later stepping alone).
+      front = !newcomer && @rounds < @quantum
       @rounds = 0 unless front
       # Resume in reverse so that unshift keeps the group's order.
       Profile.time('step resumes') { group.reverse_each { |member| resume(member, front: front) } }
@@ -163,7 +170,9 @@ module Citron
       end
     end
 
-    def admit
+    # slots: how many slots @active may fill; run_step passes fewer while
+    # the group it is stepping is out of @active.
+    def admit(slots = @slots)
       @waiting.reject! do |job|
         next false unless job.cancelled
         job.events << [:error, Cancelled.new('request cancelled')]
@@ -171,7 +180,7 @@ module Citron
       end
       # @active omits the request currently on the GPU, which is never the
       # case here: admit runs only between turns.
-      while (job = @waiting.first) && @active.size < @slots
+      while (job = @waiting.first) && @active.size < slots
         break unless @active.all? { |other| other.configuration == job.configuration }
         @active << @waiting.shift
       end

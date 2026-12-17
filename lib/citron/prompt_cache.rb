@@ -67,6 +67,10 @@ module Citron
   class PromptCache
     SPACING = 8192
     MAX_CHECKPOINTS = 32
+    # A checkpoint at the end of a prompt costs about as much as prefilling
+    # a few dozen tokens (it reads every recurrent state back to the host).
+    # Closer than this to the previous one, rolling back recomputes less.
+    MIN_TAIL = 64
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     Idle = Struct.new(:key, :checkpoints, :draft)
     # CITRON_SLOT_TRACE=1 logs the cost of every slot switch.
@@ -276,7 +280,9 @@ module Citron
             end
           end
         end
-        Profile.time('turn/checkpoint') { checkpoint(stop) }
+        if limit.zero? || stop % SPACING == 0 || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
+          Profile.time('turn/checkpoint') { checkpoint(stop) }
+        end
         yield_gpu.call if @target.position < boundary
       end
       if limit.zero?

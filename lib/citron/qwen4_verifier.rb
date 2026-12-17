@@ -328,7 +328,7 @@ module Citron
 
     def transfer_kv(tokens, kv, stored_tokens = nil)
       pos = 0
-      @active.each { |g,ctx,_| pos = g.transfer_kv(ctx,tokens,kv,stored_tokens,pos) }
+      Profile.time('state/kv transfer') { @active.each { |g,ctx,_| pos = g.transfer_kv(ctx,tokens,kv,stored_tokens,pos) } }
     end
 
     def snapshot
@@ -336,8 +336,8 @@ module Citron
         Compute.check(Compute.run_chain(@chain,@active.size-1,@deferred_restore))
         @deferred_restore = nil
       end
-      Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::SAVE_STATE))
-      states = @active[0...-1].flat_map { |g,_,arena| Compute.read_state(arena,g.zero) }
+      Profile.time('state/save gpu') { Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::SAVE_STATE)) }
+      states = Profile.time('state/read host') { @active[0...-1].flat_map { |g,_,arena| Compute.read_state(arena,g.zero) } }
       [states,@embedding.checkpoint]
     end
 
@@ -345,10 +345,12 @@ module Citron
       raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
       states, history = snapshot
       reader = states&.each
-      @active[0...-1].each do |g,_,arena|
-        Compute.write_state(arena,g.zero,reader && Array.new(g.zero.size) { reader.next })
+      Profile.time('state/write host') do
+        @active[0...-1].each do |g,_,arena|
+          Compute.write_state(arena,g.zero,reader && Array.new(g.zero.size) { reader.next })
+        end
       end
-      Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE))
+      Profile.time('state/load gpu') { Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE)) }
       @tokens.slice!(position..)
       @position = position
       # Restoring a parked session replaces the history, which may be longer.
@@ -418,30 +420,32 @@ module Citron
       raise ArgumentError, 'batched decode does not support langfix yet' if contexts.any?(&:langfix_phase)
       raise RangeError, 'input exceeds context' if contexts.any? { |c| c.position >= @capacity }
       unless @batch_regions == regions
-        @active.each { |g,_,arena| g.write_batch_rows(arena,regions) }
+        Profile.time('step/host regions') { @active.each { |g,_,arena| g.write_batch_rows(arena,regions) } }
         @batch_regions = regions
       end
       histories = contexts.map { |c| c.history || @fresh_history }
-      histories = @embedding.write_batch_inputs(@active,ids,histories)
+      histories = Profile.time('step/host inputs') { @embedding.write_batch_inputs(@active,ids,histories) }
       positions = contexts.map(&:position).pack('L<*')
       @active.each { |g,_,arena| arena[g.position*4,positions.bytesize] = positions }
       contexts.each { |c| raise 'rotary positions out of step' unless c.rope.size == c.position }
-      Qwen4Embedding.write_rope(@active,contexts.zip(ids).map { |c,id| c.rope.append([id]) }.join)
+      Profile.time('step/host rope') { Qwen4Embedding.write_rope(@active,contexts.zip(ids).map { |c,id| c.rope.append([id]) }.join) }
       if @penalty_history
         settings = samplings.map { |s| s ? [s.presence_penalty, s.repetition_penalty] : @penalty_settings }
         graph,_,arena = @active.last
-        penalties = graph.write_penalty_rows(arena,contexts.map(&:penalty_history),ids,settings)
+        penalties = Profile.time('step/host penalties') { graph.write_penalty_rows(arena,contexts.map(&:penalty_history),ids,settings) }
       end
       Profile.time("step/rows #{rows.size}/gpu") { run(Qwen4PromptGraph::BATCH_MODES.fetch(rows.size),true) }
-      contexts.each_with_index do |c,i|
-        c.tokens&.push(ids[i])
-        c.position += 1
-        c.history = histories[i]
-        c.penalty_history = penalties[i] if penalties
-        if regions[i].zero?
-          @position = c.position
-          @penalty_history = c.penalty_history
-          @embedding.restore(c.history)
+      Profile.time('step/host after') do
+        contexts.each_with_index do |c,i|
+          c.tokens&.push(ids[i])
+          c.position += 1
+          c.history = histories[i]
+          c.penalty_history = penalties[i] if penalties
+          if regions[i].zero?
+            @position = c.position
+            @penalty_history = c.penalty_history
+            @embedding.restore(c.history)
+          end
         end
       end
       graph,_,arena = @active.last
