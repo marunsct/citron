@@ -68,6 +68,9 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'slot-quantum must be positive' unless v.positive?
     server_options[:quantum] = v
   end
+  opts.on('--[no-]batch-decode', 'With --parallel, decode the requests in different slots in one batched GPU step (default on; off with --draft or --langfix)') do |v|
+    server_options[:batch_decode] = v
+  end
   opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
     server_options[:cache_storage] = v.to_sym
   end

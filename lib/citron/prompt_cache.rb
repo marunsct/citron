@@ -72,11 +72,16 @@ module Citron
     TRACE = ENV['CITRON_SLOT_TRACE'] == '1'
     attr_reader :cached_tokens, :slots
 
+    # batched: decoding requests in different slots share one step of the
+    # GPU (Qwen4Verifier#step_batch) when they run under a SlotScheduler.
+    # DFlash2 and langfix requests always decode alone.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   storage: :ram, images: nil, slots: 1)
+                   storage: :ram, images: nil, slots: 1, batched: true)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       @slots = slots
+      @batched = batched && slots > 1 && !draft && !langfix && !ENV.key?('CITRON_SPLIT_FFN')
+      @pending = []
       reset_slots
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
@@ -287,7 +292,18 @@ module Citron
         emit.call(id)
         yield_gpu.call if ((emitted += 1) % quantum).zero?
       end
-      if @drafter
+      if @batched && pause
+        # Each step waits at a pause for the decoding requests in other
+        # slots; the scheduler then runs all their steps at once (#flush)
+        # and keeps turns fair itself, so there is no quantum here.
+        limit.times do |i|
+          break if Vocab.eog?(@vocab,token)
+          emit.call(token)
+          sampling = sampling.after_token(token)
+          break unless i+1 < limit
+          token = sampling.sample(batched_step(slot,token,sampling,graphs,pause),rng)
+        end
+      elsif @drafter
         @drafter.inject(boundary,1,defer:true)
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
@@ -312,12 +328,59 @@ module Citron
       @busy[slot] = false if slot && @lifetime.equal?(graphs)
     end
 
+    # Run every waiting decode step: up to 8 rows share one batched step;
+    # a row left alone steps its slot by itself. Called by the scheduler on
+    # the GPU thread, outside every request, before it resumes them.
+    def call
+      rows, @pending = @pending, []
+      stale, rows = rows.partition { |row| !row.graphs.equal?(@lifetime) }
+      stale.each { |row| row.error = Stale.new('GPU state was reset by another request') }
+      widths = @target ? @target.batch_widths : []
+      rows.each_slice(8) do |group|
+        group.each_slice(widths.include?(group.size) ? group.size : 1) do |chunk|
+          if chunk.size == 1
+            row = chunk.first
+            activate(row.slot)
+            @target.sampling = row.sampling
+            row.result = @target.step(row.token)
+          else
+            results = @target.step_batch(chunk.map { |r| [@region[r.slot], r.token, r.sampling] })
+            chunk.zip(results) { |r,result| r.result = result }
+          end
+        end
+      end
+    rescue StandardError => e
+      # A failed dispatch may already have changed part of the device state.
+      release_graph
+      rows.each { |row| row.error ||= e unless row.result }
+      rows.each { |row| row.error = Stale.new('GPU state was reset by another request') if row.result }
+    end
+
+    # True while a decode step waits for #call.
+    def pending? = !@pending.empty?
+
     # Raised at a pause point when the client has gone away.
     class Cancelled < StandardError; end
     # Raised at a pause point when another request's failure released the graphs.
     class Stale < StandardError; end
 
     private
+
+    Row = Struct.new(:slot, :token, :sampling, :graphs, :result, :error)
+
+    # Queue this slot's next decode step and wait at a pause for #call.
+    def batched_step(slot, token, sampling, graphs, pause)
+      row = Row.new(slot, token, sampling, graphs)
+      @pending << row
+      begin
+        pause.call(self)
+      ensure
+        # Cancelled before the step ran: drop it.
+        @pending.delete(row)
+      end
+      raise row.error if row.error
+      row.result or raise Stale, 'decode step did not run'
+    end
 
     # Record the graphs once. They return the most candidates any request can
     # use and always apply the penalty step, so that top_k, greedy decoding and
@@ -333,7 +396,7 @@ module Citron
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:Sampling::MAX_TOP_K,penalties:true,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime,prompt_tokens:prompt_tokens,slots:@slots) do |target|
+                         lifetime:@lifetime,prompt_tokens:prompt_tokens,slots:@slots,batched:@batched) do |target|
         @target = target
         target.images = @images if @images
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
