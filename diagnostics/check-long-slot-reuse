@@ -1,0 +1,83 @@
+#!/usr/bin/env ruby
+# Does a long conversation decode the same text whatever its slot held
+# before? Starts one server (any branch: it only uses the HTTP API) with
+# --parallel P, then serves one ~N-token conversation X under fresh keys:
+#
+#   1. on a fresh server (its slot never held anything);
+#   2. after P other conversations, longer than X, took every slot, so X's
+#      slot holds rows of a longer conversation past X's end;
+#   3. again, after P conversations shorter than X took every slot.
+#
+# Every run of X must give the same text as run 1 (greedy, reasoning off).
+# Prints each run's decode rate too: a slot-dependent kernel path shows as
+# a different rate. CITRON_SLOT_TRACE=1 logs slot switches to the log.
+#
+#   diagnostics/check-long-slot-reuse [--gpu N] [--parallel P] [--tokens N] MODEL.gguf [-- server options]
+require 'json'
+require 'net/http'
+require 'optparse'
+require 'tmpdir'
+
+gpu = '1'
+parallel = 4
+tokens = 63_000
+port = 8097
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf [-- server options]"
+  opts.on('--gpu N', "Vulkan GPU index (default #{gpu})") { |v| gpu = v }
+  opts.on('--parallel P', Integer, "Slots (default #{parallel})") { |v| parallel = v }
+  opts.on('--tokens N', Integer, "About how long X is (default #{tokens})") { |v| tokens = v }
+  opts.on('--port P', Integer, "Server port (default #{port})") { |v| port = v }
+end
+args = parser.parse!
+abort parser.to_s if args.empty?
+model, *extra = args
+extra.shift if extra.first == '--'
+ROOT = File.expand_path('..', __dir__)
+PROMPT = 'Write a long story about a lighthouse keeper who finds a message in a bottle. Use many short paragraphs.'
+
+# About two tokens a word; lines differ by seed so conversations differ early.
+def notes(seed, n)
+  Array.new(n/19) { |i| "Log #{seed}-#{i}: the tide ran #{%w[high low calm rough][(i+seed)%4]} at #{(i*seed)%24}:00.\n" }.join
+end
+
+def chat(port, content, key)
+  body = {messages: [{role: 'user', content: content}], max_tokens: 128, temperature: 0, reasoning_effort: 'off',
+          cache_prompt: true, prompt_cache_key: key}
+  Net::HTTP.start('127.0.0.1', port, read_timeout: 3600) do |http|
+    res = http.post('/v1/chat/completions', JSON.generate(body), 'Content-Type' => 'application/json')
+    raise "HTTP #{res.code}: #{res.body}" unless res.is_a?(Net::HTTPSuccess)
+    data = JSON.parse(res.body)
+    {text: data.dig('choices', 0, 'message', 'content').to_s, rate: data.dig('timings', 'predicted_per_second').to_f,
+     prompt: data.dig('usage', 'prompt_tokens'), cached: data.dig('usage', 'prompt_tokens_details', 'cached_tokens').to_i}
+  end
+end
+
+log = File.join(Dir.tmpdir, 'citron-long-slots.log')
+pid = Process.spawn({'CITRON_SLOT_TRACE' => '1'}, File.join(ROOT, 'bin/citron'), '--listen', "127.0.0.1:#{port}", '--model', model,
+                    '--gpu', gpu, '--parallel', parallel.to_s, *extra, out: log, err: log)
+puts "# server log #{log}"
+begin
+  600.times do
+    raise 'server exited' if Process.waitpid(pid, Process::WNOHANG)
+    break if (Net::HTTP.get(URI("http://127.0.0.1:#{port}/health")) rescue nil)
+    sleep 1
+  end
+  x = "#{notes(1, tokens)}#{PROMPT}"
+  report = lambda do |label, r, ref|
+    puts format('%-28s %6d prompt tokens, %6d cached, %6.1f tok/s; %s', label, r[:prompt], r[:cached], r[:rate],
+                ref.nil? ? 'reference' : r[:text] == ref[:text] ? 'same text' : 'TEXT DIFFERS')
+  end
+  # The first request records the graphs; keep X out of that.
+  chat(port, PROMPT, 'warm')
+  ref = chat(port, x, 'x0')
+  report.('X on a fresh server', ref, nil)
+  parallel.times { |i| report.("longer filler #{i}", chat(port, "#{notes(10+i, tokens+1500)}#{PROMPT}", "long#{i}"), nil) }
+  report.('X after longer fillers', chat(port, x, 'x1'), ref)
+  report.('X again', chat(port, x, 'x2'), ref)
+  parallel.times { |i| report.("shorter filler #{i}", chat(port, "#{notes(20+i, 2000)}#{PROMPT}", "short#{i}"), nil) }
+  report.('X after shorter fillers', chat(port, x, 'x3'), ref)
+ensure
+  Process.kill('TERM', pid) rescue nil
+  Process.wait(pid) rescue nil
+end
