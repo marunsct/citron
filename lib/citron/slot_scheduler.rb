@@ -1,4 +1,5 @@
 require_relative 'prompt_cache'
+require_relative 'profile'
 
 module Citron
   # Runs requests on one GPU thread, each in its own fiber, so that several
@@ -98,14 +99,14 @@ module Citron
         end
         unless job.fiber
           begin
-            job.prepare&.call
+            Profile.time('prepare') { job.prepare&.call }
           rescue Exception => e
             job.events << [:error, e]
             next
           end
           job.fiber = start(job)
         end
-        resume(job)
+        Profile.time('turn') { resume(job) }
       end
     end
 
@@ -136,7 +137,7 @@ module Citron
         [job, *others]
       end
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) if PromptCache::TRACE
-      step.call
+      Profile.time('step') { step.call }
       if PromptCache::TRACE
         warn format('citron step: %d rows, %.1f ms', group.size, Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)-started)
       end
@@ -146,7 +147,7 @@ module Citron
       front = @rounds < @quantum
       @rounds = 0 unless front
       # Resume in reverse so that unshift keeps the group's order.
-      group.reverse_each { |member| resume(member, front: front) }
+      Profile.time('step resumes') { group.reverse_each { |member| resume(member, front: front) } }
     end
 
     # Take the next request in turn, admitting waiting ones into free slots.
@@ -156,6 +157,7 @@ module Citron
           admit
           return @active.shift unless @active.empty?
           return nil if @closed
+          Profile.report if @waiting.empty?
           @ready.wait(@mutex)
         end
       end

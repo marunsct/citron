@@ -1,5 +1,6 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'slot_rows'
+require_relative 'profile'
 
 module Citron
   # All widths share a single set of weights, KV caches and recurrent state.
@@ -431,7 +432,7 @@ module Citron
         graph,_,arena = @active.last
         penalties = graph.write_penalty_rows(arena,contexts.map(&:penalty_history),ids,settings)
       end
-      run(Qwen4PromptGraph::BATCH_MODES.fetch(rows.size),true)
+      Profile.time("step/rows #{rows.size}/gpu") { run(Qwen4PromptGraph::BATCH_MODES.fetch(rows.size),true) }
       contexts.each_with_index do |c,i|
         c.tokens&.push(ids[i])
         c.position += 1
@@ -455,7 +456,7 @@ module Citron
       widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
       widths.each do |width,mode|
         while offset+width <= ids.size
-          forward(ids.slice(offset,width),mode,false)
+          Profile.time("turn/prefill/width #{width}") { forward(ids.slice(offset,width),mode,false) }
           yield(@position-width,width) if block_given?
           offset += width
         end

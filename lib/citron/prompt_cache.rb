@@ -1,5 +1,6 @@
 require 'tmpdir'
 require_relative 'generation'
+require_relative 'profile'
 
 module Citron
   # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
@@ -230,7 +231,7 @@ module Citron
       bind(ids.size-1)
       graphs = @lifetime
       slot = acquire(key,ids,reuse)
-      activate(slot)
+      Profile.time('turn/activate') { activate(slot) }
       @target.sampling = sampling
       yield_gpu = lambda do
         next unless pause
@@ -242,12 +243,14 @@ module Citron
         @target.sampling = sampling
       end
       boundary = ids.size - 1
-      position = select_session(key,ids,boundary,reuse)
-      unless position == @target.position
-        target_state, draft_state = saved_state(@checkpoints[position])
-        @target.rewind(position,target_state)
-        @drafter&.rewind(draft_state)
-        self.checkpoints = @checkpoints.reject { |n,_| n > position }
+      position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse) }
+      Profile.time('turn/rewind') do
+        unless position == @target.position
+          target_state, draft_state = saved_state(@checkpoints[position])
+          @target.rewind(position,target_state)
+          @drafter&.rewind(draft_state)
+          self.checkpoints = @checkpoints.reject { |n,_| n > position }
+        end
       end
       trim_parked(@session_limit-1, @checkpoints.size*state_bytes)
       @key = key
@@ -262,16 +265,18 @@ module Citron
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
         end
-        @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
-          timings&.advance_prompt(n)
-          next unless @drafter
-          offset = [stop-2048-first,0].max
-          retained = [n-2048,0].max
-          (offset...n).step(32) do |i|
-            @drafter.inject(first+i,[32,n-i].min,source_row:i-retained)
+        Profile.time('turn/prefill') do
+          @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
+            timings&.advance_prompt(n)
+            next unless @drafter
+            offset = [stop-2048-first,0].max
+            retained = [n-2048,0].max
+            (offset...n).step(32) do |i|
+              @drafter.inject(first+i,[32,n-i].min,source_row:i-retained)
+            end
           end
         end
-        checkpoint(stop)
+        Profile.time('turn/checkpoint') { checkpoint(stop) }
         yield_gpu.call if @target.position < boundary
       end
       if limit.zero?
@@ -283,7 +288,7 @@ module Citron
       # request answers within one turn of arriving.
       rng = Random.new(seed)
       @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
-      row = @target.step(ids.last)
+      row = Profile.time('turn/first token') { @target.step(ids.last) }
       token = sampling.sample(row,rng)
       timings&.finish_prompt
       emitted = 0
@@ -298,10 +303,11 @@ module Citron
         # and keeps turns fair itself, so there is no quantum here.
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)
-          emit.call(token)
+          Profile.time('step resumes/emit') { emit.call(token) }
           sampling = sampling.after_token(token)
           break unless i+1 < limit
-          token = sampling.sample(batched_step(slot,token,sampling,graphs,pause),rng)
+          row = batched_step(slot,token,sampling,graphs,pause)
+          token = Profile.time('step resumes/sample') { sampling.sample(row,rng) }
         end
       elsif @drafter
         @drafter.inject(boundary,1,defer:true)
@@ -340,12 +346,16 @@ module Citron
         group.each_slice(widths.include?(group.size) ? group.size : 1) do |chunk|
           if chunk.size == 1
             row = chunk.first
-            activate(row.slot)
-            @target.sampling = row.sampling
-            row.result = @target.step(row.token)
+            Profile.time('step/alone') do
+              activate(row.slot)
+              @target.sampling = row.sampling
+              row.result = @target.step(row.token)
+            end
           else
-            results = @target.step_batch(chunk.map { |r| [@region[r.slot], r.token, r.sampling] })
-            chunk.zip(results) { |r,result| r.result = result }
+            Profile.time("step/rows #{chunk.size}") do
+              results = @target.step_batch(chunk.map { |r| [@region[r.slot], r.token, r.sampling] })
+              chunk.zip(results) { |r,result| r.result = result }
+            end
           end
         end
       end

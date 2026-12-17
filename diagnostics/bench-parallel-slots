@@ -24,6 +24,8 @@ shorts = 3
 concurrent = 4
 decode = 128
 decode_only = false
+details = false
+prompt = 'Count slowly from one upward, one number per line.'
 OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options]"
   opts.on('--url URL', "Server (default #{url})") { |v| url = v }
@@ -32,6 +34,8 @@ OptionParser.new do |opts|
   opts.on('--concurrent N', Integer, "Concurrent decode requests (default #{concurrent})") { |v| concurrent = v }
   opts.on('--decode N', Integer, "Tokens per decode request (default #{decode})") { |v| decode = v }
   opts.on('--decode-only', 'Run only the concurrent decode section') { decode_only = true }
+  opts.on('--prompt TEXT', "Concurrent decode prompt (default: #{prompt})") { |v| prompt = v }
+  opts.on('--details', 'Print each concurrent request\'s server timings') { details = true }
 end.parse!
 
 URI_BASE = URI(url)
@@ -114,7 +118,7 @@ end
 puts '## concurrent decode'
 start = CLOCK.call
 results = Array.new(concurrent) do |i|
-  Thread.new { chat("Request #{i}. Count slowly from one upward, one number per line.", max_tokens: decode, salt: i) }
+  Thread.new { chat("Request #{i}. #{prompt}", max_tokens: decode, salt: i) }
 end.map(&:value)
 wall = CLOCK.call - start
 tokens = results.sum { |r| r.dig(:usage,'completion_tokens').to_i }
@@ -122,4 +126,14 @@ puts "| requests | completion tokens | wall (s) | aggregate tok/s | slowest requ
 puts '| ---: | ---: | ---: | ---: | ---: |'
 puts format('| %d | %d | %.2f | %.2f | %.2f |', concurrent, tokens, wall, tokens / wall, results.map { |r| r[:total] }.max)
 puts
+if details
+  puts '| request | queue (ms) | prompt tokens | prompt (ms) | ttft (s) | tokens | decode (ms) | decode tok/s | total (s) |'
+  puts '| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'
+  results.each_with_index do |r,i|
+    t = r[:timings] || {}
+    puts format('| %d | %.0f | %d | %.1f | %.2f | %d | %.1f | %.1f | %.2f |', i, t['queue_ms'].to_f, t['prompt_n'].to_i, t['prompt_ms'].to_f,
+                r[:ttft], t['predicted_n'].to_i, t['predicted_ms'].to_f, t['predicted_per_second'].to_f, r[:total])
+  end
+  puts
+end
 puts "output digests: #{results.map { |r| Digest::SHA256.hexdigest(r[:text])[0,12] }.join(' ')}"
