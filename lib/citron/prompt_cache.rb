@@ -492,7 +492,8 @@ module Citron
     def draft_decode(slot, token, limit, sampling, rng, seed, graphs, pause, emit_solo, emit, timings = nil)
       @decoding[slot] = true
       draft_rng = Random.new(seed ^ 0x85ebca6b)
-      adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
+      # Sampled requests may only stop on what precedes each proposal.
+      adaptive = DFlash2::AdaptiveWindow.new(causal: !sampling.greedy_throughout?)
       stop = @batched && pause ? -> { crowded? } : nil
       emitted = 0
       anchor, shown = token, false

@@ -11,11 +11,35 @@ module Citron
       RELATIVE_COST = [1.0,1.20,1.25,1.31,1.52,1.72,1.75,1.69].freeze
       attr_reader :shortened, :lengthened
 
-      def initialize
+      # causal: for sampled requests. The number of proposals verified may
+      # then depend only on what precedes each one, or the kept tokens
+      # would no longer follow the drafter's distribution: stop at the first
+      # proposal that lowers the estimated rate instead of taking the best
+      # prefix overall.
+      def initialize(causal: false)
+        @causal = causal
         @hits = Array.new(8,0.0)
         @seen = Array.new(8,0.0)
         @cost = Array.new(8)
         @rounds = @shortened = @lengthened = 0
+        @empty = @rest = 0
+        @pause = REST
+      end
+
+      # After this many rounds in a row whose best choice was to verify no
+      # proposal, the drafter is not paying for itself: decode REST tokens
+      # without it, then try again, resting twice as long each time up to
+      # MAX_REST until a round proposes something.
+      EMPTY_ROUNDS = 4
+      REST = 16
+      MAX_REST = 128
+
+      # True while the next token should be decoded without drafting; each
+      # call counts one such token.
+      def rest?
+        return false if @rest.zero?
+        @rest -= 1
+        true
       end
 
       def choose(confidences,cutoff)
@@ -30,7 +54,19 @@ module Citron
             expected += survival
             rates << expected / cost(i+1)
           end
-          count = rates.each_index.max_by { |i| rates[i] }
+          count = if @causal
+                    (0...confidences.size).find { |i| rates[i+1] < rates[i] } || confidences.size
+                  else
+                    rates.each_index.max_by { |i| rates[i] }
+                  end
+        end
+        if count.zero? && @rounds >= 12
+          if (@empty += 1) >= EMPTY_ROUNDS
+            @rest, @empty = @pause, 0
+            @pause = [2*@pause,MAX_REST].min
+          end
+        elsif count.positive?
+          @empty, @pause = 0, REST
         end
         @shortened += 1 if count < baseline
         @lengthened += 1 if count > baseline
@@ -84,7 +120,7 @@ module Citron
         end
         sampling = sampling.after_token(anchor)
         pos = v.position
-        if pos+width>capacity
+        if pos+width>capacity || adaptive&.rest?
           handle.flush_injection
           anchor = sampling.sample(v.step(anchor),rng)
           handle.inject(pos,1)
@@ -93,7 +129,8 @@ module Citron
         end
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         round_start = t if adaptive
-        proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive)
+        history = v.penalty_history if sampling.penalties? && v.respond_to?(:penalty_history)
+        proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive,history:history)
         elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         block = [anchor]+proposals.map(&:first)
@@ -115,21 +152,30 @@ module Citron
       [rounds,emitted,proposed,accepted,elapsed,nil]
     end
 
-    def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil)
+    # history: the committed tokens before the anchor that the target's
+    # penalties look at (nil without penalties). The drafter then proposes
+    # from the distribution the target will judge with: the same penalties
+    # on the recent tokens, then the request's top-k, top-p and min-p.
+    # Verification is exact for any proposal distribution; a closer one is
+    # accepted more often.
+    def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil,history:nil)
       raw = handle.lattice(pos,anchor)
       predecessor = 0
       proposals = []
       confidences = [] if adaptive
+      recent = (history + [anchor]).last(Sampling::HISTORY) if history
       (width-1).times do |i|
         ids = raw.byteslice(i*1088,64).unpack('e16').map(&:to_i)
         logits = raw.byteslice(i*1088+64*(1+predecessor),64).unpack('e16')
+        logits = sampling.penalize(ids,logits,recent) if recent
         # Stop before drawing the next proposal, so all retained draws still
         # follow the q used by the rejection sampler. In greedy mode use the
-        # untempered distribution for the confidence test.
+        # untempered distribution for the confidence test, and in every
+        # mode the untruncated one.
         temp = sampling.temperature
-        q = Sampling.distribution(ids,logits,temp)
+        q = sampling.proposal(ids,logits)
         if adaptive || min_confidence.positive?
-          confidence = temp.zero? ? Sampling.distribution(ids,logits,1.0).values.max : q.values.max
+          confidence = Sampling.distribution(ids,logits,temp.zero? ? 1.0 : temp).values.max
           break if !adaptive && confidence < min_confidence
           confidences << confidence if adaptive
         end
@@ -137,6 +183,7 @@ module Citron
         predecessor = ids.index(id)
         proposals << [id,q]
         sampling = sampling.after_token(id)
+        recent = (recent + [id]).last(Sampling::HISTORY) if recent
       end
       adaptive ? proposals.first(adaptive.choose(confidences,min_confidence)) : proposals
     end
