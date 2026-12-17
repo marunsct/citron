@@ -1,0 +1,136 @@
+#!/usr/bin/env ruby
+# Served throughput of one server over two GPUs (--gpu A,B) against its
+# ceiling: two independent servers, one per GPU, driven at the same time.
+#
+#   1. separate: `--gpu A` and `--gpu B` on two ports. N concurrent decode
+#      requests, half sent to each, all at once.
+#   2. dual: one `--gpu A,B` server with the same N requests.
+#   3. cross-GPU: on the dual server, each prompt runs twice at once while
+#      it is otherwise idle, so one copy lands on each GPU. Greedy outputs
+#      must be identical: a conversation must not depend on which GPU ran it.
+#
+# Every server gets --parallel P and the extra options after --. Logs, with
+# CITRON_PROFILE=1 per-GPU breakdowns, go to the printed paths.
+#
+#   diagnostics/bench-dual-gpu --gpus A,B [--parallel P] [--decode N] [--port P] MODEL.gguf [-- extra server options]
+require 'digest'
+require 'json'
+require 'net/http'
+require 'optparse'
+require 'tmpdir'
+
+gpus = nil
+parallel = 4
+decode = 256
+port = 8095
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} --gpus A,B [options] MODEL.gguf [-- server options]"
+  opts.on('--gpus A,B', 'Two Vulkan GPU indexes, the faster-linked first') { |v| gpus = v.split(',').map { |s| Integer(s) } }
+  opts.on('--parallel P', Integer, "Slots per GPU (default #{parallel})") { |v| parallel = v }
+  opts.on('--decode N', Integer, "Tokens per request (default #{decode})") { |v| decode = v }
+  opts.on('--port P', Integer, "First server port (default #{port}; the second uses P+1)") { |v| port = v }
+end
+args = parser.parse!
+abort parser.to_s unless gpus&.size == 2 && !args.empty?
+model, *extra = args
+extra.shift if extra.first == '--'
+ROOT = File.expand_path('..', __dir__)
+PROMPT = 'Write a long story about a lighthouse keeper who finds a message in a bottle. Use many short paragraphs.'
+
+def start(port, gpu_list, parallel, extra, model, tag)
+  log = File.join(Dir.tmpdir, "citron-dual-#{tag}.log")
+  pid = Process.spawn({'CITRON_PROFILE' => '1'}, File.join(ROOT, 'bin/citron'), '--listen', "127.0.0.1:#{port}", '--model', model,
+                      '--gpu', gpu_list, '--parallel', parallel.to_s, *extra, out: log, err: log)
+  puts "# #{tag}: --gpu #{gpu_list}, log #{log}"
+  [pid, log]
+end
+
+def stop(pid)
+  Process.kill('TERM', pid)
+  Process.wait(pid)
+rescue Errno::ESRCH, Errno::ECHILD
+end
+
+# Ready when /health answers and every replica /props lists is ready.
+def wait_ready(port, pid)
+  1800.times do
+    raise 'server exited' if Process.waitpid(pid, Process::WNOHANG)
+    begin
+      props = JSON.parse(Net::HTTP.get(URI("http://127.0.0.1:#{port}/props")))
+      states = (props['replicas'] || [{'state' => 'ready'}]).map { |r| r['state'] }
+      raise "a replica failed: #{props['replicas']}" if states.include?('failed')
+      return if states.all?('ready')
+    rescue SystemCallError, IOError, JSON::ParserError
+    end
+    sleep 1
+  end
+  raise 'server did not start'
+end
+
+def chat(port, salt, max_tokens)
+  body = {messages: [{role: 'user', content: "#{salt}\n#{PROMPT}"}], max_tokens: max_tokens, temperature: 0,
+          reasoning_effort: 'off', cache_prompt: false}
+  Net::HTTP.start('127.0.0.1', port, read_timeout: 3600) do |http|
+    res = http.post('/v1/chat/completions', JSON.generate(body), 'Content-Type' => 'application/json')
+    raise "HTTP #{res.code}: #{res.body}" unless res.is_a?(Net::HTTPSuccess)
+    data = JSON.parse(res.body)
+    {text: data.dig('choices', 0, 'message', 'content').to_s, tokens: data.dig('usage', 'completion_tokens'),
+     gpu: data.dig('timings', 'gpu')}
+  end
+end
+
+# Warm every slot path once: the first request on a GPU is slow.
+def warm(ports, n)
+  ports.flat_map { |p| Array.new(n) { |i| Thread.new { chat(p, "warm#{i}", 8) } } }.each(&:join)
+end
+
+# requests: [[port, salt], ...] all at once. Returns aggregate tok/s and results.
+def burst(requests, decode)
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  results = requests.map { |port, salt| Thread.new { chat(port, salt, decode) } }.map(&:value)
+  wall = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  [results.sum { |r| r[:tokens] } / wall, results]
+end
+
+digest = ->(results) { Digest::SHA256.hexdigest(results.map { |r| r[:text] }.join("\0"))[0,12] }
+sizes = [parallel, 2*parallel]
+separate = {}
+
+pids = []
+begin
+  a, = start(port, gpus[0].to_s, parallel, extra, model, "gpu#{gpus[0]}").tap { |pid,_| pids << pid }
+  b, = start(port+1, gpus[1].to_s, parallel, extra, model, "gpu#{gpus[1]}").tap { |pid,_| pids << pid }
+  wait_ready(port, a)
+  wait_ready(port+1, b)
+  warm([port, port+1], 2)
+  sizes.each do |n|
+    rate, results = burst(Array.new(n) { |i| [i.even? ? port : port+1, i] }, decode)
+    separate[n] = results
+    puts format('separate  %2d requests: %8.1f tok/s  digest %s', n, rate, digest.(results))
+  end
+ensure
+  pids.each { |pid| stop(pid) }
+end
+
+begin
+  dual, = start(port, gpus.join(','), parallel, extra, model, 'dual')
+  wait_ready(port, dual)
+  warm([port], 2)
+  sizes.each do |n|
+    rate, results = burst(Array.new(n) { |i| [port, i] }, decode)
+    split = results.group_by { |r| r[:gpu] }.transform_values(&:size).sort.map { |g, c| "GPU #{g}: #{c}" }.join(', ')
+    same = results.map { |r| r[:text] } == separate[n].map { |r| r[:text] }
+    puts format('dual      %2d requests: %8.1f tok/s  digest %s  (%s)  %s', n, rate, digest.(results), split,
+                same ? 'same text as separate servers' : 'text differs from separate servers')
+  end
+  mismatches = 0
+  4.times do |i|
+    _, pair = burst([[port, "x#{i}"], [port, "x#{i}"]], decode)
+    gpus_used = pair.map { |r| r[:gpu] }.sort
+    raise "expected one copy per GPU, got #{gpus_used}" unless gpus_used == gpus.sort
+    mismatches += 1 unless pair[0][:text] == pair[1][:text]
+  end
+  puts format('cross-GPU: %d of 4 prompts identical on both GPUs', 4 - mismatches)
+ensure
+  stop(dual) if dual
+end
