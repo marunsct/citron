@@ -1,5 +1,6 @@
 #include "bindings.h"
 #include "compute.h"
+#include <ruby/thread.h>
 
 typedef struct Context {
     Compute *gpu;
@@ -117,24 +118,45 @@ static unsigned chain_count(VALUE array, VALUE count) {
     return n;
 }
 
-static VALUE run_chain(VALUE self, VALUE array, VALUE count, VALUE mode) {
-    unsigned n = chain_count(array, count);
+/* GPU submissions wait on a fence for the whole chain, which can take seconds
+ * during a long prefill. Release the GVL meanwhile so that other Ruby threads
+ * can tokenize, stream and answer health checks. The Compute pointers are
+ * resolved under the GVL and the Ruby array stays reachable from this frame.
+ * The work cannot be interrupted: Thread#kill waits until the fence signals. */
+typedef struct Dispatch {
+    Compute **items;
+    unsigned n, mode;
+    int head, restore, checkpoint, target, status;
+} Dispatch;
+
+static void *dispatch_without_gvl(void *ptr) {
+    Dispatch *d = ptr;
+    d->status = d->target
+        ? citron_run_target(d->items, d->n, d->head, d->mode, d->restore, d->checkpoint)
+        : citron_run_chain(d->items, d->n, (int)d->mode);
+    return NULL;
+}
+
+static int dispatch(VALUE array, VALUE count, Dispatch *d) {
+    d->n = chain_count(array, count);
     VALUE storage;
-    Compute **items = RB_ALLOCV_N(Compute *, storage, n);
-    chain(array, items, n);
-    int status = citron_run_chain(items, n, NUM2INT(mode));
+    d->items = RB_ALLOCV_N(Compute *, storage, d->n);
+    chain(array, d->items, d->n);
+    rb_thread_call_without_gvl(dispatch_without_gvl, d, NULL, NULL);
     RB_ALLOCV_END(storage);
-    return INT2NUM(status);
+    RB_GC_GUARD(array);
+    return d->status;
+}
+
+static VALUE run_chain(VALUE self, VALUE array, VALUE count, VALUE mode) {
+    Dispatch d = {.mode = (unsigned)NUM2INT(mode)};
+    return INT2NUM(dispatch(array, count, &d));
 }
 
 static VALUE run_target(VALUE self, VALUE array, VALUE count, VALUE head, VALUE mode, VALUE restore, VALUE checkpoint) {
-    unsigned n = chain_count(array, count);
-    VALUE storage;
-    Compute **items = RB_ALLOCV_N(Compute *, storage, n);
-    chain(array, items, n);
-    int status = citron_run_target(items, n, NUM2INT(head), NUM2UINT(mode), NUM2INT(restore), NUM2INT(checkpoint));
-    RB_ALLOCV_END(storage);
-    return INT2NUM(status);
+    Dispatch d = {.head = NUM2INT(head), .mode = NUM2UINT(mode), .restore = NUM2INT(restore),
+                  .checkpoint = NUM2INT(checkpoint), .target = 1};
+    return INT2NUM(dispatch(array, count, &d));
 }
 
 static VALUE r_workspace_masks(VALUE self, VALUE ctx, VALUE private_mask, VALUE shared_mask) {
@@ -276,6 +298,18 @@ static VALUE r_last_ticks(VALUE self, VALUE ctx, VALUE ticks, VALUE capacity) {
     return INT2NUM(citron_last_ticks(gpu(ctx), citron_buffer_output(ticks, 2 * sizeof(double) * NUM2UINT(capacity)), NUM2UINT(capacity)));
 }
 
+typedef struct KVTransfer {
+    Compute *c;
+    uint32_t start, host, bytes;
+    int upload, status;
+} KVTransfer;
+
+static void *transfer_kv_without_gvl(void *ptr) {
+    KVTransfer *t = ptr;
+    t->status = citron_transfer_kv(t->c, t->start, t->host, t->bytes, t->upload);
+    return NULL;
+}
+
 // An upload may restore a shorter common prefix from a parked session.
 // Stream each layer through the same bounded staging range for RAM and file caches.
 static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, VALUE chunk, VALUE bytes,
@@ -302,7 +336,9 @@ static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, V
             if (fd >= 0) citron_transfer_file(fd, pos+i, mapped, n, 1);
             else memcpy(mapped, RSTRING_PTR(data)+i, n);
         }
-        int status = citron_transfer_kv(c, start+i, host, n, upload);
+        KVTransfer t = {c, start+i, host, n, upload};
+        rb_thread_call_without_gvl(transfer_kv_without_gvl, &t, NULL, NULL);
+        int status = t.status;
         if (status) rb_raise(rb_eRuntimeError, "KV checkpoint transfer failed (%d)", status);
         if (!upload) {
             if (fd >= 0) citron_transfer_file(fd, pos+i, mapped, n, 0);

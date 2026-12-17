@@ -38,7 +38,9 @@ module Citron
       verifier ? 512 : 768
     end
 
-    def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
+    # penalties records the presence and repetition penalty step, whose
+    # strengths each request then writes with its history.
+    def initialize(*args, candidates: 0, langfix: false, sampling: nil, penalties: sampling&.penalties?, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
       raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
       @prompt_cache_layer = prompt_cache_layer
       @unused_prompt_queries = []
@@ -58,7 +60,7 @@ module Citron
       @use_langfix = langfix
       @split_ffn = split_ffn
       @candidates = candidates
-      @sampling = sampling
+      @penalties = penalties
       @keep_checkpoints = checkpoints
       @select_scratch = []
       @row_units = []
@@ -78,13 +80,14 @@ module Citron
     end
 
     # Each verifier row sees the committed prefix and its own speculative inputs.
-    def write_penalty_history(arena, history, ids)
-      rows = ids.map do |id|
+    # The row ends with the penalty strengths: [repetition, presence] as floats.
+    def write_penalty_history(arena, history, ids, presence, repetition)
+      settings = [repetition, presence].pack('e2')
+      data = ids.map do |id|
         history = (history + [id]).last(Sampling::HISTORY)
         unique = history.uniq
-        unique.fill(0xffffffff, unique.size...Sampling::HISTORY)
-      end
-      data = rows.flatten.pack('L<*')
+        unique.fill(0xffffffff, unique.size...Sampling::HISTORY).pack('L<*') + settings
+      end.join
       arena[@penalty_input*4,data.bytesize] = data
       history
     end
@@ -97,9 +100,9 @@ module Citron
     private
 
     def select_output(greedy)
-      if @sampling&.penalties?
-        @penalty_input = alloc(Sampling::HISTORY)
-        record(0, 1, 42, @output, @penalty_input, bits(@sampling.presence_penalty), bits(@sampling.repetition_penalty))
+      if @penalties
+        @penalty_input = alloc(PENALTY_ROW)
+        record(0, 1, 42, @output, @penalty_input)
       end
       return super if @candidates.zero?
       n = @output_size
@@ -168,7 +171,7 @@ module Citron
     def extra_inputs
       inputs = @ple_input ? [[@ple_input,@emb]] : []
       inputs << [@rope_input,ROPE_WORDS] if @rope_input
-      inputs << [@penalty_input,Sampling::HISTORY] if @penalty_input
+      inputs << [@penalty_input,PENALTY_ROW] if @penalty_input
       inputs << [@reasoning_input,1] if @reasoning_input
       inputs
     end
@@ -237,6 +240,8 @@ module Citron
       super
     end
 
+    # Recent token ids, then the repetition and presence penalties.
+    PENALTY_ROW = Sampling::HISTORY + 2
     QWEN4_FIELDS = {
       8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
       25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
