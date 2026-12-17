@@ -1,0 +1,130 @@
+require 'minitest/autorun'
+require 'net/http'
+require 'stringio'
+require_relative '../lib/citron/server'
+
+# One endpoint over two replicas (GPUs), each with one slot, driven through a
+# real WEBrick listener. Each replica has its own blocking stand-in cache.
+class ServerReplicasTest < Minitest::Test
+  class SlowCache
+    attr_reader :started
+    def initialize
+      @started = Queue.new
+      @release = Queue.new
+    end
+    def release(n = 1) = n.times { @release << :go }
+    def configuration(*) = :shared
+    def prepare(*) = nil
+    def generate(ids, limit, timings:, key: nil, **)
+      timings.start_prompt(ids.size, 0)
+      @started << key
+      @release.pop
+      timings.finish_prompt
+      yield 1
+    end
+  end
+
+  def setup
+    @stderr, $stderr = $stderr, StringIO.new
+    @server = Citron::Server.allocate
+    @caches = [SlowCache.new, SlowCache.new]
+    @replicas = @caches.each_with_index.map do |cache, i|
+      Citron::Replica.new(i, cache, Citron::SlotScheduler.new(1, name: "citron-gpu#{i}"), gpu_index: i)
+    end
+    @scheduler = Citron::Scheduler.new(slots: [1, 1], depth: 2, poll: 0.01)
+    {capacity: 128, name: 'test-model', reasoning: 'off', seed: 1, sampling_options: {}, specials: [],
+     scheduler: @scheduler, replicas: @replicas, quantum: 32, model: Struct.new(:path, :metadata).new('/models/test.gguf', {}),
+     defaults: Citron::Sampling.new(reasoning: 'off')}.each { |k,v| @server.instance_variable_set(:"@#{k}", v) }
+    @http = WEBrick::HTTPServer.new(BindAddress: '127.0.0.1', Port: 0, AccessLog: [], Logger: WEBrick::Log.new(File::NULL))
+    @http.mount_proc('/') { |req,res| @server.handle(req,res) }
+    @port = @http.config[:Port]
+    @thread = Thread.new { @http.start }
+    @stubs = [[Citron::Vocab, :tokens, [11,12]], [Citron::Vocab, :piece, 'x']]
+    @originals = @stubs.map { |mod,name,value| mod.singleton_class.instance_method(name).tap { mod.define_singleton_method(name) { |*| value } } }
+  end
+
+  def teardown
+    @caches.each { |c| c.release(10) }
+    @http.shutdown
+    @thread.join
+    @replicas.each { |r| r.slot_scheduler.close }
+    $stderr = @stderr
+    @stubs.zip(@originals).each { |(mod,name,_),m| mod.define_singleton_method(name, m) }
+  end
+
+  def post(**body)
+    http = Net::HTTP.new('127.0.0.1', @port)
+    http.read_timeout = 5
+    req = Net::HTTP::Post.new('/v1/completions', 'Content-Type' => 'application/json')
+    req.body = JSON.generate({prompt: 'Hi', max_tokens: 1}.merge(body))
+    http.request(req)
+  end
+
+  def get(path) = JSON.parse(Net::HTTP.get(URI("http://127.0.0.1:#{@port}#{path}")))
+
+  def wait_until(timeout = 3)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+    until yield
+      flunk 'timed out' if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      sleep 0.01
+    end
+  end
+
+  def test_requests_spread_over_both_gpus_and_run_at_the_same_time
+    a = Thread.new { post(prompt_cache_key: 'a') }
+    assert_equal 'a', @caches[0].started.pop # First listed GPU wins the tie.
+    b = Thread.new { post(prompt_cache_key: 'b') }
+    assert_equal 'b', @caches[1].started.pop # The other GPU is less busy.
+    c = Thread.new { post(prompt_cache_key: 'c') }
+    wait_until { @scheduler.queued == 1 }
+    slots = get('/slots')
+    assert_equal [[0, true, 0], [1, true, 1]], slots.map { |s| s.values_at('id', 'is_processing', 'gpu') }
+    props = get('/props')
+    assert_equal 2, props['total_slots']
+    assert_equal [[0, 'ready', 1], [1, 'ready', 1]], props['replicas'].map { |r| r.values_at('gpu', 'state', 'processing') }
+    # The waiting request takes whichever GPU frees up first.
+    @caches[1].release
+    assert_equal '200', b.value.code
+    assert_equal 'c', @caches[1].started.pop
+    @caches.each(&:release)
+    assert_equal %w[200 200], [a.value.code, c.value.code]
+    assert_equal 1, JSON.parse(c.value.body).dig('timings', 'gpu')
+    assert_match(/on GPU 1: queued/, $stderr.string)
+  end
+
+  def test_requests_wait_for_a_replica_that_is_still_loading
+    @replicas.each { |r| r.instance_variable_set(:@state, :loading) }
+    a = Thread.new { post(prompt_cache_key: 'a') }
+    wait_until { @scheduler.position(@scheduler.instance_variable_get(:@waiting).first) == 0 }
+    sleep 0.05
+    assert @caches.all? { |c| c.started.empty? }
+    @replicas[1].instance_variable_set(:@state, :ready)
+    @scheduler.changed
+    assert_equal 'a', @caches[1].started.pop
+    @caches[1].release
+    assert_equal '200', a.value.code
+  end
+
+  def test_no_replica_left_answers_503
+    @scheduler.disable(0)
+    @scheduler.disable(1)
+    res = post
+    assert_equal ['503', 'unavailable'], [res.code, JSON.parse(res.body).dig('error', 'code')]
+  end
+  def test_startup_loads_in_order_and_skips_a_replica_that_fails
+    order = []
+    @caches.each_with_index do |cache, i|
+      cache.define_singleton_method(:load) { order << i; raise 'out of device memory' if i == 0 }
+    end
+    @replicas.each { |r| r.instance_variable_set(:@state, :loading) }
+    @server.load_replicas
+    assert_equal [0, 1], order
+    assert_equal %i[failed ready], @replicas.map(&:state)
+    assert_match(/GPU 0: failed to load, serving without it: out of device memory/, $stderr.string)
+    a = Thread.new { post(prompt_cache_key: 'a') }
+    assert_equal 'a', @caches[1].started.pop
+    @caches[1].release
+    assert_equal '200', a.value.code
+    assert_equal 0, @scheduler.queued
+  end
+end

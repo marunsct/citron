@@ -149,6 +149,15 @@ module Citron
       bind(ids.size-1)
     end
 
+    # Load the model and record the graphs before any request, so that a
+    # server with several GPUs builds every replica's graphs from the same
+    # input. Graphs recorded lazily take their prefill tail widths from the
+    # first prompt (Qwen4PromptGraph.tail_modes), which would let replicas
+    # differ in rounding. 0 keeps every aligned tail width on cached graphs.
+    def load
+      bind(0)
+    end
+
     # Make slot s live. The previous live sequence keeps its device state in
     # the region s vacates (the drafter's ring too); its checkpoints go with it.
     def activate(slot)

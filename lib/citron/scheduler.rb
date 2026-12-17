@@ -4,24 +4,37 @@ module Citron
   # response has started, and then waits until it is first in line and a slot
   # is free. Each waiting request polls its own cancellation check, so a client
   # that disconnects while queued gives up its place without using the GPU.
+  #
+  # The slots may come in groups, one per model replica (GPU). The request at
+  # the head of the line then takes a slot in whichever group its choose
+  # block picks among those with a free slot; it never waits for a particular
+  # group while another one could serve it.
   class Scheduler
     class Full < StandardError; end
+    # Every group is disabled (no replica could load).
+    class Unavailable < Full; end
     class Cancelled < StandardError; end
 
+    # slots: a count, or an array of counts, one per group.
     # depth counts the requests that may wait while every slot is busy.
     # A ticket whose request never starts waiting (its response was dropped
     # before the body ran) loses its place after claim_timeout seconds.
     def initialize(slots: 1, depth: 8, poll: 0.25, claim_timeout: 10)
-      raise ArgumentError, 'slots must be positive' unless slots.positive?
+      @groups = Array(slots)
+      raise ArgumentError, 'slots must be positive' unless !@groups.empty? && @groups.all? { |n| n.is_a?(Integer) && n.positive? }
       raise ArgumentError, 'queue depth must be nonnegative' if depth.negative?
-      @slots, @depth, @poll, @claim_timeout = slots, depth, poll, claim_timeout*1000.0
-      @free = (0...slots).to_a
+      @slots, @depth, @poll, @claim_timeout = @groups.sum, depth, poll, claim_timeout*1000.0
+      @free = @groups.dup
+      @disabled = Array.new(@groups.size, false)
       @waiting = []
       @lock = Mutex.new
       @changed = ConditionVariable.new
     end
 
     attr_reader :slots, :depth
+
+    # Slots in each group.
+    def groups = @groups.dup
 
     class Ticket
       attr_reader :enqueued_at
@@ -33,10 +46,13 @@ module Citron
         @wait_ms = 0.0
       end
 
-      # Waits for a slot, yields its index, then frees it. Raises Cancelled when
+      # Waits for a slot, yields its group, then frees it. Raises Cancelled when
       # cancelled? turns true before a slot is assigned. on_position receives
       # the number of requests ahead (0 when next) whenever it changes.
-      def run(cancelled: nil, on_position: nil, &work) = @scheduler.run(self, cancelled, on_position, &work)
+      # choose, when given, receives [[group, busy slots], ...] for the
+      # groups with a free slot and returns one of those groups, or nil to
+      # keep waiting (none of them can serve the request yet).
+      def run(cancelled: nil, on_position: nil, choose: nil, &work) = @scheduler.run(self, cancelled, on_position, choose, &work)
 
       # Gives up a ticket that will never run, such as after a failed response.
       def cancel = @scheduler.cancel(self)
@@ -46,16 +62,29 @@ module Citron
     def enqueue
       @lock.synchronize do
         # A free slot with nobody ahead means the request starts at once.
-        raise Full, 'request queue is full' if @waiting.size >= @free.size + @depth
+        raise Unavailable, 'no GPU is available' if @disabled.all?
+        raise Full, 'request queue is full' if @waiting.size >= free_slots + @depth
         ticket = Ticket.new(self)
         @waiting << ticket
         ticket
       end
     end
 
-    def busy? = @lock.synchronize { @free.size < @slots }
-    def active = @lock.synchronize { @slots - @free.size }
-    def queued = @lock.synchronize { [@waiting.size - @free.size, 0].max }
+    def busy? = @lock.synchronize { @free.sum < @slots }
+    # Slots in use, in all groups or in one.
+    def active(group = nil) = @lock.synchronize { group ? @groups[group] - @free[group] : @slots - @free.sum }
+    def queued = @lock.synchronize { [@waiting.size - free_slots, 0].max }
+
+    # Take a group out of service, such as a replica that failed to load.
+    def disable(group)
+      @lock.synchronize do
+        @disabled[group] = true
+        @changed.broadcast
+      end
+    end
+
+    # Wake waiting requests to choose again, such as when a replica is ready.
+    def changed = @lock.synchronize { @changed.broadcast }
 
     # Requests ahead of the ticket, or nil once it has left the line.
     def position(ticket) = @lock.synchronize { @waiting.index(ticket) }
@@ -66,13 +95,13 @@ module Citron
       end
     end
 
-    def run(ticket, cancelled, on_position)
-      slot = acquire(ticket, cancelled, on_position)
+    def run(ticket, cancelled, on_position, choose = nil)
+      group = acquire(ticket, cancelled, on_position, choose)
       begin
-        yield slot
+        yield group
       ensure
         @lock.synchronize do
-          @free << slot
+          @free[group] += 1
           @changed.broadcast
         end
       end
@@ -80,7 +109,19 @@ module Citron
 
     private
 
-    def acquire(ticket, cancelled, on_position)
+    def free_slots = @free.each_index.sum { |g| @disabled[g] ? 0 : @free[g] }
+
+    # The group the head of the line takes, or nil while none will do.
+    def pick(choose)
+      open = @free.each_index.select { |g| !@disabled[g] && @free[g].positive? }
+      return if open.empty?
+      return open.first unless choose
+      group = choose.call(open.map { |g| [g, @groups[g]-@free[g]] })
+      raise ArgumentError, "chose group #{group.inspect} without a free slot" unless group.nil? || open.include?(group)
+      group
+    end
+
+    def acquire(ticket, cancelled, on_position, choose)
       reported = nil
       @lock.synchronize { ticket.claimed = true }
       loop do
@@ -89,11 +130,13 @@ module Citron
           drop_unclaimed
           ahead = @waiting.index(ticket)
           raise Cancelled, 'request was withdrawn from the queue' unless ahead
-          if ahead.zero? && !@free.empty?
+          raise Unavailable, 'no GPU is available' if @disabled.all?
+          if ahead.zero? && (group = pick(choose))
             @waiting.shift
+            @free[group] -= 1
             ticket.wait_ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - ticket.enqueued_at
             @changed.broadcast
-            return @free.shift
+            return group
           end
         end
         # Callbacks run outside the lock: they may write to a slow socket.
@@ -107,7 +150,8 @@ module Citron
         end
         @lock.synchronize do
           # Recheck under the lock so a wakeup between checks is not lost.
-          next if @waiting.index(ticket) != ahead || (ahead.zero? && !@free.empty?)
+          # A head that its chooser turned down waits for the next change.
+          next if @waiting.index(ticket) != ahead || (ahead.zero? && !choose && free_slots.positive?)
           @changed.wait(@lock, @poll)
         end
       end

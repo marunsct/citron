@@ -35,9 +35,14 @@ parser = OptionParser.new do |opts|
   end
   opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
   opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
-  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)') do |index|
-    raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
-    gpu_index = index
+  opts.on('--gpu INDEX[,INDEX...]', 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon).',
+          'With --listen, a list serves one model replica per GPU behind one endpoint; list the fastest-linked GPU first') do |list|
+    indexes = list.split(',', -1).map do |item|
+      raise OptionParser::InvalidArgument, 'expected GPU indexes such as 1 or 1,0' unless item.match?(/\A[0-9]+\z/)
+      item.to_i
+    end
+    raise OptionParser::InvalidArgument, 'GPU indexes must be distinct' unless indexes.uniq.size == indexes.size
+    gpu_index = indexes.size == 1 ? indexes.first : indexes
   end
   opts.on('--looped FILE', 'Use the three-pass Qwen4 adapter (.safetensors, default off)') { |file| looped = file }
   opts.on('--langfix', 'Apply LangFix v4 to answer tokens (default off)') { langfix = true }
@@ -78,7 +83,7 @@ parser = OptionParser.new do |opts|
   opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
     server_options[:cache_storage] = v.to_sym
   end
-  opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB (default 8192)') do |v|
+  opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB (default 8192, or 10240 split between the GPUs of a --gpu list)') do |v|
     raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
@@ -109,6 +114,7 @@ abort "missing required option: --model PATH\n#{parser}" unless model
 abort parser.to_s unless ARGV.empty?
 abort '--max-output-tokens must be positive' if limit && !limit.positive?
 abort '--context-size must be positive' unless context_size.positive?
+abort 'A list of GPUs requires --listen' if gpu_index.is_a?(Array) && !listen
 
 begin
   if listen

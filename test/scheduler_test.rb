@@ -121,4 +121,63 @@ class SchedulerTest < Minitest::Test
     [holder, ta, tb].each(&:join)
     assert_equal [1, 0], seen
   end
+  def test_groups_hand_out_the_slot_the_chooser_picks
+    s = Citron::Scheduler.new(slots: [1, 2], depth: 4, poll: 0.01)
+    assert_equal 3, s.slots
+    seen = []
+    # Prefer group 1 while it has room, as a router would for a less busy GPU.
+    choose = ->(free) { seen << free; free.map(&:first).include?(1) ? 1 : free.first.first }
+    gates = Array.new(3) { Queue.new }
+    groups = Queue.new
+    threads = gates.map do |gate|
+      ticket = s.enqueue
+      Thread.new { ticket.run(choose: choose) { |g| groups << g; gate.pop } }
+    end
+    picked = Array.new(3) { groups.pop }
+    assert_equal [1, 1, 0], picked
+    assert_equal [[[0, 0], [1, 0]], [[0, 0], [1, 1]], [[0, 0]]], seen
+    assert_equal [1, 2], [s.active(0), s.active(1)]
+    gates.each { |g| g << :go }
+    threads.each(&:join)
+    assert_equal [0, 0], [s.active(0), s.active(1)]
+  end
+
+  def test_head_waits_while_the_chooser_declines
+    s = Citron::Scheduler.new(slots: [1, 1], depth: 4, poll: 5)
+    ready = false
+    ran = Queue.new
+    ticket = s.enqueue
+    t = Thread.new { ticket.run(choose: ->(free) { ready ? free.last.first : nil }) { |g| ran << g } }
+    sleep 0.05
+    assert ran.empty?
+    assert_equal 0, s.position(ticket)
+    ready = true
+    s.changed # Wakes the head at once, well before the 5 s poll.
+    assert_equal 1, ran.pop
+    t.join
+  end
+
+  def test_disabled_groups_neither_take_requests_nor_count_as_room
+    s = Citron::Scheduler.new(slots: [1, 1], depth: 0, poll: 0.01)
+    s.disable(0)
+    gate, picked = Queue.new, Queue.new
+    first = s.enqueue
+    holder = Thread.new { first.run { |g| picked << g; gate.pop } }
+    assert_equal 1, picked.pop
+    assert_raises(Citron::Scheduler::Full) { s.enqueue }
+    gate << :go
+    holder.join
+    s.disable(1)
+    assert_raises(Citron::Scheduler::Unavailable) { s.enqueue }
+  end
+
+  def test_a_waiting_request_fails_when_every_group_is_disabled
+    s = Citron::Scheduler.new(slots: [1], depth: 2, poll: 0.01)
+    ticket = s.enqueue
+    t = Thread.new { ticket.run(choose: ->(_) { nil }) {} }
+    wait_until { s.position(ticket) == 0 }
+    s.disable(0)
+    assert_raises(Citron::Scheduler::Unavailable) { t.join }
+    assert_nil s.position(ticket)
+  end
 end

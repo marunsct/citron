@@ -83,6 +83,10 @@ Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforth
 
 `--parallel N` keeps N conversations resident on the GPU at once. Like llama-server, the slots split `--context-size`: `--parallel 4` with the default 256K window serves up to 4 × 64K tokens, in about the same VRAM. Requests take turns on the GPU after each 8K-token prefill chunk and every `--slot-quantum` decoded tokens (default 32), so one long prompt no longer blocks short ones. Switching between resident conversations moves their KV and recurrent state within VRAM. Only a conversation that loses its slot is parked in host RAM, as with `--parallel 1`. Requests that are decoding at the same time share one batched GPU step (up to 8 rows), so their combined throughput grows with the number of slots; `--no-batch-decode` turns this off. With DFlash2 (`--draft`), a request speculates while it decodes alone and joins the batched steps while at least `--draft-batch-min` requests (default 2) decode at once; each slot keeps its own drafter context, so speculation resumes when the others finish. `--langfix` requests still decode one at a time. `diagnostics/bench-parallel-slots` measures the difference against a running server.
 
+### Several GPUs
+
+With `--listen`, `--gpu` also takes a list such as `--gpu 1,0`. Each GPU then holds its own copy of the model with `--parallel` slots, and one endpoint serves them all. Every copy loads at startup, one after another, and the endpoint serves requests as soon as the first is ready. A waiting request goes to the GPU with the fewest active requests; on a tie it goes to the GPU listed first, so list the GPU on the fastest PCIe link first. A GPU that fails to load is skipped. Each GPU parks conversations in its own share of `--cache-size`, which defaults to 10240 MiB with a list. A conversation that returns on the other GPU is prefilled again for now. `/props` reports each GPU's state under `replicas`, and `/slots` gives each slot's `gpu`. With `CITRON_PROFILE=1`, each GPU thread reports its own totals.
+
 ### Command-line Mode
 
 Without `--listen`, Citron reads a prompt from stdin and writes its response to stdout.

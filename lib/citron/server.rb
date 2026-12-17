@@ -5,6 +5,7 @@ require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
+require_relative 'replica'
 require_relative 'scheduler'
 require_relative 'slot_scheduler'
 
@@ -108,6 +109,9 @@ module Citron
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
     DEFAULT_QUEUE_DEPTH = 8
+    # Prompt cache budget in MiB: one GPU, and several (split between them).
+    DEFAULT_CACHE_MIB = 8192
+    DEFAULT_MULTI_GPU_CACHE_MIB = 10240
     PROGRESS = Object.new.freeze
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
@@ -123,7 +127,13 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
+    # gpu_index: one Vulkan GPU index (or nil for the default GPU), or an
+    # array of them. With several, each GPU holds its own replica of the
+    # model with --parallel slots, and requests go to the replica with the
+    # fewest active requests (the first listed on a tie). Every replica
+    # loads at startup, one after another; the endpoint serves as soon as
+    # the first is ready.
+    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: nil,
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
                    queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2,
                    **sampling_options)
@@ -138,26 +148,54 @@ module Citron
       @quantum = quantum
       Generation.validate_model(@model, @capacity)
       @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
-      @draft, @gpu_index = draft, gpu_index
+      @draft = draft
+      gpus = gpu_index.is_a?(Array) ? gpu_index : [gpu_index]
+      raise ArgumentError, 'expected distinct GPU indexes' if gpus.empty? || gpus.uniq.size != gpus.size
+      raise ArgumentError, 'name each GPU by index' if gpus.size > 1 && !gpus.all?(Integer)
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       # Longest first, the order in which llama.cpp matches them.
       @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
       @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
-                               storage:cache_storage,images:@images,slots:parallel,batched:batch_decode,
-                               draft_batch_min:draft_batch_min)
-      # The queue admits requests in order, one per slot; the slot scheduler
-      # then gives the admitted ones turns on the GPU.
-      @scheduler = Scheduler.new(slots: parallel, depth: queue_depth)
-      @slot_scheduler = SlotScheduler.new(parallel, quantum: quantum)
+      # Each replica parks sessions in its own share of the cache budget.
+      cache_ram ||= gpus.size > 1 ? DEFAULT_MULTI_GPU_CACHE_MIB : DEFAULT_CACHE_MIB
+      multi = gpus.size > 1
+      @replicas = gpus.each_with_index.map do |gpu, i|
+        cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:cache_sessions,
+                                ram_mib:cache_ram/gpus.size,storage:cache_storage,images:@images,slots:parallel,batched:batch_decode,
+                                draft_batch_min:draft_batch_min)
+        # One GPU loads lazily on its first request, as before.
+        Replica.new(i, cache, SlotScheduler.new(parallel, quantum: quantum, name: multi ? "citron-gpu#{gpu}" : 'citron-gpu'),
+                    gpu_index: gpu, state: multi ? :loading : :ready)
+      end
+      @router = Router.new(@replicas)
+      # The queue admits requests in order, one per slot, into the replica
+      # the router picks; that replica's slot scheduler then gives the
+      # admitted ones turns on its GPU.
+      @scheduler = Scheduler.new(slots: Array.new(@replicas.size, parallel), depth: queue_depth)
       @created = Time.now.to_i
+      @loader = Thread.new { load_replicas } if multi
+    end
+
+    # Older callers (and tests) set @cache and @slot_scheduler for one GPU.
+    def replicas = @replicas ||= [Replica.new(0, @cache, @slot_scheduler)]
+    def router = @router ||= Router.new(replicas)
+
+    # Load one replica at a time, so that two model loads never compete for
+    # host memory and disk; each serves requests as soon as it is ready.
+    def load_replicas
+      replicas.each do |replica|
+        break if @closing
+        @scheduler.disable(replica.index) unless replica.load || @closing
+        @scheduler.changed
+      end
     end
 
     def close
-      @slot_scheduler&.close
-      @cache.close
+      @closing = true
+      replicas.each(&:close)
+      @loader&.join
       @images&.close
       Vocab.close(@vocab)
     end
@@ -197,6 +235,8 @@ module Citron
       res.body = JSON.generate(result)
     rescue JSON::ParserError
       error(res, 400, 'Invalid JSON')
+    rescue Scheduler::Unavailable
+      error(res, 503, 'No GPU could load the model', 'unavailable')
     rescue Scheduler::Full
       res['Retry-After'] = '1'
       error(res, 503, 'The server is busy; retry later', 'queue_full')
@@ -215,6 +255,7 @@ module Citron
     def properties
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: @scheduler.slots,
        queue: {depth: @scheduler.depth, queued: @scheduler.queued},
+       replicas: replicas.map { |r| r.to_h.merge(processing: @scheduler.active(r.index)) },
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
@@ -225,8 +266,14 @@ module Citron
     end
 
     def slots
-      busy = @scheduler.active
-      Array.new(@scheduler.slots) { |id| {id: id, is_processing: id < busy, n_ctx: @capacity, n_queued: @scheduler.queued} }
+      queued = @scheduler.queued
+      id = -1
+      replicas.flat_map do |replica|
+        busy = @scheduler.active(replica.index)
+        Array.new(replica.slots) do |slot|
+          {id: id += 1, is_processing: slot < busy, n_ctx: @capacity, n_queued: queued, gpu: replica.gpu_index}
+        end
+      end
     end
 
     def error(res, status, message, code = nil)
@@ -305,7 +352,9 @@ module Citron
       ticket = @scheduler.enqueue
       socket = req.instance_variable_get(:@socket) if req.instance_variable_defined?(:@socket)
       generate = proc do |on_position = nil, &emit|
-        ticket.run(cancelled: -> { Server.disconnected?(socket) }, on_position: on_position) do
+        ticket.run(cancelled: -> { Server.disconnected?(socket) }, on_position: on_position,
+                   choose: ->(free) { router.choose(free) }) do |group|
+          replica = replicas.fetch(group)
           # Prefill progress is written by the requesting thread, like tokens.
           report = timings.on_progress
           # Timings are read where they change, on the GPU thread.
@@ -313,14 +362,15 @@ module Citron
           work = lambda do |pause, out|
             timings.on_progress = report && ->(fields) { out.call(PROGRESS, fields) }
             reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key,
-                                           pause) { |field,value| out.call(field,value,timings.to_h) }
+                                           pause, cache: replica.cache) { |field,value| out.call(field,value,timings.to_h) }
             stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
-            warn format("citron %s: queued %.0f ms; prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
-                        base[:id], ticket.wait_ms, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
+            stats[:gpu] = replica.gpu_index if replicas.size > 1
+            warn format("citron %s%s: queued %.0f ms; prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
+                        base[:id], replicas.size > 1 ? " on #{replica.label}" : '', ticket.wait_ms, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                         stats[:predicted_n], stats[:predicted_per_second])
             [reason, usage, stats]
           end
-          @slot_scheduler.run(@cache.configuration(sampling, ids), work, prepare: -> { @cache.prepare(sampling, ids) }, &deliver)
+          replica.run(sampling, ids, work, &deliver)
         end
       end
       begin
@@ -406,14 +456,14 @@ module Citron
       ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil)
+    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil, cache: @cache)
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
       reason = catch(:stop) do
-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
+        cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
                         pause: pause, quantum: @quantum) do |id|
           timings.record_token
           if call_bytes && id == @tool_end

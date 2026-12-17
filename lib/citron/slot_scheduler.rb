@@ -20,7 +20,7 @@ module Citron
     Cancelled = PromptCache::Cancelled
     Job = Struct.new(:work, :configuration, :events, :fiber, :cancelled, :prepare, :step)
 
-    def initialize(slots, quantum: 32)
+    def initialize(slots, quantum: 32, name: 'citron-gpu')
       raise ArgumentError, 'slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'quantum must be a positive integer' unless quantum.is_a?(Integer) && quantum.positive?
       @slots = slots
@@ -32,7 +32,7 @@ module Citron
       @active = []
       @closed = false
       @thread = Thread.new { serve }
-      @thread.name = 'citron-gpu' if @thread.respond_to?(:name=)
+      @thread.name = name if @thread.respond_to?(:name=)
     end
 
     attr_reader :slots

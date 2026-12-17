@@ -4,11 +4,13 @@ module Citron
   # Top-level sections (named without a slash) cover the busy period without
   # overlapping; "other" is what they leave out. Sections with a slash in
   # their name are parts of a top-level one.
+  #
+  # Each thread keeps its own totals, so a server with one GPU thread per
+  # replica reports each GPU separately, under its thread's name.
   module Profile
     ENABLED = ENV['CITRON_PROFILE'] == '1'
 
-    @sections = Hash.new { |h,k| h[k] = [0, 0.0] }
-    @busy_since = nil
+    Totals = Struct.new(:sections, :busy_since)
 
     class << self
       def enabled? = ENABLED
@@ -18,33 +20,43 @@ module Citron
       # Time the block under name (when enabled) and return its value.
       def time(name)
         return yield unless ENABLED
+        totals = current
         started = clock
-        @busy_since ||= started
+        totals.busy_since ||= started
         begin
           yield
         ensure
-          entry = @sections[name]
+          entry = totals.sections[name]
           entry[0] += 1
           entry[1] += clock-started
         end
       end
 
       def count(name, n = 1)
-        @sections[name][0] += n if ENABLED
+        current.sections[name][0] += n if ENABLED
       end
 
-      # Print and reset the totals of the busy period that just ended.
+      # Print and reset this thread's totals for the busy period that just ended.
       def report
-        return unless ENABLED && @busy_since
-        wall = clock-@busy_since
-        top = @sections.reject { |name,_| name.include?('/') }.sum { |_,(_,ms)| ms }
-        lines = @sections.sort_by { |name,_| name }.map do |name,(n,ms)|
+        return unless ENABLED
+        totals = current
+        return unless totals.busy_since
+        sections = totals.sections
+        wall = clock-totals.busy_since
+        top = sections.reject { |name,_| name.include?('/') }.sum { |_,(_,ms)| ms }
+        lines = sections.sort_by { |name,_| name }.map do |name,(n,ms)|
           format('  %-28s %7d x %10.1f ms  (%5.1f%%)%s', name, n, ms, 100*ms/wall, ms.zero? || n.zero? ? '' : format('  %.3f ms each', ms/n))
         end
-        warn format("citron profile: busy %.1f ms\n%s\n  %-28s %20.1f ms  (%5.1f%%)", wall, lines.join("\n"), 'other', wall-top,
-                    100*(wall-top)/wall)
-        @sections.clear
-        @busy_since = nil
+        thread = Thread.current.name
+        warn format("citron profile%s: busy %.1f ms\n%s\n  %-28s %20.1f ms  (%5.1f%%)", thread ? " (#{thread})" : '', wall,
+                    lines.join("\n"), 'other', wall-top, 100*(wall-top)/wall)
+        sections.clear
+        totals.busy_since = nil
+      end
+
+      private def current
+        Thread.current.thread_variable_get(:citron_profile) ||
+          Thread.current.thread_variable_set(:citron_profile, Totals.new(Hash.new { |h,k| h[k] = [0, 0.0] }, nil))
       end
     end
   end

@@ -1,6 +1,7 @@
 #include "bindings.h"
 #include "weights.h"
 #include "ggml-quants.h"
+#include <ruby/thread.h>
 
 static enum ggml_type weight_type(VALUE value) {
     int type = NUM2INT(value);
@@ -74,16 +75,38 @@ static VALUE unmap(VALUE self, VALUE mapping) {
     return Qnil;
 }
 
+typedef struct Gather {
+    const void *src;
+    const uint32_t *ids;
+    float *out;
+    int type, cols, count, copies, prefetch, status;
+    unsigned rows;
+} Gather;
+
+static void *gather_without_gvl(void *ptr) {
+    Gather *g = ptr;
+    g->status = citron_gather_rows(g->src, g->type, g->cols, g->rows, g->ids, g->count, g->copies, g->out, g->prefetch);
+    return NULL;
+}
+
+// Rows come from a file mapping and may fault in from disk (the n-gram table
+// is larger than RAM), so other threads, such as another GPU's, keep running.
+// The arguments stay referenced on this stack frame, so GC cannot free them.
 static VALUE gather(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE rows,
                     VALUE ids, VALUE count, VALUE copies, VALUE dest, VALUE prefetch) {
     enum ggml_type type = weight_type(format);
     int c = NUM2INT(cols), n = NUM2INT(count), repeat = NUM2INT(copies);
     unsigned r = NUM2UINT(rows);
     if (n < 0 || repeat < 1) rb_raise(rb_eArgError, "invalid gather dimensions");
-    const void *src = citron_buffer_input(mapping, product(row_bytes(type, c), r));
     size_t bytes = product(product((size_t)c * sizeof(float), repeat), n);
-    return INT2NUM(citron_gather_rows(src, type, c, r, citron_buffer_input(ids, n * sizeof(uint32_t)), n,
-                                 repeat, citron_buffer_output(dest, bytes), NUM2INT(prefetch)));
+    Gather g = {.src = citron_buffer_input(mapping, product(row_bytes(type, c), r)),
+                .ids = citron_buffer_input(ids, n * sizeof(uint32_t)), .out = citron_buffer_output(dest, bytes),
+                .type = type, .cols = c, .count = n, .copies = repeat, .prefetch = NUM2INT(prefetch), .rows = r};
+    rb_thread_call_without_gvl(gather_without_gvl, &g, NULL, NULL);
+    RB_GC_GUARD(mapping);
+    RB_GC_GUARD(ids);
+    RB_GC_GUARD(dest);
+    return INT2NUM(g.status);
 }
 
 static VALUE ple_rows(VALUE self, VALUE ids, VALUE count, VALUE history, VALUE depth,
