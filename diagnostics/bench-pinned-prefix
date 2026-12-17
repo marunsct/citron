@@ -1,0 +1,85 @@
+#!/usr/bin/env ruby
+# Pinned prefixes (--pin-prefixes): conversations that share a long system
+# message. Starts one server with --gpu LIST --pin-prefixes 2, then:
+#
+#   1. two conversations A and B with the opening and different questions:
+#      B's prefill pins the opening at its last 8192-token boundary;
+#   2. conversations C0..C3 (keyed) and U0..U3 (unkeyed), sent two at a
+#      time so both GPUs serve some: each should report the pin as cached
+#      tokens and prefill only the rest;
+#   3. each of those again with cache_prompt: false (no pin, no reuse), as
+#      the reference: the text must be the same, since prefill always
+#      stops at the 8192-token boundaries a pin is saved at.
+#
+#   diagnostics/bench-pinned-prefix [--gpu LIST] [--opening N] [--parallel P] MODEL.gguf [-- server options]
+require 'json'
+require 'net/http'
+require 'optparse'
+require 'tmpdir'
+
+gpu = '1,2'
+opening = 20_000
+parallel = 4
+port = 8099
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf [-- server options]"
+  opts.on('--gpu LIST', "Vulkan GPU index or list (default #{gpu})") { |v| gpu = v }
+  opts.on('--opening N', Integer, "About how many tokens the shared system message has (default #{opening})") { |v| opening = v }
+  opts.on('--parallel P', Integer, "Slots per GPU (default #{parallel})") { |v| parallel = v }
+  opts.on('--port P', Integer, "Server port (default #{port})") { |v| port = v }
+end
+args = parser.parse!
+abort parser.to_s if args.empty?
+model, *extra = args
+extra.shift if extra.first == '--'
+ROOT = File.expand_path('..', __dir__)
+
+# About 21 tokens a line.
+SYSTEM = "You are a harbour assistant. Reference log follows.\n" +
+         Array.new(opening/21) { |i| "Log #{i}: the tide ran #{%w[high low calm rough][i%4]} at #{i%24}:00.\n" }.join
+
+def chat(port, question, key, cache)
+  body = {messages: [{role: 'system', content: SYSTEM}, {role: 'user', content: question}], max_tokens: 96, temperature: 0,
+          reasoning_effort: 'off', cache_prompt: cache}
+  body[:prompt_cache_key] = key if key
+  Net::HTTP.start('127.0.0.1', port, read_timeout: 3600) do |http|
+    res = http.post('/v1/chat/completions', JSON.generate(body), 'Content-Type' => 'application/json')
+    raise "HTTP #{res.code}: #{res.body}" unless res.is_a?(Net::HTTPSuccess)
+    data = JSON.parse(res.body)
+    {text: data.dig('choices', 0, 'message', 'content').to_s, gpu: data.dig('timings', 'gpu'), prompt_ms: data.dig('timings', 'prompt_ms').to_f,
+     prompt: data.dig('usage', 'prompt_tokens'), cached: data.dig('usage', 'prompt_tokens_details', 'cached_tokens').to_i}
+  end
+end
+
+log = File.join(Dir.tmpdir, 'citron-pinned.log')
+pid = Process.spawn({'CITRON_PROFILE' => '1'}, File.join(ROOT, 'bin/citron'), '--listen', "127.0.0.1:#{port}", '--model', model,
+                    '--gpu', gpu, '--parallel', parallel.to_s, '--pin-prefixes', '2', *extra, out: log, err: log)
+puts "# server log #{log}"
+begin
+  1800.times do
+    raise 'server exited' if Process.waitpid(pid, Process::WNOHANG)
+    props = (JSON.parse(Net::HTTP.get(URI("http://127.0.0.1:#{port}/props"))) rescue nil)
+    break if props && (props['replicas'] || [{'state' => 'ready'}]).all? { |r| r['state'] == 'ready' }
+    sleep 1
+  end
+  line = ->(label, r, note) { puts format('%-6s GPU %-4s %6d prompt tokens, %6d cached, prefill %8.1f ms; %s', label, r[:gpu].inspect, r[:prompt], r[:cached], r[:prompt_ms], note) }
+  %w[A B].each { |k| line.(k, chat(port, "Question #{k}: summarise the tides.", k, true), 'pins the opening' ) }
+  questions = Array.new(8) { |i| "Question #{i}: when was the tide #{%w[high low calm rough][i%4]} last?" }
+  served = questions.each_slice(2).with_index.flat_map do |pair, j|
+    pair.each_with_index.map do |q, i|
+      n = 2*j + i
+      Thread.new { [n, chat(port, q, n.even? ? "C#{n}" : nil, true)] }
+    end.map(&:value)
+  end
+  mismatches = 0
+  served.each do |n, r|
+    ref = chat(port, questions[n], "ref#{n}", false)
+    same = r[:text] == ref[:text]
+    mismatches += 1 unless same
+    line.(n.even? ? "C#{n}" : "U#{n}", r, format('reference prefill %.1f ms; %s', ref[:prompt_ms], same ? 'same text' : 'TEXT DIFFERS'))
+  end
+  puts format('%d of %d pinned conversations gave the reference text', served.size - mismatches, served.size)
+ensure
+  Process.kill('TERM', pid) rescue nil
+  Process.wait(pid) rescue nil
+end
