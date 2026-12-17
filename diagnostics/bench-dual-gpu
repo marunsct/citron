@@ -157,16 +157,16 @@ begin
   puts format('cross-GPU: %d of 4 prompts identical on both GPUs', 4 - mismatches)
   if parallel >= 3
     [['keyed', ->(tag) { "move-#{tag}" }], ['unkeyed', ->(_) { nil }]].each do |label, key|
-      # Distinct tags: an unkeyed conversation identical to an earlier one
-      # would resume that one's longer state from the shared store instead.
-      _, home = conversation(port, "home-#{label}", key.('home'), false, decode)
+      # The reference serves the same two turns, cached, without a move. It
+      # is keyed ('ref-...') so that an unkeyed moved conversation cannot
+      # resume its state (unkeyed requests only match unkeyed entries), and
+      # it is cached like the moved turn because prefill widths change rounding.
+      first_ref, ref = conversation(port, "moved-#{label}", "ref-#{label}", false, decode)
       first_moved, moved = conversation(port, "moved-#{label}", key.('moved'), true, decode)
-      second = [{role: 'user', content: "moved-#{label}\n#{PROMPT}"}, {role: 'assistant', content: first_moved[:text]},
-                {role: 'user', content: 'Continue the story.'}]
-      fresh = chat(port, nil, 128, messages: second, cache: false)
-      puts format('move %-8s home GPU %s, second turn on GPU %s: %d of %d prompt tokens cached (at home %d); %s',
-                  label, first_moved[:gpu], moved[:gpu], moved[:cached].to_i, moved[:prompt].to_i, home[:cached].to_i,
-                  moved[:text] == fresh[:text] ? 'same text as uncached' : 'TEXT DIFFERS from the uncached turn')
+      puts format('move %-8s home GPU %s, second turn on GPU %s: %d of %d prompt tokens cached (unmoved %d of %d); %s',
+                  label, first_moved[:gpu], moved[:gpu], moved[:cached].to_i, moved[:prompt].to_i,
+                  ref[:cached].to_i, ref[:prompt].to_i,
+                  first_moved[:text] == first_ref[:text] && moved[:text] == ref[:text] ? 'same text as unmoved' : 'TEXT DIFFERS from the unmoved turn')
     end
     puts "  (see 'parked ... for another GPU' in #{File.join(Dir.tmpdir, 'citron-dual-dual.log')})"
   end
