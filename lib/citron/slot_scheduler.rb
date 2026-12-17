@@ -9,7 +9,7 @@ module Citron
   # Requests are admitted in arrival order while a slot is free. A request
   # whose sampling configuration needs differently recorded graphs waits
   # until the running ones finish; later arrivals queue behind it.
-  class Scheduler
+  class SlotScheduler
     Cancelled = PromptCache::Cancelled
     Job = Struct.new(:work, :configuration, :events, :fiber, :cancelled, :prepare)
 

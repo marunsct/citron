@@ -1,5 +1,5 @@
 require 'minitest/autorun'
-require_relative '../lib/citron/scheduler'
+require_relative '../lib/citron/slot_scheduler'
 
 class SlotsTest < Minitest::Test
   # Device regions hold [tokens, attention rows]; region 0 is live.
@@ -130,7 +130,7 @@ class SlotsTest < Minitest::Test
   end
 
   def test_scheduler_interleaves_requests_and_queues_beyond_the_slots
-    scheduler = Citron::Scheduler.new(2)
+    scheduler = Citron::SlotScheduler.new(2)
     log = Queue.new
     work = lambda do |name|
       lambda do |pause, out|
@@ -157,7 +157,7 @@ class SlotsTest < Minitest::Test
   end
 
   def test_scheduler_waits_for_a_compatible_configuration
-    scheduler = Citron::Scheduler.new(4)
+    scheduler = Citron::SlotScheduler.new(4)
     log = Queue.new
     gate = Queue.new
     first = Thread.new do
@@ -174,7 +174,7 @@ class SlotsTest < Minitest::Test
   end
 
   def test_client_disconnect_cancels_at_the_next_pause
-    scheduler = Citron::Scheduler.new(1)
+    scheduler = Citron::SlotScheduler.new(1)
     reached = Queue.new
     work = lambda do |pause, out|
       100.times do |i|

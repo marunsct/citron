@@ -4,7 +4,7 @@ require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
-require_relative 'scheduler'
+require_relative 'slot_scheduler'
 
 module Citron
   class Server
@@ -127,12 +127,12 @@ module Citron
       @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
                                storage:cache_storage,images:@images,slots:parallel)
-      @scheduler = Scheduler.new(parallel)
+      @slot_scheduler = SlotScheduler.new(parallel)
       @created = Time.now.to_i
     end
 
     def close
-      @scheduler&.close
+      @slot_scheduler&.close
       @cache.close
       @images&.close
       Vocab.close(@vocab)
@@ -183,7 +183,7 @@ module Citron
     private
 
     def properties
-      {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: @scheduler.slots,
+      {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: @slot_scheduler.slots,
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
@@ -196,8 +196,8 @@ module Citron
     # Requests are not pinned to a slot id for their whole life (a slot's
     # sequence can move between device regions), so report occupancy.
     def slots
-      busy = @scheduler.processing
-      Array.new(@scheduler.slots) { |id| {id: id, is_processing: id < busy, n_ctx: @capacity} }
+      busy = @slot_scheduler.processing
+      Array.new(@slot_scheduler.slots) { |id| {id: id, is_processing: id < busy, n_ctx: @capacity} }
     end
 
     def error(res, status, message, code = nil)
@@ -278,7 +278,7 @@ module Citron
                       stats[:predicted_n], stats[:predicted_per_second])
           [reason, usage, stats]
         end
-        @scheduler.run(configuration, work, prepare: -> { @cache.prepare(sampling, ids) }, &deliver)
+        @slot_scheduler.run(configuration, work, prepare: -> { @cache.prepare(sampling, ids) }, &deliver)
       end
       if stream
         stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate,
