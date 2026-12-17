@@ -148,6 +148,23 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  def test_generation_skips_a_checkpoint_close_to_the_previous_one
+    with_cache do |c|
+      target = c.instance_variable_get(:@target) || (c.prepare(@sampling,[1]); c.instance_variable_get(:@target))
+      def target.step(id) = (@tokens << id; [7,1.0].pack('L<e'))
+      Citron::Vocab.stub(:eog?, ->(_,_) { false }) do
+        short = Array.new(Citron::PromptCache::MIN_TAIL) { |i| 100+i }
+        c.generate(short,2,sampling:@sampling,seed:1,reuse:true,key:'a') { }
+        assert_empty c.instance_variable_get(:@checkpoints)
+        long = Array.new(Citron::PromptCache::MIN_TAIL+1) { |i| 200+i }
+        c.generate(long,2,sampling:@sampling,seed:1,reuse:true,key:'b') { }
+        assert_equal [long.size-1], c.instance_variable_get(:@checkpoints).keys
+        # A prompt-only request still saves its end.
+        assert_equal short.size-1, (warm(c,short,'c'); c.instance_variable_get(:@checkpoints).keys.max)
+      end
+    end
+  end
+
   def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used
     with_cache do |cache|
       %w[A B C D].each { |k| assert_equal 0,warm(cache,[1,k,3],k) }

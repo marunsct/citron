@@ -1,0 +1,70 @@
+#!/usr/bin/env ruby
+# Where served batched decode spends its time. Starts `bin/citron --listen`
+# with CITRON_PROFILE=1, warms it up, then runs concurrent decode with
+# bench-parallel-slots --details: the short "count" prompt (whose replies
+# stop early) and a prompt that writes for the whole --decode budget. After
+# each run it prints the GPU thread's profile for that run.
+#
+#   diagnostics/profile-batched-server [--parallel N] [--concurrent N] [--decode N] [--port P] MODEL.gguf [-- server options]
+require 'json'
+require 'net/http'
+require 'optparse'
+require 'tmpdir'
+
+parallel = 8
+concurrent = 8
+decode = 256
+port = 8094
+story = 'Write a long, detailed story about a lighthouse keeper and a storm. Do not stop early.'
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf [-- server options]"
+  opts.on('--parallel N', Integer, "Server slots (default #{parallel})") { |v| parallel = v }
+  opts.on('--concurrent N', Integer, "Concurrent requests (default #{concurrent})") { |v| concurrent = v }
+  opts.on('--decode N', Integer, "Tokens per request (default #{decode})") { |v| decode = v }
+  opts.on('--port P', Integer, "Server port (default #{port})") { |v| port = v }
+end
+args = parser.parse!
+abort parser.to_s if args.empty?
+model, *extra = args
+extra.shift if extra.first == '--'
+root = File.expand_path('..', __dir__)
+url = "http://127.0.0.1:#{port}"
+bench = File.join(root, 'diagnostics/bench-parallel-slots')
+log = File.join(Dir.tmpdir, "citron-profile-#{Process.pid}.log")
+
+pid = Process.spawn({'CITRON_PROFILE' => '1'}, File.join(root, 'bin/citron'), '--listen', "127.0.0.1:#{port}", '--model', model,
+                    '--parallel', parallel.to_s, *extra, out: log, err: log)
+begin
+  600.times do
+    raise 'server exited' if Process.waitpid(pid, Process::WNOHANG)
+    begin
+      break if Net::HTTP.get_response(URI("#{url}/health")).is_a?(Net::HTTPSuccess)
+    rescue SystemCallError, IOError
+    end
+    sleep 1
+  end
+  seen = 0
+  profile = lambda do
+    sleep 0.5
+    text = File.binread(log)
+    fresh = text[seen..]
+    seen = text.bytesize
+    fresh.each_line.chunk_while { |_,b| b.start_with?('  ') }.each do |lines|
+      puts '```', lines.join, '```' if lines.first.start_with?('citron profile')
+    end
+    puts
+  end
+  system(bench, '--url', url, '--decode-only', '--concurrent', '1', '--decode', '8', out: File::NULL, exception: true)
+  sleep 0.5
+  seen = File.size(log)
+  [['count prompt', []], ['story prompt', ['--prompt', story]]].each do |name, options|
+    puts "# #{name}, --parallel #{parallel} #{extra.join(' ')}"
+    $stdout.flush
+    system(bench, '--url', url, '--decode-only', '--details', '--concurrent', concurrent.to_s, '--decode', decode.to_s, *options,
+           exception: true)
+    profile.call
+  end
+ensure
+  Process.kill('TERM', pid) rescue nil
+  Process.wait(pid) rescue nil
+end

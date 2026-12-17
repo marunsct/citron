@@ -29,9 +29,12 @@ module Citron
 
     def self.write_state(arena, ranges, data)
       ranges.each_with_index do |(offset,words),i|
-        arena[offset*4,words*4] = data ? data.fetch(i) : "\0" * (words*4)
+        arena[offset*4,words*4] = data ? data.fetch(i) : zeros(words*4)
       end
     end
+
+    # Resetting a sequence writes the same few range sizes of zeros each time.
+    def self.zeros(bytes) = (@zeros ||= {})[bytes] ||= ("\0" * bytes).freeze
 
     class TransferArena
       attr_reader :bytesize

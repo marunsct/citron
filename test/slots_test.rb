@@ -275,6 +275,32 @@ class SlotsTest < Minitest::Test
     scheduler&.close
   end
 
+  def test_a_new_request_joins_running_steps_without_waiting_a_quantum
+    scheduler = Citron::SlotScheduler.new(2, quantum: 32)
+    step = Class.new do
+      attr_reader :calls, :pending
+      def initialize = (@calls, @pending = [], [])
+      def call = (sleep 0.005; @calls << @pending.sort; @pending = [])
+    end.new
+    stepper = lambda do |name, steps|
+      lambda do |pause,_|
+        steps.times { step.pending << name; pause.call(step) }
+      end
+    end
+    a = Thread.new { scheduler.run(:same, stepper.call('a', 40)) { } }
+    sleep 0.001 until step.calls.size >= 3
+    b = Thread.new { scheduler.run(:same, stepper.call('b', 10)) { } }
+    [a, b].each(&:join)
+    calls = step.calls
+    joint = calls.index(%w[a b])
+    # Before, b waited for a quantum of a's steps (and then stepped alone).
+    assert joint && joint <= 8, calls.inspect
+    assert_equal 10, calls.count(%w[a b]), calls.inspect
+    refute_includes calls, %w[b]
+  ensure
+    scheduler&.close
+  end
+
   def test_client_disconnect_cancels_at_the_next_pause
     scheduler = Citron::SlotScheduler.new(1)
     reached = Queue.new
