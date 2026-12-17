@@ -122,6 +122,7 @@ module Citron
                     stop: nil, emitted_anchor: false)
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
+      carry = {} if ENV['CITRON_DFLASH2_REUSE'] == '1'
       emit = lambda do |id|
         break false if Vocab.eog?(vocab,id)
         yield id
@@ -149,7 +150,8 @@ module Citron
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         round_start = t if adaptive
         history = v.penalty_history if sampling.penalties? && v.respond_to?(:penalty_history)
-        proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive,history:history)
+        handle.flush_injection if carry&.key?(:reuse)
+        proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive,history:history,carry:carry)
         elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         block = [anchor]+proposals.map(&:first)
@@ -159,6 +161,7 @@ module Citron
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         v.commit(1+good,defer:true)
         handle.inject(pos,1+good,defer:true)
+        DFlash2.carry_over(carry,good,proposals.size,next_id,width) if carry
         elapsed[:commit] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         adaptive.observe(good,Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start) if adaptive
         rounds += 1
@@ -177,13 +180,19 @@ module Citron
     # on the recent tokens, then the request's top-k, top-p and min-p.
     # Verification is exact for any proposal distribution; a closer one is
     # accepted more often.
-    def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil,history:nil)
-      raw = handle.lattice(pos,anchor)
-      predecessor = 0
+    #
+    # carry (experimental, CITRON_DFLASH2_REUSE=1): a Hash kept by the
+    # caller between rounds. After a rejection whose correction is one of
+    # the 16 candidates at its position, the lattice already holds the
+    # later positions' scores conditioned on it, so the next round draws
+    # from those instead of running the drafter again (see carry_over).
+    def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil,history:nil,carry:nil)
+      raw, first, predecessor = carry&.delete(:reuse) || [handle.lattice(pos,anchor),0,0]
+      carry&.update(raw:raw,first:first)
       proposals = []
       confidences = [] if adaptive
       recent = (history + [anchor]).last(Sampling::HISTORY) if history
-      (width-1).times do |i|
+      (first...width-1).each do |i|
         ids = raw.byteslice(i*1088,64).unpack('e16').map(&:to_i)
         logits = raw.byteslice(i*1088+64*(1+predecessor),64).unpack('e16')
         logits = sampling.penalize(ids,logits,recent) if recent
@@ -205,6 +214,21 @@ module Citron
         recent = (recent + [id]).last(Sampling::HISTORY) if recent
       end
       adaptive ? proposals.first(adaptive.choose(confidences,min_confidence)) : proposals
+    end
+
+    # Fewest lattice positions left after a rejection worth a round
+    # without a new forecast.
+    MIN_REUSE = 2
+
+    # After a round that verified `proposed` proposals and kept `good`:
+    # arrange for the next round to reuse the lattice when the token that
+    # replaced the rejected proposal is one of that position's candidates.
+    def self.carry_over(carry,good,proposed,next_id,width)
+      raw, first = carry.values_at(:raw,:first)
+      rejected = first+good
+      return if good == proposed || width-1-(rejected+1) < MIN_REUSE
+      index = raw.byteslice(rejected*1088,64).unpack('e16').index(next_id.to_f)
+      carry[:reuse] = [raw,rejected+1,index] if index
     end
 
     # Return accepted draft tokens plus one correction (or bonus) drawn from
