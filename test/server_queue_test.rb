@@ -134,4 +134,47 @@ class ServerQueueTest < Minitest::Test
     @cache.release
     assert_equal '200', after.value.code
   end
+
+  # return_progress (sent by the built-in web chat) once made every request
+  # fail with "Inference failed": progress events reached a three-argument
+  # deliver lambda with two arguments.
+  def test_stream_with_return_progress_reports_prefill_and_text
+    @cache.release
+    res = post(stream: true, return_progress: true, prompt_cache_key: 'p')
+    assert_equal '200', res.code
+    events = res.body.scan(/^data: (.*)$/).flatten
+    assert_equal '[DONE]', events.pop
+    events = events.map { |e| JSON.parse(e) }
+    refute events.any? { |e| e['error'] }, res.body
+    progress = events.filter_map { |e| e['prompt_progress'] }
+    refute_empty progress
+    assert_equal({'total' => 2, 'cache' => 0, 'processed' => 2}, progress.last.slice('total', 'cache', 'processed'))
+    assert_equal 'x', events.map { |e| e.dig('choices', 0, 'text') }.join
+    assert_equal 'length', events.last.dig('choices', 0, 'finish_reason')
+  end
+
+  def test_non_streaming_with_return_progress_returns_text
+    @cache.release
+    res = post(return_progress: true, prompt_cache_key: 'p')
+    assert_equal '200', res.code
+    body = JSON.parse(res.body)
+    assert_equal 'x', body.dig('choices', 0, 'text')
+    assert_equal 2, body.dig('timings', 'prompt_n')
+  end
+
+  def test_chat_stream_with_return_progress_reports_prefill_and_content
+    @stubs << [Citron::Chat, :tokens, [11,12]]
+    @originals << Citron::Chat.singleton_class.instance_method(:tokens).tap { Citron::Chat.define_singleton_method(:tokens) { |*| [11,12] } }
+    @cache.release
+    http = Net::HTTP.new('127.0.0.1', @port)
+    http.read_timeout = 5
+    req = Net::HTTP::Post.new('/v1/chat/completions', 'Content-Type' => 'application/json')
+    req.body = JSON.generate(messages: [{role: 'user', content: 'Hi'}], max_tokens: 1, stream: true, return_progress: true)
+    res = http.request(req)
+    assert_equal '200', res.code
+    events = res.body.scan(/^data: (\{.*\})$/).flatten.map { |e| JSON.parse(e) }
+    refute events.any? { |e| e['error'] }, res.body
+    refute_empty events.filter_map { |e| e['prompt_progress'] }
+    assert_equal 'x', events.filter_map { |e| e.dig('choices', 0, 'delta', 'content') }.join
+  end
 end
