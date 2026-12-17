@@ -401,6 +401,45 @@ class SlotsTest < Minitest::Test
     cache&.close
   end
 
+  # Two or three draft requests batch until both ways have been measured,
+  # then keep whichever is faster.
+  def test_few_draft_requests_speculate_in_turns_while_that_measures_faster
+    cache = Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',slots:4)
+    window = ->(rate) { Struct.new(:rate).new(rate) }
+    set = lambda do |rates,period|
+      cache.instance_variable_set(:@decoding,Array.new(4) { |i| i < rates.size })
+      cache.instance_variable_set(:@windows,rates.map { |r| window.call(r) })
+      cache.instance_variable_set(:@period,period)
+      cache.send(:crowded?)
+    end
+    refute set.call([300.0],{}), 'a lone request speculates'
+    assert set.call([300.0,300.0],{}), 'batched steps are measured first'
+    refute set.call([300.0,nil],{2=>0.008}), 'then each drafter'
+    refute set.call([340.0,340.0],{2=>0.008}), '340 tok/s speculating beats 250 batched'
+    assert set.call([190.0,190.0],{2=>0.008}), '190 does not'
+    assert set.call([340.0,190.0],{2=>0.008}), 'the mean decides'
+    assert set.call([900.0]*4,{4=>0.011}), 'four or more always batch'
+    fixed = Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',slots:4,draft_batch_adapt:false)
+    fixed.instance_variable_set(:@decoding,[true,true,false,false])
+    fixed.instance_variable_set(:@windows,[window.call(900.0)]*2)
+    fixed.instance_variable_set(:@period,{2=>0.008})
+    assert fixed.send(:crowded?)
+  ensure
+    cache&.close
+    fixed&.close
+  end
+
+  def test_adaptive_window_reports_its_rate_after_enough_rounds
+    w = Citron::DFlash2::AdaptiveWindow.new
+    11.times { w.observe_plain(0.005) }
+    assert_nil w.rate
+    w.observe_plain(0.005)
+    assert_in_delta 200.0, w.rate, 1e-6
+    w.choose([0.9,0.9],0.35)
+    w.observe(2,0.006)
+    assert_operator w.rate, :>, 200.0
+  end
+
   def test_a_lone_draft_request_only_speculates
     cache = Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',slots:2)
     target = DraftTarget.new(2)
