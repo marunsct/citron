@@ -24,7 +24,17 @@ module Citron
         @rounds = @shortened = @lengthened = 0
         @empty = @rest = 0
         @pause = REST
+        @tokens = @seconds = 0.0
+        @measured = 0
       end
+
+      # Tokens committed per second of decoding with the drafter (rests
+      # included), over the recent rounds; nil until MEASURED of them ran.
+      MEASURED = 12
+      def rate = @measured >= MEASURED && @seconds.positive? ? @tokens/@seconds : nil
+
+      # A token decoded without the drafter, during a rest.
+      def observe_plain(seconds) = measure(1,seconds)
 
       # After this many rounds in a row whose best choice was to verify no
       # proposal, the drafter is not paying for itself: decode REST tokens
@@ -80,6 +90,7 @@ module Citron
         @unit = @unit ? 0.9*@unit+0.1*unit : unit
         @cost[n] = 0.8*cost(n)+0.2*seconds
         @rounds += 1
+        measure(1+accepted,seconds)
         @hits.map! { |v| v*0.97 }
         @seen.map! { |v| v*0.97 }
         # After the first rejection, later rows have a different history.
@@ -91,6 +102,12 @@ module Citron
       end
 
       private
+
+      def measure(tokens,seconds)
+        @tokens = 0.9*@tokens+tokens
+        @seconds = 0.9*@seconds+seconds
+        @measured += 1
+      end
 
       def bucket(p) = [(p*8).to_i,7].min
       def cost(n) = @cost[n] || @unit*RELATIVE_COST.fetch(n)
@@ -122,8 +139,10 @@ module Citron
         pos = v.position
         if pos+width>capacity || adaptive&.rest?
           handle.flush_injection
+          t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           anchor = sampling.sample(v.step(anchor),rng)
           handle.inject(pos,1)
+          adaptive&.observe_plain(Process.clock_gettime(Process::CLOCK_MONOTONIC)-t)
           live = emit.call(anchor)
           next
         end
