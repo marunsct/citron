@@ -68,7 +68,7 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'slot-quantum must be positive' unless v.positive?
     server_options[:quantum] = v
   end
-  opts.on('--[no-]batch-decode', 'With --parallel, decode the requests in different slots in one batched GPU step (default on; off with --langfix)') do |v|
+  opts.on('--[no-]batch-decode', 'With --parallel, decode the requests in different slots in one batched GPU step (default on)') do |v|
     server_options[:batch_decode] = v
   end
   opts.on('--draft-batch-min N', Integer, 'With --draft and batched decode, batch once N requests decode at once; fewer speculate (default 2)') do |v|

@@ -441,8 +441,6 @@ module Citron
       flush_deferred
       @slot_contexts ||= Array.new(slots) { empty_context }
       contexts = regions.map { |r| r.zero? ? live_context : @slot_contexts[r] }
-      # The language phase still has one state per graph.
-      raise ArgumentError, 'batched decode does not support langfix yet' if contexts.any?(&:langfix_phase)
       raise RangeError, 'input exceeds context' if contexts.any? { |c| c.position >= @capacity }
       unless @batch_regions == regions
         Profile.time('step/host regions') { @active.each { |g,_,arena| g.write_batch_rows(arena,regions) } }
@@ -459,6 +457,9 @@ module Citron
         graph,_,arena = @active.last
         penalties = Profile.time('step/host penalties') { graph.write_penalty_rows(arena,contexts.map(&:penalty_history),ids,settings) }
       end
+      # Each row's language phase belongs to its own sequence.
+      graph,_,arena = @active.last
+      graph.write_langfix_rows(arena,contexts.map(&:langfix_phase),ids) if graph.langfix?
       Profile.time("step/rows #{rows.size}/gpu") { run(Qwen4PromptGraph::BATCH_MODES.fetch(rows.size),true) }
       Profile.time('step/host after') do
         contexts.each_with_index do |c,i|
