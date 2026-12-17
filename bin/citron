@@ -61,7 +61,7 @@ parser = OptionParser.new do |opts|
   opts.on('--repetition-penalty N', '--repetition-penaly N', Float, 'Repetition penalty for recent tokens (default 1)') { |v| request_defaults[:repetition_penalty] = v }
   opts.separator ''
   opts.separator 'Server options (--listen)'
-  opts.on('--cache-sessions N', Integer, 'Cached sessions including the active one (default 4)') do |v|
+  opts.on('--cache-sessions N', Integer, 'Cached sessions including the active one, per GPU (default 4)') do |v|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v
   end
@@ -83,9 +83,13 @@ parser = OptionParser.new do |opts|
   opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
     server_options[:cache_storage] = v.to_sym
   end
-  opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB (default 8192, or 10240 split between the GPUs of a --gpu list)') do |v|
+  opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB (default 8192, or 10240 shared by the GPUs of a --gpu list)') do |v|
     raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
+  end
+  opts.on('--cache-size-max MIB', Integer, 'Let the prompt cache grow to MIB while the host has 4 GiB available (default --cache-size, or 20480 with a --gpu list)') do |v|
+    raise OptionParser::InvalidArgument, 'cache-size-max must be nonnegative' if v.negative?
+    server_options[:cache_limit] = v
   end
   opts.on('--queue-depth N', Integer, 'Requests that may wait for the GPU before new ones get 503 (default 8)') do |v|
     raise OptionParser::InvalidArgument, 'queue-depth must be nonnegative' if v.negative?

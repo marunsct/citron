@@ -1,60 +1,8 @@
-require 'tmpdir'
 require_relative 'generation'
+require_relative 'session_store'
 require_relative 'profile'
 
 module Citron
-  # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
-  # it is opened: they cost disk space instead of memory, and the space is
-  # freed whenever the process exits. The page cache keeps recent ones warm.
-  class SpillFile
-    def self.open
-      path = File.join(Dir.tmpdir,"citron-#{Process.pid}-#{Random.rand(1<<32).to_s(16)}")
-      io = File.open(path,File::RDWR|File::CREAT|File::EXCL,0600)
-      File.unlink(path)
-      io
-    rescue SystemCallError
-      io&.close
-      raise
-    end
-
-    def initialize(slot_bytes)
-      @io = self.class.open
-      @slot, @free, @refs = slot_bytes, [], []
-    end
-
-    # Save each state range directly, without joining a whole checkpoint in RAM.
-    def store(parts)
-      raise ArgumentError, 'checkpoint larger than its slot' if parts.sum(&:bytesize) > @slot
-      index = @free.last || @refs.size
-      pos = index*@slot
-      parts.each do |data|
-        raise IOError, 'short checkpoint write' unless @io.pwrite(data,pos) == data.bytesize
-        pos += data.bytesize
-      end
-      @free.pop
-      @refs[index] = 1
-      index
-    end
-
-    def load(index,sizes)
-      pos = index*@slot
-      sizes.map do |bytes|
-        data = @io.pread(bytes,pos)
-        raise IOError, 'short checkpoint read' unless data.bytesize == bytes
-        pos += bytes
-        data
-      end
-    end
-
-    # An unkeyed fork may still use a checkpoint held by the parked branch.
-    def retain(index) = @refs[index] += 1
-    def release(index)
-      @refs[index] -= 1
-      @free << index if @refs[index].zero?
-    end
-    def close = @io.close
-  end
-
   # Resident sequences, one per GPU slot. The token history describes the KV
   # actually written on device, including any accepted draft tokens.
   # Checkpoints only belong to this history.
@@ -73,11 +21,25 @@ module Citron
     MIN_TAIL = 64
     # owned: the target state belongs to this entry alone (no checkpoint
     # shares it), so its strings can be reused once the entry goes.
-    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned)
+    # layout: sizes that tie the bytes to the graphs that wrote them; every
+    # replica of a server records the same graphs, so any can resume it.
+    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned, :layout)
     # Spare sets of recurrent-state strings kept for the next snapshot.
     # Filling fresh 60 MB allocations costs several times the copy itself.
     STATE_POOL = 2
     Idle = Struct.new(:key, :checkpoints, :draft)
+    # A slot's conversation as other threads see it (#residents): chain holds
+    # one hash per CHAIN_BLOCK tokens of its prefix.
+    Resident = Struct.new(:slot, :key, :size, :chain, :busy)
+    CHAIN_BLOCK = 64
+
+    # Cumulative hashes of tokens, one per whole block: equal leading
+    # entries mean equal prefixes (barring hash collisions), so a router can
+    # compare prompts with conversations held by other threads cheaply.
+    def self.chain(tokens)
+      h = 0
+      (0...tokens.size/CHAIN_BLOCK).map { |i| h = [h, tokens[i*CHAIN_BLOCK, CHAIN_BLOCK]].hash }
+    end
     # CITRON_SLOT_TRACE=1 logs the cost of every slot switch.
     TRACE = ENV['CITRON_SLOT_TRACE'] == '1'
     attr_reader :cached_tokens, :slots
@@ -88,8 +50,11 @@ module Citron
     # draft_batch_min requests are decoding, and otherwise joins the batched
     # steps (one token per row), switching back once the others finish.
     # Langfix requests always decode alone.
+    # store: the SessionStore that parked sessions go to, shared by the
+    # replicas of a server with several GPUs; by default a store of its own
+    # with ram_mib and storage.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2)
+                   storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
@@ -99,24 +64,43 @@ module Citron
       @pending = []
       @state_pool = []
       reset_slots
-      raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
-      @file_backed = storage == :file
+      @own_store = !store
+      @store = store || SessionStore.new(ram_mib: ram_mib, storage: storage)
+      @store.register(self)
+      @file_backed = @store.file_backed
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
-      @session_limit, @budget = sessions, ram_mib*1024**2
-      @parked = []
+      @session_limit = sessions
+      # The store's list, read by tests and diagnostics; change it through the store.
+      @parked = @store.entries
       @checkpoints = {}
       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
     end
 
     def close
-      trim_parked(0,0)
       release_graph
-      @spill&.close
+      @store.close if @own_store
+    end
+
+    attr_reader :store
+
+    # Host bytes held by checkpoints of resident sequences (see SessionStore).
+    def checkpoint_bytes
+      return 0 unless @target
+      (@checkpoints.size + @idle.sum { |entry| entry ? entry.checkpoints.size : 0 }) * state_bytes
+    rescue StandardError
+      0
+    end
+
+    # The entry's recurrent-state strings may fill this cache's next snapshot.
+    def recycle_parked(entry)
+      recycle(entry.target.first) if entry.owned && entry.target.is_a?(Array)
     end
 
     private def release_graph
+      @residents = [].freeze
+      @chains = nil
       @lifetime&.close
       @lifetime = @configuration = @target = @drafter = nil
       @state_pool.clear
@@ -228,7 +212,8 @@ module Citron
       target, draft = entry
       return [target,draft] unless @file_backed && target
       slot, sizes, history = target
-      parts = @spill.load(slot,sizes)
+      # Another replica may have spilled this one.
+      parts = (@spill ||= @store.spill).load(slot,sizes)
       draft = [draft[0],draft[1],parts.pop(draft.last)] if draft
       [[parts,history],draft]
     end
@@ -250,7 +235,7 @@ module Citron
         parts += ranges
         draft = [first,next_pos,ranges.size]
       end
-      @spill ||= SpillFile.new(state_bytes)
+      @spill ||= @store.spill(state_bytes)
       index = @spill.store(parts)
       recycle(target.first)
       [[index,parts.map(&:bytesize),target.last],draft]
@@ -375,6 +360,52 @@ module Citron
         @busy[slot] = false
         @decoding[slot] = false
       end
+      publish
+    end
+
+    private def publish
+      return @residents = [].freeze unless @target
+      @chains ||= {}
+      @residents = (0...@slots).map do |s|
+        tokens = slot_tokens(s)
+        memo = @chains[s]
+        unless memo && memo[0] == tokens.size && memo[1] == tokens.last
+          memo = @chains[s] = [tokens.size, tokens.last, PromptCache.chain(tokens).freeze]
+        end
+        Resident.new(s, slot_key(s), tokens.size, memo[2], @busy[s]).freeze
+      end.freeze
+    rescue StandardError
+      @residents = [].freeze
+    end
+
+    # The resident conversations, as of the end of the last request here.
+    # Safe to read from any thread: the list is replaced, never changed.
+    def residents = @residents || []
+
+    # Move the idle conversation in slot (holding key and size tokens) to
+    # the store and empty the slot, so that another replica can resume it.
+    # Runs on this cache's GPU thread between turns. False if the slot no
+    # longer holds that conversation or it does not fit the store.
+    def move_out(slot, key, size)
+      return false unless @target && slot < @slots && !@busy[slot] && size.positive?
+      return false unless slot_key(slot) == key && slot_tokens(slot).size == size
+      @busy[slot] = true
+      graphs = @lifetime
+      activate(slot)
+      return false unless park
+      @target.rewind(0, nil)
+      @drafter&.rewind(nil)
+      self.checkpoints = {}
+      @key = nil
+      true
+    rescue Cancelled, Stale
+      raise
+    rescue StandardError
+      release_graph
+      raise
+    ensure
+      @busy[slot] = false if graphs && @lifetime.equal?(graphs)
+      publish
     end
 
     # Run every waiting decode step: up to 8 rows share one batched step;
@@ -543,15 +574,13 @@ module Citron
       best = nil
       position = active
       if reuse
-        @parked.each do |entry|
-          next unless entry.key == key
+        best, position = @store.claim(key, active, layout) do |entry|
           n = reusable(entry.tokens,entry.checkpoints,ids,boundary)
-          next if key.nil? && n*4 < entry.tokens.size
-          best, position = entry, n if n > position
+          n unless key.nil? && n*4 < entry.tokens.size
         end
+        position ||= active
       end
       if best
-        @parked.delete_if { |entry| entry.equal?(best) }
         resume(best,position)
       elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size))
         park
@@ -579,35 +608,29 @@ module Citron
     end
 
     def state_bytes = @target.state_bytes + (@drafter&.state_bytes || 0)
-    def parked_bytes = @parked.sum(&:bytes)
+    def parked_bytes = @store.parked_bytes
 
-    def discard(entry)
-      recycle(entry.target.first) if entry.owned && entry.target.is_a?(Array)
-      return unless @file_backed
-      entry.kv.close
-      @spill.release(entry.target.first)
-      entry.checkpoints.each_value { |target,_| @spill.release(target.first) }
+    # Sizes a parked entry's bytes depend on; nil for stand-in targets.
+    def layout
+      [state_bytes, @target.kv_bytes(4096)] if @target.respond_to?(:kv_bytes)
     end
 
-    def trim_parked(count, reserved_bytes)
-      discard(@parked.shift) while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
-    end
+    def discard(entry) = @store.discard(entry, self)
+
+    def trim_parked(count, reserved_bytes) = @store.trim(count, reserved_bytes, self)
 
     def park(max_entries = @session_limit-1)
       tokens = @target.tokens
       return if tokens.empty? || max_entries.zero?
+      budget = @store.budget
       bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
-      return if bytes > @budget
-      if @key && (old = @parked.find { |entry| entry.key == @key })
-        @parked.delete(old)
-        discard(old)
-      end
+      return if bytes > budget
       points = @checkpoints.dup
       # A prefill-only request already saved the live end of the sequence.
       tip = points.delete(tokens.size)
-      points.shift until points.empty? || bytes + points.size*state_bytes <= @budget
+      points.shift until points.empty? || bytes + points.size*state_bytes <= budget
       bytes += points.size*state_bytes
-      trim_parked(max_entries-1, bytes)
+      @store.make_room(@key, max_entries-1, bytes, self)
       kv = @file_backed ? SpillFile.open : []
       begin
         @target.transfer_kv(tokens.size,kv)
@@ -624,17 +647,19 @@ module Citron
         kv.close if @file_backed
         raise
       end
-      @parked << Parked.new(@key,tokens.dup,kv,target,draft,points,bytes,owned)
+      @store.add(Parked.new(@key,tokens.dup,kv,target,draft,points,bytes,owned,layout))
     end
 
     def checkpoint(position)
       kept = @checkpoints.select { |n,_| n % SPACING == 0 }
       bytes = state_bytes
-      if bytes > @budget
+      budget = @store.budget
+      if bytes > budget
         self.checkpoints = kept
         return
       end
-      kept.shift while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + parked_bytes + idle_checkpoint_bytes > @budget)
+      held = parked_bytes + idle_checkpoint_bytes + @store.checkpoint_bytes(except: self)
+      kept.shift while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + held > budget)
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = snapshot

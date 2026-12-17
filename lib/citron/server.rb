@@ -109,9 +109,11 @@ module Citron
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
     DEFAULT_QUEUE_DEPTH = 8
-    # Prompt cache budget in MiB: one GPU, and several (split between them).
+    # Prompt cache budget in MiB: one GPU, and several (one store shared by
+    # them, which may grow to the limit while the host has memory to spare).
     DEFAULT_CACHE_MIB = 8192
     DEFAULT_MULTI_GPU_CACHE_MIB = 10240
+    DEFAULT_MULTI_GPU_CACHE_LIMIT_MIB = 20480
     PROGRESS = Object.new.freeze
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
@@ -129,11 +131,12 @@ module Citron
 
     # gpu_index: one Vulkan GPU index (or nil for the default GPU), or an
     # array of them. With several, each GPU holds its own replica of the
-    # model with --parallel slots, and requests go to the replica with the
-    # fewest active requests (the first listed on a tie). Every replica
-    # loads at startup, one after another; the endpoint serves as soon as
-    # the first is ready.
+    # model with --parallel slots, all parking conversations in one shared
+    # store, and the Router picks the replica for each request. Every
+    # replica loads at startup, one after another; the endpoint serves as
+    # soon as the first is ready.
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: nil,
+                   cache_limit: nil,
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
                    queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2,
                    **sampling_options)
@@ -158,13 +161,15 @@ module Citron
       @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
       @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
-      # Each replica parks sessions in its own share of the cache budget.
-      cache_ram ||= gpus.size > 1 ? DEFAULT_MULTI_GPU_CACHE_MIB : DEFAULT_CACHE_MIB
       multi = gpus.size > 1
+      cache_ram ||= multi ? DEFAULT_MULTI_GPU_CACHE_MIB : DEFAULT_CACHE_MIB
+      cache_limit ||= multi ? [DEFAULT_MULTI_GPU_CACHE_LIMIT_MIB, cache_ram].max : cache_ram
+      raise ArgumentError, 'cache-size-max must be at least cache-size' if cache_limit < cache_ram
+      @store = SessionStore.new(ram_mib: cache_ram, max_mib: cache_limit, storage: cache_storage)
       @replicas = gpus.each_with_index.map do |gpu, i|
-        cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:cache_sessions,
-                                ram_mib:cache_ram/gpus.size,storage:cache_storage,images:@images,slots:parallel,batched:batch_decode,
-                                draft_batch_min:draft_batch_min)
+        # --cache-sessions counts per GPU: the store is shared.
+        cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:cache_sessions*gpus.size,
+                                store:@store,images:@images,slots:parallel,batched:batch_decode,draft_batch_min:draft_batch_min)
         # One GPU loads lazily on its first request, as before.
         Replica.new(i, cache, SlotScheduler.new(parallel, quantum: quantum, name: multi ? "citron-gpu#{gpu}" : 'citron-gpu'),
                     gpu_index: gpu, state: multi ? :loading : :ready)
@@ -196,6 +201,7 @@ module Citron
       @closing = true
       replicas.each(&:close)
       @loader&.join
+      @store&.close
       @images&.close
       Vocab.close(@vocab)
     end
@@ -351,10 +357,15 @@ module Citron
       # Take a place in line before any response starts, so a full queue is a 503.
       ticket = @scheduler.enqueue
       socket = req.instance_variable_get(:@socket) if req.instance_variable_defined?(:@socket)
+      routing = Router::Request.new(cache_key, replicas.size > 1 && reuse && !cache_key ? PromptCache.chain(ids) : nil, reuse)
+      plan = nil
       generate = proc do |on_position = nil, &emit|
         ticket.run(cancelled: -> { Server.disconnected?(socket) }, on_position: on_position,
-                   choose: ->(free) { router.choose(free) }) do |group|
+                   choose: ->(free) { (plan = router.plan(free, routing))&.replica }) do |group|
           replica = replicas.fetch(group)
+          # The conversation sits idle on a busier GPU: park it in the shared
+          # store there, so that this one resumes it instead of prefilling.
+          replicas.fetch(plan.move_from).release(plan.slot, plan.key, plan.size) if plan&.move_from
           # Prefill progress is written by the requesting thread, like tokens.
           report = timings.on_progress
           # Timings are read where they change, on the GPU thread.

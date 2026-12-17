@@ -1,4 +1,5 @@
 require_relative 'profile'
+require_relative 'prompt_cache'
 
 module Citron
   # One copy of the model on one GPU: its prompt cache (resident slots and
@@ -38,6 +39,23 @@ module Citron
       false
     end
 
+    # Conversations resident in this replica's slots (PromptCache::Resident).
+    def residents = @cache.respond_to?(:residents) ? @cache.residents : []
+
+    # Park the idle conversation in slot into the shared store, on this
+    # replica's GPU thread, so that another replica can resume it. Returns
+    # whether it moved; on false the other replica prefills it instead.
+    def release(slot, key, size)
+      started = Profile.clock
+      moved = @slot_scheduler.run(@cache.configuration(nil, nil), ->(_pause, _out) { @cache.move_out(slot, key, size) })
+      warn format('citron %s: %s %d-token conversation for another GPU in %.0f ms', label, moved ? 'parked' : 'kept',
+                  size, Profile.clock-started)
+      moved
+    rescue StandardError => e
+      warn "citron #{label}: could not release a conversation: #{e.message}"
+      false
+    end
+
     def to_h = {gpu: @gpu_index, state: @state, slots: slots}
 
     def close
@@ -47,18 +65,65 @@ module Citron
   end
 
   # Picks the replica for the request at the head of the queue, among the
-  # replicas with a free slot. Only ready replicas qualify. The one with the
-  # fewest requests in its slots wins; ties go to the replica listed first,
-  # so --gpu should name the GPU on the fastest link first.
+  # ready replicas with a free slot.
+  #
+  # A conversation that sits idle in a replica's slot stays there (its
+  # "home"): it continues without prefilling. Conversations are found by
+  # prompt_cache_key, or without one by the longest shared prefix, as
+  # PromptCache picks slots. The home loses only when it runs clearly more
+  # requests than the least busy replica (MOVE_MARGIN, more for longer
+  # conversations, which cost more to move); the conversation then moves
+  # through the shared store. Everything else goes to the replica with the
+  # fewest requests in its slots; ties go to the replica listed first, so
+  # --gpu should name the GPU on the fastest link first.
   class Router
+    # What the router knows of a request: its key, PromptCache.chain of its
+    # prompt, and whether it may reuse cached tokens at all.
+    Request = Struct.new(:key, :chain, :reuse)
+    # move_from: the replica (and slot) to park the conversation from first.
+    Plan = Struct.new(:replica, :move_from, :slot, :key, :size)
+    MOVE_MARGIN = 2
+    MOVE_TOKENS = 65_536
+
     def initialize(replicas)
       @replicas = replicas
     end
 
     # free: [[replica index, busy slots], ...] as Scheduler passes them.
-    def choose(free)
-      candidates = free.select { |index, _| @replicas.fetch(index).ready? }
-      candidates.min_by { |index, busy| [busy, index] }&.first
+    def choose(free, request = nil) = plan(free, request)&.replica
+
+    def plan(free, request = nil)
+      busy = free.select { |index, _| @replicas.fetch(index).ready? }.to_h
+      return if busy.empty?
+      least = busy.min_by { |index, n| [n, index] }.first
+      home, resident = home(request) if request&.reuse
+      # A home without a free slot cannot hold it idle any more.
+      return Plan.new(least) unless home && busy.key?(home)
+      return Plan.new(home) if home == least || busy[home] - busy[least] < MOVE_MARGIN + resident.size / MOVE_TOKENS
+      Plan.new(least, home, resident.slot, resident.key, resident.size)
+    end
+
+    private
+
+    # The replica and slot that hold the request's conversation idle.
+    def home(request)
+      best = nil
+      @replicas.each_with_index do |replica, index|
+        next unless replica.ready?
+        replica.residents.each do |r|
+          next if r.busy || r.size.zero?
+          if request.key
+            return [index, r] if r.key == request.key
+          elsif r.key.nil? && request.chain
+            n = 0
+            n += 1 while n < r.chain.size && n < request.chain.size && r.chain[n] == request.chain[n]
+            matched = n * PromptCache::CHAIN_BLOCK
+            # As PromptCache#select_session: reuse at least half of it.
+            best = [matched, index, r] if matched.positive? && matched*2 >= r.size && (!best || matched > best[0])
+          end
+        end
+      end
+      best && best.drop(1)
     end
   end
 end

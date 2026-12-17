@@ -1,0 +1,195 @@
+require 'monitor'
+require 'tmpdir'
+
+module Citron
+  # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
+  # it is opened: they cost disk space instead of memory, and the space is
+  # freed whenever the process exits. The page cache keeps recent ones warm.
+  # Several GPU threads may share one; positional reads and writes need no
+  # lock, the slot table does.
+  class SpillFile
+    def self.open
+      path = File.join(Dir.tmpdir,"citron-#{Process.pid}-#{Random.rand(1<<32).to_s(16)}")
+      io = File.open(path,File::RDWR|File::CREAT|File::EXCL,0600)
+      File.unlink(path)
+      io
+    rescue SystemCallError
+      io&.close
+      raise
+    end
+
+    def initialize(slot_bytes)
+      @io = self.class.open
+      @slot, @free, @refs = slot_bytes, [], []
+      @lock = Mutex.new
+    end
+
+    def slot_bytes = @slot
+
+    # Save each state range directly, without joining a whole checkpoint in RAM.
+    def store(parts)
+      raise ArgumentError, 'checkpoint larger than its slot' if parts.sum(&:bytesize) > @slot
+      index = @lock.synchronize do
+        index = @free.pop || @refs.size
+        @refs[index] = 1
+        index
+      end
+      pos = index*@slot
+      parts.each do |data|
+        raise IOError, 'short checkpoint write' unless @io.pwrite(data,pos) == data.bytesize
+        pos += data.bytesize
+      end
+      index
+    end
+
+    def load(index,sizes)
+      pos = index*@slot
+      sizes.map do |bytes|
+        data = @io.pread(bytes,pos)
+        raise IOError, 'short checkpoint read' unless data.bytesize == bytes
+        pos += bytes
+        data
+      end
+    end
+
+    # An unkeyed fork may still use a checkpoint held by the parked branch.
+    def retain(index) = @lock.synchronize { @refs[index] += 1 }
+    def release(index)
+      @lock.synchronize do
+        @refs[index] -= 1
+        @free << index if @refs[index].zero?
+      end
+    end
+    def close = @io.close
+  end
+
+  # Conversations parked in host RAM (or spill files), shared by every
+  # replica of the model: one GPU parks a conversation, any GPU resumes it.
+  # Entries are plain bytes in a layout that only depends on the model and
+  # the server options, which all replicas share, so a conversation moves
+  # between GPUs by being parked on one and resumed on the other.
+  #
+  # Each entry has one owner at a time: #claim removes the entry it returns.
+  #
+  # The byte budget is ram_mib, and may grow up to max_mib while the host
+  # keeps more than a floor of memory available (MemAvailable); when it
+  # does not, the store trims back toward ram_mib, oldest entries first.
+  class SessionStore
+    MEMINFO = '/proc/meminfo'
+    # Grow past ram_mib only while this much host memory stays available.
+    FLOOR_BYTES = 4*1024**3
+
+    attr_reader :entries, :file_backed
+
+    def initialize(ram_mib: 8192, max_mib: ram_mib, storage: :ram, meminfo: MEMINFO)
+      raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
+      raise ArgumentError, 'cache size limit must not be below the cache size' if max_mib < ram_mib
+      @soft, @hard = ram_mib*1024**2, max_mib*1024**2
+      @file_backed = storage == :file
+      @meminfo = meminfo
+      @entries = []
+      @members = []
+      @lock = Monitor.new
+    end
+
+    # Caches whose checkpoints share the budget with the parked entries.
+    def register(cache) = @lock.synchronize { @members << cache unless @members.include?(cache) }
+
+    # The spill file of file-backed storage, made on first use.
+    def spill(slot_bytes = nil)
+      @lock.synchronize do
+        @spill ||= (SpillFile.new(slot_bytes) if slot_bytes)
+        raise ArgumentError, 'replicas disagree on the checkpoint size' if slot_bytes && @spill.slot_bytes != slot_bytes
+        @spill
+      end
+    end
+
+    # Bytes the store may hold right now, checkpoints included.
+    def budget
+      return @soft if @hard == @soft
+      available = memory_available
+      available.nil? || available > FLOOR_BYTES ? @hard : @soft
+    end
+
+    def limit = @hard
+    def parked_bytes = @lock.synchronize { @entries.sum(&:bytes) }
+
+    # Host bytes of the checkpoints that other caches (replicas) hold for
+    # their resident conversations.
+    def checkpoint_bytes(except: nil)
+      @lock.synchronize { @members.sum { |cache| cache.equal?(except) ? 0 : cache.checkpoint_bytes } }
+    end
+
+    def size = @lock.synchronize { @entries.size }
+
+    # Take the entry of key whose reusable prefix (the block's answer, nil
+    # for none) is longest and beats min, out of the store.
+    def claim(key, min, layout = nil)
+      @lock.synchronize do
+        best = nil
+        position = min
+        @entries.each do |entry|
+          next unless entry.key == key && (layout.nil? || entry.layout.nil? || entry.layout == layout)
+          n = yield entry
+          best, position = entry, n if n && n > position
+        end
+        @entries.delete_if { |entry| entry.equal?(best) } if best
+        best && [best, position]
+      end
+    end
+
+    # Make room for an entry of bytes from cache (the one discarding), and
+    # drop any older entry with the same key.
+    def make_room(key, count, bytes, cache)
+      @lock.synchronize do
+        if key && (old = @entries.find { |entry| entry.key == key })
+          @entries.delete(old)
+          discard(old, cache)
+        end
+        trim(count, bytes, cache)
+      end
+    end
+
+    def add(entry) = @lock.synchronize { @entries << entry }
+
+    # Drop the oldest entries until at most count remain and the entries
+    # plus reserved bytes fit the budget.
+    def trim(count, reserved, cache)
+      @lock.synchronize do
+        limit = budget
+        others = checkpoint_bytes(except: cache)
+        while !@entries.empty? && (@entries.size > count || @entries.sum(&:bytes)+reserved+others > limit)
+          discard(@entries.shift, cache)
+        end
+      end
+    end
+
+    def discard(entry, cache)
+      cache&.recycle_parked(entry)
+      return unless @file_backed
+      entry.kv.close
+      @spill.release(entry.target.first)
+      entry.checkpoints.each_value { |target,_| @spill.release(target.first) }
+    end
+
+    def close
+      @lock.synchronize do
+        discard(@entries.shift, nil) until @entries.empty?
+        @spill&.close
+        @spill = nil
+      end
+    end
+
+    private
+
+    # MemAvailable in bytes, read at most once a second.
+    def memory_available
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      return @available if @read_at && now - @read_at < 1
+      @read_at = now
+      @available = File.foreach(@meminfo).find { |line| line.start_with?('MemAvailable:') }&.split&.at(1)&.to_i&.*(1024)
+    rescue SystemCallError
+      @available = nil
+    end
+  end
+end

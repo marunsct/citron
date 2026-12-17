@@ -15,6 +15,8 @@ class ServerReplicasTest < Minitest::Test
     def release(n = 1) = n.times { @release << :go }
     def configuration(*) = :shared
     def prepare(*) = nil
+    def released = (@released ||= [])
+    def move_out(*args) = (released << args; true)
     def generate(ids, limit, timings:, key: nil, **)
       timings.start_prompt(ids.size, 0)
       @started << key
@@ -126,5 +128,19 @@ class ServerReplicasTest < Minitest::Test
     @caches[1].release
     assert_equal '200', a.value.code
     assert_equal 0, @scheduler.queued
+  end
+  def test_a_planned_move_parks_the_conversation_on_its_home_gpu_first
+    plan = Citron::Router::Plan.new(1, 0, 2, 'K', 100)
+    router = Object.new
+    router.define_singleton_method(:plan) { |free, request| (@requests ||= []) << request; plan }
+    @server.instance_variable_set(:@router, router)
+    a = Thread.new { post(prompt_cache_key: 'K') }
+    assert_equal 'K', @caches[1].started.pop
+    assert_equal [[2, 'K', 100]], @caches[0].released
+    @caches[1].release
+    assert_equal '200', a.value.code
+    request = router.instance_variable_get(:@requests).last
+    assert_equal ['K', nil, true], request.to_a # Keyed: no prefix chain needed.
+    assert_match(/GPU 0: parked 100-token conversation for another GPU/, $stderr.string)
   end
 end

@@ -85,7 +85,11 @@ Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforth
 
 ### Several GPUs
 
-With `--listen`, `--gpu` also takes a list such as `--gpu 1,2`. Each GPU then holds its own copy of the model with `--parallel` slots, and one endpoint serves them all. Every copy loads at startup, one after another, and the endpoint serves requests as soon as the first is ready. A waiting request goes to the GPU with the fewest active requests; on a tie it goes to the GPU listed first, so list the GPU on the fastest PCIe link first. A GPU that fails to load is skipped. Each GPU parks conversations in its own share of `--cache-size`, which defaults to 10240 MiB with a list. A conversation that returns on the other GPU is prefilled again for now. `/props` reports each GPU's state under `replicas`, and `/slots` gives each slot's `gpu`. With `CITRON_PROFILE=1`, each GPU thread reports its own totals.
+With `--listen`, `--gpu` also takes a list such as `--gpu 1,2`. Each GPU then holds its own copy of the model with `--parallel` slots, and one endpoint serves them all. Every copy loads at startup, one after another, and the endpoint serves requests as soon as the first is ready. A GPU that fails to load is skipped.
+
+A waiting request goes to the GPU with the fewest active requests; on a tie it goes to the GPU listed first, so list the GPU on the fastest PCIe link first. A returning conversation goes back to the GPU that still holds it, found by `prompt_cache_key` (or `x-conversation-id`) or, without a key, by matching the start of the prompt. It moves to a less busy GPU only when its home GPU has at least two more active requests, plus one per 64K tokens of conversation. A move parks the conversation in host RAM and resumes it on the other GPU without prefilling it again.
+
+All GPUs park conversations in one shared store in host RAM. `--cache-size` reserves it (10240 MiB by default with a list), and `--cache-size-max` lets it grow up to that limit (20480 MiB by default) while more than 4 GiB of RAM stays available. `--cache-sessions` counts sessions per GPU. `/props` reports each GPU's state under `replicas`, and `/slots` gives each slot's `gpu`. With `CITRON_PROFILE=1`, each GPU thread reports its own totals.
 
 ### Command-line Mode
 

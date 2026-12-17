@@ -8,6 +8,10 @@
 #   3. cross-GPU: on the dual server, each prompt runs twice at once while
 #      it is otherwise idle, so one copy lands on each GPU. Greedy outputs
 #      must be identical: a conversation must not depend on which GPU ran it.
+#   4. move (needs --parallel 3 or more): a keyed conversation's second turn
+#      while its GPU runs two other requests moves to the idle GPU through
+#      the shared store. It must reuse the cached prefix and answer exactly
+#      as the same turn served at home; also once without a key.
 #
 # Every server gets --parallel P and the extra options after --. Logs, with
 # CITRON_PROFILE=1 per-GPU breakdowns, go to the printed paths.
@@ -67,16 +71,36 @@ def wait_ready(port, pid)
   raise 'server did not start'
 end
 
-def chat(port, salt, max_tokens)
-  body = {messages: [{role: 'user', content: "#{salt}\n#{PROMPT}"}], max_tokens: max_tokens, temperature: 0,
-          reasoning_effort: 'off', cache_prompt: false}
+def chat(port, salt, max_tokens, messages: nil, key: nil, cache: false)
+  body = {messages: messages || [{role: 'user', content: "#{salt}\n#{PROMPT}"}], max_tokens: max_tokens, temperature: 0,
+          reasoning_effort: 'off', cache_prompt: cache}
+  body[:prompt_cache_key] = key if key
   Net::HTTP.start('127.0.0.1', port, read_timeout: 3600) do |http|
     res = http.post('/v1/chat/completions', JSON.generate(body), 'Content-Type' => 'application/json')
     raise "HTTP #{res.code}: #{res.body}" unless res.is_a?(Net::HTTPSuccess)
     data = JSON.parse(res.body)
     {text: data.dig('choices', 0, 'message', 'content').to_s, tokens: data.dig('usage', 'completion_tokens'),
-     gpu: data.dig('timings', 'gpu')}
+     gpu: data.dig('timings', 'gpu'), cached: data.dig('usage', 'prompt_tokens_details', 'cached_tokens'),
+     prompt: data.dig('usage', 'prompt_tokens')}
   end
+end
+
+# Two turns of one conversation. With busy, the second turn starts while
+# two other conversations that live on the same GPU decode there, so the
+# router moves it to the other GPU. Returns the second turn.
+def conversation(port, tag, key, busy, decode)
+  first = [{role: 'user', content: "#{tag}\n#{PROMPT}"}]
+  reply = chat(port, nil, 128, messages: first, key: key, cache: true)
+  second = first + [{role: 'assistant', content: reply[:text]}, {role: 'user', content: 'Continue the story.'}]
+  return [reply, chat(port, nil, 128, messages: second, key: key, cache: true)] unless busy
+  # Fillers start on the same GPU (keyed homes made while it was idle).
+  fillers = %w[f1 f2].map { |f| [f, [{role: 'user', content: "#{tag}-#{f}\n#{PROMPT}"}]] }
+  fillers.each { |f, m| chat(port, nil, 8, messages: m, key: "#{key}-#{f}", cache: true) }
+  load = fillers.map { |f, m| Thread.new { chat(port, nil, decode*4, messages: m + [{role: 'assistant', content: 'x'}, {role: 'user', content: 'Go on.'}], key: "#{key}-#{f}", cache: true) } }
+  sleep 2
+  turn = chat(port, nil, 128, messages: second, key: key, cache: true)
+  load.each(&:join)
+  [reply, turn]
 end
 
 # Warm every slot path once: the first request on a GPU is slow.
@@ -131,6 +155,17 @@ begin
     mismatches += 1 unless pair[0][:text] == pair[1][:text]
   end
   puts format('cross-GPU: %d of 4 prompts identical on both GPUs', 4 - mismatches)
+  if parallel >= 3
+    [['keyed', ->(tag) { "move-#{tag}" }], ['unkeyed', ->(_) { nil }]].each do |label, key|
+      first_home, home = conversation(port, "home-#{label}", key.('home'), false, decode)
+      first_moved, moved = conversation(port, "home-#{label}", key.('moved'), true, decode)
+      same = first_home[:text] == first_moved[:text] && home[:text] == moved[:text]
+      puts format('move %-8s home GPU %s, second turn on GPU %s: %d of %d prompt tokens cached (at home %d); %s',
+                  label, first_moved[:gpu], moved[:gpu], moved[:cached].to_i, moved[:prompt].to_i, home[:cached].to_i,
+                  same ? 'same text as at home' : 'TEXT DIFFERS from the turn at home')
+    end
+    puts "  (see 'parked ... for another GPU' in #{File.join(Dir.tmpdir, 'citron-dual-dual.log')})"
+  end
 ensure
   stop(dual) if dual
 end
