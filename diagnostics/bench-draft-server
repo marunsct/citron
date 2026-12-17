@@ -34,6 +34,8 @@ parser = OptionParser.new do |opts|
   opts.on('--reasoning EFFORT', 'reasoning_effort of the requests (default off)') { |v| request << '--reasoning' << v }
   opts.on('--presence-penalty N', 'presence_penalty of the requests') { |v| request << '--presence-penalty' << v }
   opts.on('--prompt TEXT', 'Request prompt (default: a long story)') { |v| story = v }
+  opts.on('--temperature T', 'temperature of the requests (default 0; sampled digests differ between configurations)') { |v| request << '--temperature' << v }
+  opts.on('--seed N', 'seed of the requests') { |v| request << '--seed' << v }
   opts.on('--only N', Integer, 'Run only configuration N (0-3) of the list above') { |v| configs = [configs.fetch(v)] }
 end
 args = parser.parse!

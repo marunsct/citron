@@ -27,6 +27,8 @@ decode_only = false
 details = false
 reasoning = 'off'
 presence = nil
+temperature = 0
+seed = nil
 prompt = 'Count slowly from one upward, one number per line.'
 OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options]"
@@ -39,12 +41,16 @@ OptionParser.new do |opts|
   opts.on('--prompt TEXT', "Concurrent decode prompt (default: #{prompt})") { |v| prompt = v }
   opts.on('--reasoning EFFORT', "reasoning_effort of every request (default #{reasoning})") { |v| reasoning = v }
   opts.on('--presence-penalty N', Float, 'presence_penalty of every request (default: the server\'s)') { |v| presence = v }
+  opts.on('--temperature T', Float, 'temperature of every request (default 0, greedy)') { |v| temperature = v }
+  opts.on('--seed N', Integer, 'seed of every request (with --temperature, for repeatable sampling)') { |v| seed = v }
   opts.on('--details', 'Print each concurrent request\'s server timings') { details = true }
 end.parse!
 
 URI_BASE = URI(url)
 REASONING = reasoning
 PRESENCE = presence
+TEMPERATURE = temperature
+SEED = seed
 CLOCK = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
 TEXT = File.read(File.expand_path('../examples/summary-prompt.txt', __dir__))
 
@@ -52,8 +58,9 @@ TEXT = File.read(File.expand_path('../examples/summary-prompt.txt', __dir__))
 # number of streamed pieces and the server's timings.
 def chat(content, max_tokens:, key: nil, salt: rand(1 << 30))
   body = {messages: [{role: 'user', content: "#{salt}\n#{content}"}], max_tokens: max_tokens, stream: true,
-          temperature: 0, reasoning_effort: REASONING, stream_options: {include_usage: true}}
+          temperature: TEMPERATURE, reasoning_effort: REASONING, stream_options: {include_usage: true}}
   body[:presence_penalty] = PRESENCE if PRESENCE
+  body[:seed] = SEED if SEED
   body[:prompt_cache_key] = key if key
   request = Net::HTTP::Post.new('/v1/chat/completions', 'Content-Type' => 'application/json')
   request.body = JSON.generate(body)
