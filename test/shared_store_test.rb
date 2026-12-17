@@ -110,7 +110,7 @@ class SharedStoreTest < Minitest::Test
     n
   end
 
-  def test_background_copy_makes_a_move_free_for_the_donor
+  def test_background_copy_leaves_a_move_only_the_state_to_copy
     with_caches(sync: true) do |(a, b), (ta, _), store|
       convo = (1..10_000).to_a
       warm(a, convo, 'K')
@@ -118,39 +118,49 @@ class SharedStoreTest < Minitest::Test
       a.instance_variable_get(:@checkpoints).delete(9999)
       slot = a.residents.find { |r| r.key == 'K' }.slot
       refute a.synced?(slot)
-      # 9999 tokens in chunks of 4096, then the state.
-      assert_equal 4, sync_all(a)
+      assert_equal 3, sync_all(a) # 9999 tokens in chunks of 4096.
       assert a.synced?(slot)
       assert_equal [[0, 4096], [4096, 8192], [8192, 9999]], ta.appends
       assert_empty store.entries
       assert_operator store.shadow_bytes, :>, 0
       snapshots = ta.snapshots
       assert_equal :copied, a.move_out(slot, 'K', 9999)
-      assert_empty ta.downloads # No KV left the GPU for the move ...
-      assert_equal snapshots, ta.snapshots # ... and no state either.
+      assert_empty ta.downloads # No KV left the GPU for the move.
+      assert_equal snapshots+1, ta.snapshots # The state did.
       assert_equal 0, store.shadow_bytes
       assert_equal convo.size-1, warm(b, convo+[7], 'K')
     end
   end
 
+  def test_background_copy_skips_short_conversations
+    with_caches(sync: true) do |(a, _), (ta, _), store|
+      warm(a, (1..4000).to_a, 'K')
+      refute a.sync_step
+      assert_empty ta.appends
+      assert_equal 0, store.shadow_bytes
+    end
+  end
+
   def test_background_copy_catches_up_with_new_and_rewritten_rows
     with_caches(slots: 1, sync: true) do |(a, b), (ta, _), store|
-      convo = (1..300).to_a
+      convo = (1..5000).to_a
       warm(a, convo, 'K')
       sync_all(a)
       warm(a, convo + (1..100).to_a, 'K') # Appends 101 rows.
       ta.appends.clear
       sync_all(a)
-      assert_equal [[299, 399]], ta.appends # The last prompt token is not prefilled.
-      # A different continuation rewinds to position 0 (no checkpoint in
-      # between): the copy starts over and rows are never mixed.
-      warm(a, convo.first(150) + [8]*50, 'K')
+      assert_equal [[4999, 5099]], ta.appends # The last prompt token is not prefilled.
+      # A different continuation rewinds to the last checkpoint at or
+      # before where it differs: the copy is cut back there, never mixed.
+      changed = convo.first(4500) + [8]*600
+      kept = warm(a, changed, 'K')
+      assert_operator kept, :<=, 4500
       ta.appends.clear
-      assert_equal 0, warm(a, [9]*20, 'other') # Parks K from its stale copy.
+      assert_equal 0, warm(a, [9]*20, 'other') # Parks K from its copy.
       assert_empty ta.downloads
-      assert_equal [[0, 199]], ta.appends
+      assert_equal [[kept, 5099]], ta.appends
       assert_equal ['K'], store.entries.map(&:key)
-      assert_equal 199, warm(b, convo.first(150) + [8]*50 + [1], 'K')
+      assert_equal 5099, warm(b, changed + [1], 'K')
     end
   end
 

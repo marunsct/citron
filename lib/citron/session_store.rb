@@ -205,6 +205,7 @@ module Citron
     end
 
     def discard(entry, cache)
+      return if entry.is_a?(PromptCache::Shadow)
       cache&.recycle_parked(entry)
       return unless @file_backed
       entry.kv.close

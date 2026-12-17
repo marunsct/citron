@@ -27,11 +27,13 @@ gpus = nil
 parallel = 4
 decode = 256
 port = 8095
+move_context = 0
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} --gpus A,B [options] MODEL.gguf [-- server options]"
   opts.on('--gpus A,B', 'Two Vulkan GPU indexes, the faster-linked first') { |v| gpus = v.split(',').map { |s| Integer(s) } }
   opts.on('--parallel P', Integer, "Slots per GPU (default #{parallel})") { |v| parallel = v }
   opts.on('--decode N', Integer, "Tokens per request (default #{decode})") { |v| decode = v }
+  opts.on('--move-context N', Integer, 'About N tokens of notes ahead of the moved conversations (default 0), to time long moves') { |v| move_context = v }
   opts.on('--port P', Integer, "First server port (default #{port}; the second uses P+1)") { |v| port = v }
 end
 args = parser.parse!
@@ -40,6 +42,8 @@ model, *extra = args
 extra.shift if extra.first == '--'
 ROOT = File.expand_path('..', __dir__)
 PROMPT = 'Write a long story about a lighthouse keeper who finds a message in a bottle. Use many short paragraphs.'
+# About ten tokens a line, each line different.
+CONTEXT = Array.new(move_context/10) { |i| "Log #{i}: the tide ran #{%w[high low calm rough][i%4]} at #{i%24}:00.\n" }.join
 
 def start(port, gpu_list, parallel, extra, model, tag)
   log = File.join(Dir.tmpdir, "citron-dual-#{tag}.log")
@@ -89,7 +93,7 @@ end
 # two other conversations that live on the same GPU decode there, so the
 # router moves it to the other GPU. Returns the second turn.
 def conversation(port, tag, key, busy, decode)
-  first = [{role: 'user', content: "#{tag}\n#{PROMPT}"}]
+  first = [{role: 'user', content: "#{tag}\n#{CONTEXT}#{PROMPT}"}]
   reply = chat(port, nil, 128, messages: first, key: key, cache: true)
   second = first + [{role: 'assistant', content: reply[:text]}, {role: 'user', content: 'Continue the story.'}]
   return [reply, chat(port, nil, 128, messages: second, key: key, cache: true)] unless busy

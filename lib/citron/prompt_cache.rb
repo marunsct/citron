@@ -32,13 +32,15 @@ module Citron
     # one hash per CHAIN_BLOCK tokens of its prefix.
     Resident = Struct.new(:slot, :key, :size, :chain, :busy)
     CHAIN_BLOCK = 64
-    # A background copy of a resident conversation (#sync_step): the KV rows
-    # of tokens, and the state after them once target is set. It lives in
-    # the store (SessionStore#add_shadow) until it is parked or dropped.
-    Shadow = Struct.new(:key, :tokens, :kv, :target, :draft, :bytes, :owned)
+    # A background copy of a resident conversation's KV rows for tokens
+    # (#sync_step). It lives in the store (SessionStore#add_shadow) until it
+    # is parked or dropped.
+    Shadow = Struct.new(:key, :tokens, :kv, :bytes)
     # Tokens of KV rows one background step copies: a request that arrives
     # meanwhile waits at most this long (about 25 ms).
     SYNC_TOKENS = 4096
+    # Shorter conversations park in a few ms anyway.
+    SYNC_MIN_TOKENS = 4096
 
     # Cumulative hashes of tokens, one per whole block: equal leading
     # entries mean equal prefixes (barring hash collisions), so a router can
@@ -701,19 +703,15 @@ module Citron
       bytes += points.size*state_bytes
       shadow = take_shadow(@live)
       # A copy of the conversation the slot held before is no use.
-      if shadow && shadow.key != @key
-        recycle_parked(shadow)
-        shadow = nil
-      end
+      shadow = nil if shadow && shadow.key != @key
       @store.make_room(@key, max_entries-1, bytes, self)
       kv = @file_backed ? SpillFile.open : []
       begin
-        current = false
         @copied = !!shadow
         if shadow
           # Only the rows written since the background copy move now.
           kv = shadow.kv
-          current = catch_up(shadow, @dirty[@live]) && shadow.target
+          catch_up(shadow, @dirty[@live])
         else
           @target.transfer_kv(tokens.size,kv)
         end
@@ -721,9 +719,6 @@ module Citron
           target,draft = tip
           @spill&.retain(target.first)
           points[tokens.size] = tip
-          recycle_parked(shadow) if current
-        elsif current
-          target, draft, owned = shadow.target, shadow.draft, shadow.owned
         else
           target,draft = snapshot(owned: true)
           owned = !@file_backed
@@ -737,10 +732,15 @@ module Citron
       @store.add(Parked.new(@key,tokens.dup,kv,target,draft,points,bytes,owned,layout))
     end
 
-    # Copy part of an idle resident conversation to the store, on the GPU
-    # thread while no request runs (SlotScheduler's idle work): at most
-    # SYNC_TOKENS tokens of KV rows, or else the recurrent state. True if
-    # it did anything, false once every slot is current or out of room.
+    # Copy part of an idle resident conversation's KV rows to the store, on
+    # the GPU thread while no request runs (SlotScheduler's idle work): at
+    # most SYNC_TOKENS tokens. True if it did anything, false once every
+    # long enough slot is current or out of room.
+    #
+    # The recurrent state (about 60 MB whatever the length) is left to the
+    # park itself: copying it here would only pay off if nothing ran on the
+    # slot in between, and it costs host memory and allocation churn after
+    # every request. The rows are what grows with the conversation.
     def sync_step
       return false unless @sync && @target && @target.respond_to?(:append_kv)
       slot = ([@live] + (0...@slots).to_a).uniq.find { |s| needs_sync?(s) }
@@ -758,15 +758,14 @@ module Citron
       @busy[slot] = false if slot && graphs && @lifetime.equal?(graphs)
     end
 
-    # Whether slot's conversation has a current copy in the store.
+    # Whether slot's conversation has all its KV rows copied to the store.
     def synced?(slot)
       shadow = shadow(slot)
-      !!(shadow&.target && @dirty[slot].nil? && shadow.key == slot_key(slot) &&
-         shadow.tokens.size == slot_tokens(slot).size)
+      !!(shadow && @dirty[slot].nil? && shadow.key == slot_key(slot) && shadow.tokens.size == slot_tokens(slot).size)
     end
 
     private def needs_sync?(s)
-      !@busy[s] && !@full[s] && !slot_tokens(s).empty? && !synced?(s)
+      !@busy[s] && !@full[s] && slot_tokens(s).size >= SYNC_MIN_TOKENS && !synced?(s)
     end
 
     private def shadow(slot)
@@ -787,22 +786,13 @@ module Citron
     end
 
     # Bring shadow's rows up to the live tokens (rows from dirty on were
-    # rewritten). True if the state it holds still matches them.
+    # rewritten).
     private def catch_up(shadow, dirty)
       tokens = @target.tokens
       keep = [shadow.tokens.size, dirty || shadow.tokens.size].min
-      same = keep == shadow.tokens.size && keep == tokens.size && dirty.nil?
-      if keep < shadow.tokens.size
-        @target.truncate_kv(shadow.kv, keep)
-        shadow.tokens = shadow.tokens.first(keep)
-      end
-      unless same
-        shadow.owned = false
-        shadow.target = shadow.draft = nil
-      end
+      @target.truncate_kv(shadow.kv, keep) if keep < shadow.tokens.size
       @target.append_kv(keep, tokens.size, shadow.kv) if keep < tokens.size
       shadow.tokens = tokens.dup
-      same
     end
 
     private def sync_live(slot)
@@ -813,7 +803,7 @@ module Citron
         shadow = nil
       end
       unless shadow
-        shadow = @shadows[slot] = Shadow.new(@key, [], [], nil, nil, 0, false)
+        shadow = @shadows[slot] = Shadow.new(@key, [], [], 0)
         @store.add_shadow(shadow, self)
         @dirty[slot] = nil
       end
@@ -822,25 +812,16 @@ module Citron
         keep = [shadow.tokens.size, dirty].min
         @target.truncate_kv(shadow.kv, keep)
         shadow.tokens = shadow.tokens.first(keep)
-        shadow.owned = false
-        shadow.target = shadow.draft = nil
         shadow.bytes = @target.kv_bytes(keep) + keep*8
         @dirty[slot] = nil
       end
       from = shadow.tokens.size
-      if from < tokens.size
-        upto = [from + SYNC_TOKENS, tokens.size].min
-        extra = @target.kv_bytes(upto) - @target.kv_bytes(from) + (upto-from)*8
-        return @full[slot] = true unless @store.grow_shadow(shadow, extra)
-        @target.append_kv(from, upto, shadow.kv)
-        shadow.tokens.concat(tokens[from...upto])
-      elsif !shadow.target
-        return @full[slot] = true unless @store.grow_shadow(shadow, state_bytes)
-        target, draft = snapshot(owned: true)
-        shadow.draft = draft
-        shadow.target = target
-        shadow.owned = true
-      end
+      return if from >= tokens.size
+      upto = [from + SYNC_TOKENS, tokens.size].min
+      extra = @target.kv_bytes(upto) - @target.kv_bytes(from) + (upto-from)*8
+      return @full[slot] = true unless @store.grow_shadow(shadow, extra)
+      @target.append_kv(from, upto, shadow.kv)
+      shadow.tokens.concat(tokens[from...upto])
     end
     public :sync_step, :synced?
 
