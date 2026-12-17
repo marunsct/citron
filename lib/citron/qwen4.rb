@@ -111,6 +111,16 @@ module Citron
       arena[@reasoning_input*4,rows.bytesize] = rows
     end
 
+    # One decode row for each of several sequences: every row consumes its
+    # token in its own sequence's phase. A row without a phase is left
+    # uncorrected, as inside reasoning.
+    def write_langfix_rows(arena, phases, ids)
+      rows = phases.zip(ids).map { |phase,id| !phase || phase.consume(id) ? 1 : 0 }.pack('L<*')
+      arena[@reasoning_input*4,rows.bytesize] = rows
+    end
+
+    def langfix? = !!@reasoning_input
+
     private
 
     def select_output(greedy)

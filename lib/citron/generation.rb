@@ -44,7 +44,6 @@ module Citron
       adaptive = dflash2_adaptive.nil? ? sampling.greedy_throughout? : dflash2_adaptive
       raise ArgumentError, '--dflash2-width must be 2, 4 or 8' unless [2,4,8].include?(width)
       raise ArgumentError, '--dflash2-confidence must be between 0 and 1' unless confidence.between?(0,1)
-      raise ArgumentError, 'adaptive verification requires greedy generation' if adaptive && !sampling.greedy_throughout?
       raise ArgumentError, 'DFlash2 needs a prefill batch of at least 8' if draft && prefill_batch && prefill_batch < 8
       available = capacity - ids.size
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
@@ -191,7 +190,7 @@ module Citron
     end
 
     def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:)
-      adaptive = DFlash2::AdaptiveWindow.new if adaptive
+      adaptive = DFlash2::AdaptiveWindow.new(causal: !sampling.greedy_throughout?) if adaptive
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
       taps = graph.taps

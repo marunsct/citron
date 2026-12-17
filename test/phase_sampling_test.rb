@@ -48,6 +48,81 @@ class PhaseSamplingTest < Minitest::Test
     assert_equal [1, {1 => 1.0}], proposals[1]
   end
 
+  # One lattice position: 16 candidate ids, then 16 rows of logits (one per predecessor).
+  def lattice(ids, logits)
+    (ids + logits * 16).pack('e*')
+  end
+
+  def test_drafter_applies_the_request_penalties_to_recent_tokens
+    sampling = Citron::Sampling.new(temperature: 0, presence_penalty: 1.5)
+    ids = (1..16).to_a
+    first = lattice(ids, [5.0, 4.0] + [0.0] * 14)
+    handle = Object.new
+    handle.define_singleton_method(:lattice) { |_, _| first + first }
+    plain = Citron::DFlash2.propose(handle, 0, 9, 3, sampling, Random.new(1), 0)
+    assert_equal [1, 1], plain.map(&:first)
+    # Token 1 was just generated: the target takes 1.5 off it, and so does the drafter.
+    seen = Citron::DFlash2.propose(handle, 0, 9, 3, sampling, Random.new(1), 0, history: [7, 1])
+    # Its own first proposal (2) then counts as recent for the second row.
+    assert_equal [2, 1], seen.map(&:first)
+    # The anchor joins the recent tokens too.
+    chained = Citron::DFlash2.propose(handle, 0, 1, 3, sampling, Random.new(1), 0, history: [])
+    assert_equal [2, 1], chained.map(&:first)
+    repeat = Citron::Sampling.new(temperature: 0, presence_penalty: 0.0, repetition_penalty: 2.0)
+    assert_equal [5.0, 2.0, -2.0], repeat.penalize([1, 2, 3], [5.0, 4.0, -1.0], [2, 3])
+  end
+
+  def test_drafter_proposes_within_the_request_nucleus
+    sampling = Citron::Sampling.new(temperature: 1, top_p: 0.8, top_k: 20)
+    ids = (1..16).to_a
+    # Unsorted candidates: 3 and 1 hold about 0.49 each of the mass.
+    logits = [10.0, 0.0, 10.0] + [6.0] * 13
+    q = sampling.proposal(ids, logits)
+    assert_equal [1, 3], q.keys.sort
+    assert_in_delta 1.0, q.values.sum, 1e-9
+    assert_equal [3], Citron::Sampling.new(temperature: 1, top_p: 1.0, top_k: 1).proposal(ids, [0.0, 1.0, 2.0] + [0.0] * 13).keys
+    handle = Object.new
+    block = lattice(ids, logits)
+    handle.define_singleton_method(:lattice) { |_, _| block }
+    100.times do |seed|
+      id, dist = Citron::DFlash2.propose(handle, 0, 9, 2, sampling, Random.new(seed), 0).first
+      assert_includes [1, 3], id
+      assert_equal q, dist
+    end
+  end
+
+  def test_sampled_adaptive_width_stops_on_the_first_proposal_that_does_not_pay
+    confidences = [0.9, 0.05, 0.99, 0.99, 0.99, 0.99, 0.99]
+    windows = [false, true].map do |causal|
+      window = Citron::DFlash2::AdaptiveWindow.new(causal: causal)
+      # Calibrate: every proposal is accepted, at a cost that grows slowly.
+      12.times do
+        window.choose([0.99] * 7, 0.35)
+        window.observe(7, 0.010)
+      end
+      window.choose(confidences, 0.35)
+    end
+    # The greedy window may look past the weak proposal; the sampled one may not.
+    assert_operator windows[0], :>=, windows[1]
+    assert_operator windows[1], :<=, 1
+  end
+
+  def test_adaptive_width_rests_the_drafter_when_nothing_is_worth_verifying
+    window = Citron::DFlash2::AdaptiveWindow.new(causal: true)
+    12.times do
+      window.choose([0.5] * 7, 0.35)
+      window.observe(0, 0.010)
+    end
+    refute window.rest?
+    rounds = 0
+    until (resting = window.rest?) || rounds == 40
+      window.observe(0, 0.010) if window.choose([0.01] * 7, 0.35).zero?
+      rounds += 1
+    end
+    assert resting, 'the drafter never rested'
+    assert_equal Citron::DFlash2::AdaptiveWindow::REST - 1, (1..200).take_while { window.rest? }.size
+  end
+
   def test_verifier_switches_for_the_next_row_even_within_a_block
     rows = [row([CLOSE], [0]), row([1, 2], [1, 0]), row([2, 1], [1, 0])]
     rng = Random.new(1)

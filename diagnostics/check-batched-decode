@@ -9,9 +9,12 @@
 # the median step times. With --penalties each conversation has its own
 # presence and repetition penalties, which the batched rows carry. With
 # --draft the groups are the DFlash2 verifier's, tapped for that drafter,
-# and every row's drafter features must match too.
+# and every row's drafter features must match too. With --langfix the head
+# applies LangFix: even conversations are answering (corrected) and odd ones
+# are inside reasoning (uncorrected), so a row that read another row's
+# phase shows up as a difference.
 #
-#   diagnostics/check-batched-decode [--slots N] [--tokens K] [--context-size N] [--verifier] [--penalties] [--draft FILE] MODEL.gguf
+#   diagnostics/check-batched-decode [--slots N] [--tokens K] [--context-size N] [--verifier] [--penalties] [--langfix] [--draft FILE] MODEL.gguf
 require_relative '../lib/citron/qwen4_verifier'
 require_relative '../lib/citron/draft_graph'
 require 'optparse'
@@ -22,6 +25,7 @@ capacity = 32_768
 ordinary = true
 penalties = false
 draft = nil
+langfix = false
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options] MODEL.gguf"
   opts.on('--slots N', Integer, 'Conversations and resident slots, 2-8 (default 4)') { |n| slots = n }
@@ -29,6 +33,7 @@ parser = OptionParser.new do |opts|
   opts.on('--context-size N', Integer, 'Context capacity per slot (default 32768)') { |n| capacity = n }
   opts.on('--verifier', 'Use the DFlash2 verifier groups instead of the ordinary ones') { ordinary = false }
   opts.on('--penalties', 'Give each conversation its own presence and repetition penalties') { penalties = true }
+  opts.on('--langfix', 'Apply LangFix in the head; odd conversations stay in reasoning') { langfix = true }
   opts.on('--draft FILE', 'Tap the verifier groups for this DFlash2 drafter and compare features (implies --verifier)') do |file|
     draft = file
     ordinary = false
@@ -62,17 +67,23 @@ batch = [batch,8].max
 taps = draft ? Citron::DraftGraph.new(draft,8,target:model).taps : []
 open = lambda do |&work|
   Citron::Qwen4Verifier.open(model,capacity,batch:batch,slots:slots,batched:true,ordinary:ordinary,taps:taps,
-                             candidates:penalties ? Citron::Sampling::MAX_TOP_K : 20,penalties:penalties,&work)
+                             candidates:penalties ? Citron::Sampling::MAX_TOP_K : 20,penalties:penalties,langfix:langfix,&work)
 end
 # Conversation i: presence 0.5*i, repetition 1.1 for odd i (0: none).
 samplings = Array.new(slots) do |i|
   Citron::Sampling.new(temperature: 0, presence_penalty: 0.5*i, repetition_penalty: i.odd? ? 1.1 : 1.0) if penalties
 end
 
+# A language phase that never changes: conversation i is in reasoning when i is odd.
+FixedPhase = Struct.new(:thinking) do
+  def consume(_id) = thinking
+end
+
 # Region i holds conversation i, all but its last token prefilled.
 prepare = lambda do |v|
   (slots-1).downto(0) do |i|
     v.prefill(prompts[i][0...-1])
+    v.langfix_phase = FixedPhase.new(i.odd?) if langfix
     v.swap_slot(i) if i.positive?
   end
 end

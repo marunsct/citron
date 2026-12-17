@@ -125,7 +125,7 @@ module Citron
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
-                   queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2,
+                   queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2, draft_batch_adapt: false,
                    **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
@@ -147,7 +147,7 @@ module Citron
       @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
                                storage:cache_storage,images:@images,slots:parallel,batched:batch_decode,
-                               draft_batch_min:draft_batch_min)
+                               draft_batch_min:draft_batch_min,draft_batch_adapt:draft_batch_adapt)
       # The queue admits requests in order, one per slot; the slot scheduler
       # then gives the admitted ones turns on the GPU.
       @scheduler = Scheduler.new(slots: parallel, depth: queue_depth)

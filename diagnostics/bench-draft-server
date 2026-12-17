@@ -8,6 +8,7 @@
 #   --parallel 8 --no-batch-decode        speculation only, slots take turns
 #   --parallel 8                          speculate alone, batch while 2+ decode
 #   --parallel 8 --draft-batch-min 3      batch only while 3+ decode
+#   --parallel 8 --draft-batch-adapt      2 or 3 requests may keep speculating
 # Greedy output digests must be the same in every configuration. Each run
 # also reports DFlash2 acceptance. --reasoning, --presence-penalty and
 # --prompt change the requests (by default reasoning off, which also means
@@ -24,7 +25,7 @@ port = 8095
 concurrent = [1,2,4,8]
 story = 'Write a long, detailed story about a lighthouse keeper and a storm. Do not stop early.'
 configs = [['--parallel', '1'], ['--parallel', '8', '--no-batch-decode'], ['--parallel', '8'],
-           ['--parallel', '8', '--draft-batch-min', '3']]
+           ['--parallel', '8', '--draft-batch-min', '3'], ['--parallel', '8', '--draft-batch-adapt']]
 request = []
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options] MODEL.gguf -- --draft DRAFT.gguf [server options]"
@@ -34,7 +35,9 @@ parser = OptionParser.new do |opts|
   opts.on('--reasoning EFFORT', 'reasoning_effort of the requests (default off)') { |v| request << '--reasoning' << v }
   opts.on('--presence-penalty N', 'presence_penalty of the requests') { |v| request << '--presence-penalty' << v }
   opts.on('--prompt TEXT', 'Request prompt (default: a long story)') { |v| story = v }
-  opts.on('--only N', Integer, 'Run only configuration N (0-3) of the list above') { |v| configs = [configs.fetch(v)] }
+  opts.on('--temperature T', 'temperature of the requests (default 0; sampled digests differ between configurations)') { |v| request << '--temperature' << v }
+  opts.on('--seed N', 'seed of the requests') { |v| request << '--seed' << v }
+  opts.on('--only N', Integer, 'Run only configuration N (0-4) of the list above') { |v| configs = [configs.fetch(v)] }
 end
 args = parser.parse!
 abort parser.to_s if args.empty?

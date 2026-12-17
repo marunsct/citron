@@ -68,12 +68,15 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'slot-quantum must be positive' unless v.positive?
     server_options[:quantum] = v
   end
-  opts.on('--[no-]batch-decode', 'With --parallel, decode the requests in different slots in one batched GPU step (default on; off with --langfix)') do |v|
+  opts.on('--[no-]batch-decode', 'With --parallel, decode the requests in different slots in one batched GPU step (default on)') do |v|
     server_options[:batch_decode] = v
   end
   opts.on('--draft-batch-min N', Integer, 'With --draft and batched decode, batch once N requests decode at once; fewer speculate (default 2)') do |v|
     raise OptionParser::InvalidArgument, 'draft-batch-min must be at least 2' unless v >= 2
     server_options[:draft_batch_min] = v
+  end
+  opts.on('--[no-]draft-batch-adapt', 'With --draft, let 2 or 3 concurrent requests keep speculating in turns while that measures faster than their batched steps (default off: measured slower on a 7900 XTX)') do |v|
+    server_options[:draft_batch_adapt] = v
   end
   opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
     server_options[:cache_storage] = v.to_sym
@@ -97,7 +100,7 @@ parser = OptionParser.new do |opts|
   opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }
   opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
   opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v }
-  opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling)') { |v| generation_options[:dflash2_adaptive] = v }
+  opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling; always on with --listen)') { |v| generation_options[:dflash2_adaptive] = v }
   opts.on('--raw-prompt', 'Complete stdin verbatim (default off, preformatted chat prompts are preserved)') { generation_options[:raw_prompt] = true }
 end
 begin

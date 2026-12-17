@@ -87,15 +87,16 @@ module Citron
     # With a drafter, a request runs DFlash2 rounds while fewer than
     # draft_batch_min requests are decoding, and otherwise joins the batched
     # steps (one token per row), switching back once the others finish.
-    # Langfix requests always decode alone.
+    # Langfix requests batch too: each row carries its own language phase.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2)
+                   storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, draft_batch_adapt: false)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
       @slots = slots
       @draft_batch_min = draft_batch_min
-      @batched = batched && slots > 1 && !langfix && !ENV.key?('CITRON_SPLIT_FFN')
+      @draft_batch_adapt = draft_batch_adapt
+      @batched = batched && slots > 1 && !ENV.key?('CITRON_SPLIT_FFN')
       @pending = []
       @state_pool = []
       reset_slots
@@ -131,6 +132,9 @@ module Citron
       @idle = Array.new(@slots)
       @busy = Array.new(@slots, false)
       @decoding = Array.new(@slots, false)
+      @windows = Array.new(@slots)
+      @period = {}
+      @last_batch = nil
       @used = Array.new(@slots, 0)
       @live = 0
       @clock = 0
@@ -376,6 +380,11 @@ module Citron
       stale, rows = rows.partition { |row| !row.graphs.equal?(@lifetime) }
       stale.each { |row| row.error = Stale.new('GPU state was reset by another request') }
       widths = @target ? @target.batch_widths : []
+      if @drafter && rows.size == @decoding.count(true) && widths.include?(rows.size)
+        measure_batch(rows.size)
+      else
+        @last_batch = nil
+      end
       rows.each_slice(8) do |group|
         group.each_slice(widths.include?(group.size) ? group.size : 1) do |chunk|
           if chunk.size == 1
@@ -417,9 +426,41 @@ module Citron
 
     Row = Struct.new(:slot, :token, :sampling, :graphs, :result, :error)
 
-    # Whether enough requests decode at once for batched steps to beat
-    # speculating alone.
-    def crowded? = @decoding.count(true) >= @draft_batch_min
+    # With this many requests or fewer, a drafter that is accepted often can
+    # beat batched steps; above it one batched step always wins.
+    SPECULATE_MAX = 3
+    # Speculating in turns must beat batching by this factor, which covers
+    # the slot switches between turns and the host work per token.
+    SPECULATE_MARGIN = 1.25
+
+    # Whether the decoding requests should share batched steps rather than
+    # speculate in turns: always from draft_batch_min requests up, except
+    # that two or three requests keep speculating while their drafters'
+    # measured rate beats the measured rate of their batched steps. Both
+    # are measured first: batched steps until their period is known, then
+    # each request's drafter for its first rounds.
+    def crowded?
+      n = @decoding.count(true)
+      return false if n < @draft_batch_min
+      return true unless @draft_batch_adapt && n <= SPECULATE_MAX
+      period = @period[n] or return true
+      rates = @decoding.each_index.select { |s| @decoding[s] }.map { |s| @windows[s]&.rate }
+      return false unless rates.all?
+      rates.sum/n <= SPECULATE_MARGIN*n/period
+    end
+
+    # Time between consecutive batched steps of all n decoding requests.
+    def measure_batch(n)
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      last_n, last, count = @last_batch
+      if last_n == n
+        # The first intervals after a switch include the switch itself.
+        @period[n] = @period[n] ? 0.9*@period[n]+0.1*(now-last) : now-last if count >= 4
+        @last_batch = [n,now,count+1]
+      else
+        @last_batch = [n,now,0]
+      end
+    end
 
     # Decode with the drafter: DFlash2 rounds while this request is the
     # only one decoding (as without slots), batched steps while others
@@ -429,7 +470,8 @@ module Citron
     def draft_decode(slot, token, limit, sampling, rng, seed, graphs, pause, emit_solo, emit, timings = nil)
       @decoding[slot] = true
       draft_rng = Random.new(seed ^ 0x85ebca6b)
-      adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
+      # Sampled requests may only stop on what precedes each proposal.
+      adaptive = @windows[slot] = DFlash2::AdaptiveWindow.new(causal: !sampling.greedy_throughout?)
       stop = @batched && pause ? -> { crowded? } : nil
       emitted = 0
       anchor, shown = token, false
@@ -439,6 +481,7 @@ module Citron
           # own penalty strengths, while this one was batched.
           activate(slot)
           @target.sampling = sampling
+          @last_batch = nil
           result = Profile.time('draft/speculate') do
             DFlash2.decode(@target,@drafter,@vocab,anchor,limit-emitted,@capacity,8,sampling,rng,draft_rng,0.35,adaptive,
                            stop: stop, emitted_anchor: shown) do |id|
