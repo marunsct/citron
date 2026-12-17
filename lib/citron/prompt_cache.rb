@@ -89,7 +89,7 @@ module Citron
     # steps (one token per row), switching back once the others finish.
     # Langfix requests batch too: each row carries its own language phase.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, draft_batch_adapt: true)
+                   storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, draft_batch_adapt: false)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2

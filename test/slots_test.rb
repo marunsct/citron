@@ -404,7 +404,7 @@ class SlotsTest < Minitest::Test
   # Two or three draft requests batch until both ways have been measured,
   # then keep whichever is faster.
   def test_few_draft_requests_speculate_in_turns_while_that_measures_faster
-    cache = Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',slots:4)
+    cache = Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',slots:4,draft_batch_adapt:true)
     window = ->(rate) { Struct.new(:rate).new(rate) }
     set = lambda do |rates,period|
       cache.instance_variable_set(:@decoding,Array.new(4) { |i| i < rates.size })
@@ -419,7 +419,7 @@ class SlotsTest < Minitest::Test
     assert set.call([190.0,190.0],{2=>0.008}), '190 does not'
     assert set.call([340.0,190.0],{2=>0.008}), 'the mean decides'
     assert set.call([900.0]*4,{4=>0.011}), 'four or more always batch'
-    fixed = Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',slots:4,draft_batch_adapt:false)
+    fixed = Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',slots:4)
     fixed.instance_variable_set(:@decoding,[true,true,false,false])
     fixed.instance_variable_set(:@windows,[window.call(900.0)]*2)
     fixed.instance_variable_set(:@period,{2=>0.008})
