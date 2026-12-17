@@ -38,7 +38,7 @@ parser = OptionParser.new do |opts|
   opts.on('--gpu INDEX[,INDEX...]', 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon).',
           'With --listen, a list serves one model replica per GPU behind one endpoint; list the fastest-linked GPU first') do |list|
     indexes = list.split(',', -1).map do |item|
-      raise OptionParser::InvalidArgument, 'expected GPU indexes such as 1 or 1,0' unless item.match?(/\A[0-9]+\z/)
+      raise OptionParser::InvalidArgument, 'expected GPU indexes such as 1 or 1,2' unless item.match?(/\A[0-9]+\z/)
       item.to_i
     end
     raise OptionParser::InvalidArgument, 'GPU indexes must be distinct' unless indexes.uniq.size == indexes.size
