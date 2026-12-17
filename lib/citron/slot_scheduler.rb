@@ -91,7 +91,11 @@ module Citron
           end
           job.fiber = start(job)
         end
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) if PromptCache::TRACE
         result = job.fiber.resume
+        if PromptCache::TRACE
+          warn format('citron turn %x: %.1f ms, %d waiting', job.object_id, Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)-started, queued)
+        end
         if job.fiber.alive?
           @mutex.synchronize { @active << job }
         else

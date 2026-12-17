@@ -6,6 +6,7 @@ class PromptCacheTest < Minitest::Test
   # state, which can rewind only to a saved boundary.
   class Target
     attr_reader :tokens
+    attr_accessor :sampling
     def initialize
       @tokens, @rows = [], []
     end
@@ -195,5 +196,29 @@ class PromptCacheTest < Minitest::Test
       @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
       assert_equal 3,warm(cache,[1,2,3,4])
     end
+  end
+
+  # Per-request sampling settings reach the resident graph without recording
+  # it again, so switching them keeps the live session and its KV.
+  def test_sampling_changes_reuse_the_recorded_graph
+    builds = []
+    cache = Citron::PromptCache.new(nil,nil,32768)
+    target = Target.new
+    open = lambda do |*, **options, &ready|
+      builds << options.slice(:candidates,:penalties)
+      ready.call(target)
+    end
+    Citron::Qwen4Verifier.stub(:open, open) do
+      settings = [Citron::Sampling.new, Citron::Sampling.new(temperature:0), Citron::Sampling.new(top_k:3),
+                  Citron::Sampling.new(presence_penalty:1.5,repetition_penalty:1.1), Citron::Sampling.new(top_k:64)]
+      settings.each_with_index do |sampling,i|
+        cache.generate([1,2,3,4+i],0,sampling:sampling,seed:1,reuse:true)
+        assert_same sampling,target.sampling
+        assert_equal 3,cache.cached_tokens if i.positive?
+      end
+    end
+    assert_equal [{candidates:64,penalties:true}],builds
+  ensure
+    cache.close
   end
 end

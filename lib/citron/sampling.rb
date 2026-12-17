@@ -3,6 +3,7 @@ module Citron
     EFFORTS = %w[off low high xhigh].freeze
     DEFAULT_EFFORT = 'high'.freeze
     HISTORY = 64
+    MAX_TOP_K = 64
     attr_reader :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
 
     def self.for_prompt(text, raw_prompt: false, reasoning: nil, **options)
@@ -26,7 +27,7 @@ module Citron
       if @reasoning_temperature && !(@reasoning_temperature.finite? && @reasoning_temperature >= 0)
         raise ArgumentError, 'reasoning_temperature must be finite and nonnegative'
       end
-      raise ArgumentError, 'top-k must be between 1 and 64' unless @top_k.between?(1,64)
+      raise ArgumentError, "top-k must be between 1 and #{MAX_TOP_K}" unless @top_k.between?(1,MAX_TOP_K)
       raise ArgumentError, 'top-p must be greater than 0 and at most 1' unless @top_p.positive? && @top_p <= 1
       raise ArgumentError, 'min-p must be between 0 and 1' unless @min_p.between?(0,1)
       raise ArgumentError, 'presence penalty must be finite' unless @presence_penalty.finite?
@@ -68,8 +69,11 @@ module Citron
       probs.transform_values { |v| v/count }
     end
 
+    # A row holds (id, logit) pairs in descending logit order. A graph may
+    # return more candidates than top_k; only the first top_k take part.
     def target(row)
-      ids, logits = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_a.transpose
+      n = [row.bytesize/8, @top_k].min
+      ids, logits = row.unpack('L<e'*n).each_slice(2).to_a.transpose
       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
     end
 

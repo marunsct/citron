@@ -68,6 +68,8 @@ module Citron
     MAX_CHECKPOINTS = 32
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     Idle = Struct.new(:key, :checkpoints, :draft)
+    # CITRON_SLOT_TRACE=1 logs the cost of every slot switch.
+    TRACE = ENV['CITRON_SLOT_TRACE'] == '1'
     attr_reader :cached_tokens, :slots
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
@@ -115,24 +117,20 @@ module Citron
       table.each_value { |target,_| @spill.release(target.first) } if @spill
     end
 
-    # The sampling configuration that a request needs its graphs recorded
-    # for. Requests with different configurations cannot share slots.
-    def configuration(sampling, ids)
-      sampling = sampling.for_generation(@vocab, ids)
-      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
-      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
-    end
+    # Every request shares one recording of the graphs (sampling settings
+    # are per-request host state), so any requests can share the slots.
+    def configuration(_sampling, _ids) = :shared
 
-    # Record graphs for this request's configuration ahead of generate.
-    def prepare(sampling, ids)
-      bind(sampling.for_generation(@vocab, ids), ids.size-1)
+    # Record the graphs ahead of the first generate.
+    def prepare(_sampling, ids)
+      bind(ids.size-1)
     end
 
     # Make slot s live. The previous live sequence keeps its device state in
     # the region s vacates; its checkpoints and drafter state go with it.
     def activate(slot)
       return if slot == @live || !@target
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) if TRACE
       draft = @drafter&.snapshot
       @idle[@live] = Idle.new(@key, @checkpoints, draft)
       @target.swap_slot(@region[slot])
@@ -142,6 +140,10 @@ module Citron
       # Not through checkpoints=: these tables keep their own spill references.
       @key, @checkpoints = entry.key, entry.checkpoints
       @drafter&.rewind(entry.draft || [nil,nil,nil])
+      if TRACE
+        warn format('citron slot %d -> %d: %d live tokens, %.2f ms', @live, slot, @target.position,
+                    Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)-started)
+      end
       @live = slot
     end
 
@@ -220,16 +222,19 @@ module Citron
     # another one: between prefill chunks and every few decoded tokens.
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, &emit)
       sampling = sampling.for_generation(@vocab, ids)
-      bind(sampling,ids.size-1)
+      bind(ids.size-1)
       graphs = @lifetime
       slot = acquire(key,ids,reuse)
       activate(slot)
+      @target.sampling = sampling
       yield_gpu = lambda do
         next unless pause
         pause.call
         # Another request's failure rebuilds the graphs and empties every slot.
         raise Stale, 'GPU state was reset by another request' unless @lifetime.equal?(graphs)
         activate(slot)
+        # Penalty strengths are per request; the graphs are shared.
+        @target.sampling = sampling
       end
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
@@ -269,7 +274,8 @@ module Citron
         return
       end
 
-      yield_gpu.call
+      # No turn here: the first token follows the prompt at once, so a short
+      # request answers within one turn of arriving.
       rng = Random.new(seed)
       @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
       row = @target.step(ids.last)
@@ -313,18 +319,19 @@ module Citron
 
     private
 
-    def bind(sampling,prompt_tokens)
+    # Record the graphs once. They return the most candidates any request can
+    # use and always apply the penalty step, so that top_k, greedy decoding and
+    # penalty strengths are per-request host settings rather than a rebuild.
+    def bind(prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.
       batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
-      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
+      key = [batch]
       return if key == @configuration
-      raise 'cannot rebuild graphs while another slot is generating' if @busy.any?
       park_all if @target
       release_graph
       @lifetime = Compute::Lifetime.new
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
-      Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
+      Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:Sampling::MAX_TOP_K,penalties:true,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
                          lifetime:@lifetime,prompt_tokens:prompt_tokens,slots:@slots) do |target|
         @target = target

@@ -47,6 +47,10 @@ To listen on another port, use `--listen 9000`. A port alone binds to loopback. 
 
 Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` for all options.
 
+### Concurrent Requests
+
+The server runs one request on the GPU at a time and queues the rest in arrival order. Up to `--queue-depth` requests (default 8) wait; beyond that the server answers `503` with `Retry-After: 1`. A queued request whose client disconnects leaves the queue without running. `GET /slots` reports `n_queued`. A streamed request sends `: queued N` comments while it waits (N requests ahead), or, with `return_progress`, chunks carrying `queue_position`. Response timings include `queue_ms`. Requests can change `top_k`, temperature and penalties freely: the GPU graph is recorded once and these settings apply per request.
+
 ### DFlash2 Drafter
 
 For speculative decoding, download gufo-org’s BF16 GGUF conversion of RadixArk’s Qwen4-35B-A3B drafter. [Download the BF16 GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/66d7eb473e4a26ce6331e7cf78a2551b439e341a/Qwen4-35B-A3B-DFlash2-BF16.gguf) · [Original RadixArk checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
@@ -77,7 +81,7 @@ Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforth
 
 ### Parallel Requests
 
-`--parallel N` keeps N conversations resident on the GPU at once. Like llama-server, the slots split `--context-size`: `--parallel 4` with the default 256K window serves up to 4 × 64K tokens, in about the same VRAM. Requests take turns on the GPU after each 8K-token prefill chunk and every `--slot-quantum` decoded tokens (default 32), so one long prompt no longer blocks short ones. Switching between resident conversations moves their KV and recurrent state within VRAM. Only a conversation that loses its slot is parked in host RAM, as with `--parallel 1`. Requests that need differently recorded graphs (a different top-k or penalty setting) wait for the running ones to finish. `diagnostics/bench-parallel-slots` measures the difference against a running server.
+`--parallel N` keeps N conversations resident on the GPU at once. Like llama-server, the slots split `--context-size`: `--parallel 4` with the default 256K window serves up to 4 × 64K tokens, in about the same VRAM. Requests take turns on the GPU after each 8K-token prefill chunk and every `--slot-quantum` decoded tokens (default 32), so one long prompt no longer blocks short ones. Switching between resident conversations moves their KV and recurrent state within VRAM. Only a conversation that loses its slot is parked in host RAM, as with `--parallel 1`. `diagnostics/bench-parallel-slots` measures the difference against a running server.
 
 ### Command-line Mode
 

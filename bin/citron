@@ -75,6 +75,10 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
+  opts.on('--queue-depth N', Integer, 'Requests that may wait for the GPU before new ones get 503 (default 8)') do |v|
+    raise OptionParser::InvalidArgument, 'queue-depth must be nonnegative' if v.negative?
+    server_options[:queue_depth] = v
+  end
   opts.on('--model-id NAME', 'Model ID reported by the API (default: the GGUF general.name)') { |v| server_options[:model_id] = v }
   opts.on('--mmproj FILE', 'Accept images, encoded with this vision projector GGUF (default off)') do |file|
     raise OptionParser::InvalidArgument, 'mmproj file not found' unless File.file?(file)
