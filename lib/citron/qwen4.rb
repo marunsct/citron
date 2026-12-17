@@ -218,10 +218,11 @@ module Citron
 
     # Four dispatches selecting attention pools for `rows` rows, matching
     # op30, op35, qwen4_cutoff and op39/op40.
-    def select_dispatches(score_args, cutoff_args, scratch, tiles, stride)
+    # slots: [slot table, pooled-key words per slot] for batch rows, else zeros.
+    def select_dispatches(score_args, cutoff_args, scratch, tiles, stride, slots = [0,0])
       _, query, pooled, scores, position, keep = score_args
       _, _, selected, last = cutoff_args
-      params = [query,pooled,scores,stride,position,keep,scratch,selected,last,tiles]
+      params = [query,pooled,scores,stride,position,keep,scratch,selected,last,tiles,*slots]
       [[0,SELECT_SCORE_GROUPS],[1,tiles],[2,1],[3,tiles]].map do |stage,groups|
         [prompt_kernel("qwen4_select#{stage}"),groups,params]
       end
@@ -235,7 +236,7 @@ module Citron
     def attention_shader = @sparse ? 'qwen4_attention' : super
 
     def prompt_shader(kernel)
-      return 'decode_qwen4_prompt' if kernel.zero?
+      return @batching ? 'decode_qwen4_prompt_rows' : 'decode_qwen4_prompt' if kernel.zero?
       return 'qwen4_attention_prompt' if kernel == 1 && @sparse
       super
     end
@@ -249,7 +250,8 @@ module Citron
       43=>[1,3,4], 44=>[1,3,4], 45=>[1,4,10,13]
     }.freeze
     def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
-    def serial_op?(op) = op == 28 || op == 29 || op == 34 || super
+    # Batch rows belong to different sequences: their stateful ops run in parallel.
+    def serial_op?(op) = !@batching && (op == 28 || op == 29 || op == 34 || super)
 
     def view(base, offset)
       @strides[base+offset] = @strides.fetch(base)
@@ -507,6 +509,11 @@ module Citron
         row_unit(tile_op, merge_op) do |stride, rows|
           raise 'unsupported verification attention layout' if rows > 1 && (@partial_slots.fetch(partial) < rows || @strides.fetch(last) != 1)
           kernel, grid, params, merged = sparse_tiles_dispatch(tile_op[2], merge_op[2], [q,partial,selected].map(&stride))
+          if @batching && rows > 1
+            k, v = tile_op[2][1,2]
+            raise 'batch rows need equal K and V slot strides' unless slot_stride(k) == slot_stride(v)
+            params += [slot_table, slot_stride(k)]
+          end
           [[kernel,grid,params],[0,merge_op[1],merged]]
         end
       end
@@ -613,7 +620,7 @@ module Citron
       unless groups.is_a?(Array)
         return if (@batch%128).zero? && @prefill_mix.key?(args[2])
         first, second = @variants.key(kernel)
-        if @saving_prefix && [3,5,6,7].include?(@batch)
+        if row_schedule? && [3,5,6,7].include?(@batch)
           tile = prompt_kernel('qwen4_verify_partial',[first,second])
           params = args.dup
           params[14] = @batch
@@ -770,7 +777,7 @@ module Citron
       # Verification rows build their rings in parallel (op 45).
       row_unit(key_op, key_op) do |stride, rows|
         args = key_op[2].dup
-        args[0], args[9], args[13] = 45, stride.(k), prefix_state(ring) if rows > 1
+        args[0], args[9], args[13] = 45, stride.(k), prefix_state(ring) if rows > 1 && !@batching
         [[0, 1, args]]
       end
       slots = [64,@batch].min
@@ -794,8 +801,9 @@ module Citron
       score_op = @pool_score_grids.fetch(scores)
       cutoff_op = @dispatches[-3]
       score_stride = @strides.fetch(scores)
-      row_unit(score_op, @dispatches.last) do |_stride|
-        select_dispatches(score_op[2], cutoff_op[2], scratch, tiles256, score_stride)
+      row_unit(score_op, @dispatches.last) do |_stride, rows|
+        slots = @batching && rows > 1 ? [slot_table, slot_stride(pooled)] : [0, 0]
+        select_dispatches(score_op[2], cutoff_op[2], scratch, tiles256, score_stride, slots)
       end
       [selected,last,budget+pool-1]
     end
@@ -913,7 +921,14 @@ module Citron
     end
 
     # Target verification widths reuse the fused decode kernels row by row.
-    def verify_rows? = @saving_prefix && @batch.between?(2,8)
+    def verify_rows? = row_schedule? && @batch.between?(2,8)
+
+    # Verification rows (one sequence) and batch rows (one sequence each,
+    # see Qwen4PromptGraph#build_batch_schedules) share the 2-8 row kernels.
+    def row_schedule? = @saving_prefix || @batching
+
+    # Batch rows: one slot region per row, written by the host.
+    def slot_table = @slot_table ||= reserve(SELECT_ROWS)
 
     def short_operations(scalar: false)
       return apply_row_units(@dispatches, 1) if scalar
@@ -958,7 +973,7 @@ module Citron
         route = [input,router,shared_router,logits,input_q,@emb]
         gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
         out = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,residual,injection,output,@emb,injection_stride]
-        verify = @saving_prefix && rows >= 2
+        verify = row_schedule? && rows >= 2
         stages = [verify ? [prompt_kernel('qwen4_ffn_verify_input',[0,0]),257+@emb/32,route+[rows],(rows+3)/4] :
                            [prompt_kernel('qwen4_ffn_input'),257+@emb/64,route]]
         if verify && rows >= 4
@@ -999,6 +1014,14 @@ module Citron
         row_unit(conv_op, delta_op) do |stride, rows|
           if rows == 1
             [[0, conv_op[1], conv_op[2]], [prompt_kernel('qwen4_delta_scalar'), delta_op[1]/16, delta_op[2]]]
+          elsif @batching
+            # Batch rows: decode's convolution (generic per-row records) and
+            # decode's DeltaNet step, one workgroup row per sequence, each on
+            # its own slot's state.
+            params = delta_op[2].dup.fill(0, delta_op[2].size...16)
+            params[8], params[9] = slot_table, slot_stride(delta_state)
+            params[13], params[14], params[15] = stride.(conv), stride.(beta_alpha), stride.(core)
+            [[0, conv_op[1], conv_op[2]], [prompt_kernel('qwen4_delta_scalar'), delta_op[1]/16, params]]
           else
             conv_saved = prefix_state(history)
             input = [qkvz,filter,history,inputs,conv_saved,rows,alpha,beta_alpha,dt_bias,ssm_a,coefficients,
@@ -1163,6 +1186,28 @@ module Citron
       active.each do |g,_,dst|
         @shard.gather_packed(rows,prefetch:prefetch) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
       end
+    end
+
+    # One token for each of several sequences (batched decode across slots):
+    # each row's PLE hash continues that sequence's history. Returns the
+    # advanced histories; the embedding's own history is left as it was.
+    def write_batch_inputs(active,ids,histories)
+      own = checkpoint
+      packed, rows, advanced = +''.b, +''.b, []
+      ids.zip(histories) do |id,history|
+        restore(history.dup)
+        p,r = ple_rows([id])
+        packed << p
+        rows << r
+        advanced << checkpoint
+      end
+      restore(own)
+      graph,_,arena = active.first
+      @main.gather_packed(packed,@copies,prefetch:true) { |bytes| arena.pointer(graph.input*4,bytes) }
+      active.each do |g,_,dst|
+        @shard.gather_packed(rows,prefetch:true) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
+      end
+      advanced
     end
 
     # Rotary positions go to every group that has rotary ops.

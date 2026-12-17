@@ -323,7 +323,7 @@ void segment_experts() {
 #include "qwen4_kv.glsl"
 // One workgroup quantizes both blocks of a pair, so each scale word has one writer.
 void cache_write_pair() {
-#ifdef PROMPT
+#if defined(PROMPT) && !defined(DISTINCT_ROWS)
     if(token>0 && w[p.c]==w[p.c-1]) return;
 #endif
     uint source=p.a+row*64, pair=row%4;

@@ -1,4 +1,5 @@
 require_relative 'qwen4'
+require_relative 'slot_rows'
 
 module Citron
   # Long-prompt groups share working memory among consecutive layers. A
@@ -94,7 +95,12 @@ module Citron
       modes.uniq(&:first).sort_by { |width,_| -width }
     end
 
-    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,adapter:nil,pass:0,**options)
+    # Batched decode across resident slots: one extra mode per width, each
+    # row a decode step of another sequence (see #build_batch_schedules).
+    BATCH_MODES = (2..8).to_h { |width| [width,29+width] }.freeze
+
+    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,adapter:nil,pass:0,batch_rows:false,**options)
+      @batch_rows_enabled = batch_rows
       @tail_modes = self.class.tail_modes(batch,prompt_tokens,cached:cached)
       @shared_scratch = batch >= 1024 && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
@@ -153,9 +159,63 @@ module Citron
       @batch,@prompt_base,@prompt_params,@prompt_dispatches = full
     end
 
+    # One schedule per width 2-8 whose rows are decode steps of different
+    # sequences, each in its own slot region. Weight-reading kernels serve
+    # all rows at once, as in verification; per-sequence state goes through
+    # generic per-row records (moved by SlotRows when the rows' regions
+    # change) or, in the fused DeltaNet, pool-selection and sparse attention
+    # kernels, through the slot table. Each width keeps its own records.
+    def build_batch_schedules
+      return unless @batch_rows_enabled
+      slot_table # reserved with the graph, before its arena is sized
+      full = [@batch,@prompt_base,@prompt_params,@prompt_dispatches]
+      prefixes, @param_prefixes = @param_prefixes, nil
+      @batch_rows = {}
+      @batching = true
+      begin
+        BATCH_MODES.each_key do |width|
+          next if width > full.first
+          @batch = width
+          @expert_order = nil
+          yield
+          mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
+          @batch_rows[width] = [@prompt_base,@prompt_params,@prompt_dispatches]
+        end
+      ensure
+        @batching = false
+        @param_prefixes = prefixes
+        @batch,@prompt_base,@prompt_params,@prompt_dispatches = full
+      end
+    end
+
+    public
+
+    def batch_widths = @batch_rows ? @batch_rows.keys : []
+
+    # Point batch rows at slot regions: row r of every width reads and writes
+    # region regions[r]. Writes the host side; each batch run uploads it.
+    def write_batch_rows(arena, regions)
+      schedule = @batch_rows.fetch(regions.size)
+      params, = SlotRows.new(@slot_buffers).relocate([schedule],regions,generic_row_kernel)
+      arena[schedule[0]*4,params.bytesize] = params
+      arena[slot_table*4,regions.size*4] = regions.pack('L*')
+    end
+
+    private
+
+    # Generic prompt shaders take one params record per row.
+    def generic_row_kernel
+      names = (0...KERNELS.size).map { |k| prompt_shader(k) } + ['decode_qwen4_prompt_rows']
+      ->(kernel) { kernel.is_a?(Integer) && names.include?(@prompt_kernels.key(kernel)&.first) }
+    end
+
     def relocate_extra_schedules(resolve)
       @tails&.each_value do |schedule|
         schedule[2] = schedule[2].unpack('L*').map(&resolve).pack('L*')
+        schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+      end
+      @batch_rows&.each_value do |schedule|
+        schedule[1] = schedule[1].unpack('L*').map(&resolve).pack('L*')
         schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
       end
     end
@@ -164,6 +224,13 @@ module Citron
       super
       @bridge_data&.each { |addr,data| arena[addr*4,data.bytesize] = data }
       @tails&.each_value { |_,base,params,_| arena[base*4,params.bytesize] = params }
+      @batch_rows&.each_value { |base,params,_| arena[base*4,params.bytesize] = params }
+      arena[slot_table*4,SELECT_ROWS*4] = "\0"*(SELECT_ROWS*4) if @batch_rows
+    end
+
+    def extra_transfer_ranges
+      return super unless @batch_rows
+      super + [[slot_table,SELECT_ROWS]] + @batch_rows.values.map { |base,params,_| [base,params.bytesize/4] }
     end
 
     def record_extra_schedules(ctx,previous,readback)
@@ -171,6 +238,15 @@ module Citron
         Compute.check(Compute.begin_extra(ctx,mode-2))
         record_prompt_rows(ctx,previous,width,dispatches)
         record_aux_outputs(ctx,width)
+        Compute.output(ctx,@output*4,width*@output_size*4) if readback
+        Compute.check(Compute.finish(ctx))
+      end
+      @batch_rows&.each do |width,(base,params,dispatches)|
+        Compute.check(Compute.begin_extra(ctx,BATCH_MODES.fetch(width)-2))
+        # The rows' slot regions (table and relocated records) change only
+        # when a sequence joins or leaves; the host keeps them current.
+        Compute.inputs(ctx,[[slot_table*4,width*4],[base*4,params.bytesize]])
+        record_prompt_rows(ctx,previous,width,dispatches)
         Compute.output(ctx,@output*4,width*@output_size*4) if readback
         Compute.check(Compute.finish(ctx))
       end
@@ -242,7 +318,8 @@ module Citron
         masks[id] = [0xffff ^ shared, shared]
       end
       @dispatches.each { |op| bind.call(op,op[2]) }
-      schedules = [@prompt_dispatches,*(@tails || {}).values.map(&:last),*(@verify || {}).values.map(&:last)]
+      schedules = [@prompt_dispatches,*(@tails || {}).values.map(&:last),*(@verify || {}).values.map(&:last),
+                   *(@batch_rows || {}).values.map(&:last)]
       schedules.compact.each do |schedule|
         schedule.each { |op| bind.call(op,op[1].unpack('L16')) }
       end
@@ -277,6 +354,7 @@ module Citron
     def build_prompt_schedule
       super
       build_tail_schedules { super }
+      build_batch_schedules { super }
     end
   end
 end
