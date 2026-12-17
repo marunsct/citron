@@ -1,0 +1,74 @@
+#!/usr/bin/env ruby
+# Served throughput with and without batched decode. Starts a fresh
+# `bin/citron --listen` for each configuration, warms it up with one fixed
+# request, then runs bench-parallel-slots against it:
+#   --parallel 1, 4 and 8 with batched decode, and 4 and 8 with --no-batch-decode.
+# Concurrent decode runs with 4 and 8 requests on every server. The greedy
+# output digests of a batched server must match the --no-batch-decode server
+# with the same --parallel. --full also runs the long+short and switch
+# sections on the batched servers.
+#
+#   diagnostics/bench-batched-server [--full] [--decode N] [--port P] MODEL.gguf [-- extra server options]
+require 'json'
+require 'tmpdir'
+require 'net/http'
+require 'optparse'
+
+full = false
+decode = 256
+port = 8093
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf [-- server options]"
+  opts.on('--full', 'Also run the long+short and switch sections') { full = true }
+  opts.on('--decode N', Integer, "Tokens per decode request (default #{decode})") { |v| decode = v }
+  opts.on('--port P', Integer, "Server port (default #{port})") { |v| port = v }
+end
+args = parser.parse!
+abort parser.to_s if args.empty?
+model, *extra = args
+extra.shift if extra.first == '--'
+root = File.expand_path('..', __dir__)
+url = "http://127.0.0.1:#{port}"
+bench = File.join(root, 'diagnostics/bench-parallel-slots')
+
+def wait_ready(url, pid)
+  600.times do
+    raise 'server exited' if Process.waitpid(pid, Process::WNOHANG)
+    begin
+      return if Net::HTTP.get_response(URI("#{url}/health")).is_a?(Net::HTTPSuccess)
+    rescue SystemCallError, IOError
+    end
+    sleep 1
+  end
+  raise 'server did not start'
+end
+
+def warm(url)
+  body = {messages: [{role: 'user', content: 'Warm-up. Say hello in one short sentence.'}], max_tokens: 8,
+          temperature: 0, reasoning_effort: 'off'}
+  uri = URI("#{url}/v1/chat/completions")
+  Net::HTTP.start(uri.host, uri.port, read_timeout: 3600) do |http|
+    http.post(uri.path, JSON.generate(body), 'Content-Type' => 'application/json').value
+  end
+end
+
+[[1, true], [4, true], [4, false], [8, true], [8, false]].each do |parallel, batched|
+  flags = ['--parallel', parallel.to_s] + (batched ? [] : ['--no-batch-decode'])
+  puts "# --parallel #{parallel}#{batched ? '' : ' --no-batch-decode'}"
+  $stdout.flush
+  log = File.join(Dir.tmpdir, "citron-bench-#{parallel}-#{batched}.log")
+  pid = Process.spawn(File.join(root, 'bin/citron'), '--listen', "127.0.0.1:#{port}", '--model', model, *flags, *extra,
+                      out: log, err: log)
+  begin
+    wait_ready(url, pid)
+    warm(url)
+    [4, 8].each do |n|
+      system(bench, '--url', url, '--decode-only', '--concurrent', n.to_s, '--decode', decode.to_s, exception: true)
+    end
+    system(bench, '--url', url, '--long', '16000', '--concurrent', parallel.to_s, '--decode', decode.to_s, exception: true) if full && batched
+  ensure
+    Process.kill('TERM', pid) rescue nil
+    Process.wait(pid) rescue nil
+  end
+  puts
+end
