@@ -84,6 +84,8 @@ module Citron
     MEMINFO = '/proc/meminfo'
     # Grow past ram_mib only while this much host memory stays available.
     FLOOR_BYTES = 4*1024**3
+    # Openings remembered while waiting for a second conversation to share one.
+    SIGHTINGS = 256
 
     attr_reader :entries, :file_backed
 
@@ -96,6 +98,8 @@ module Citron
       @entries = []
       @members = []
       @shadows = {}.compare_by_identity
+      @pins = []
+      @sightings = {}
       @lock = Monitor.new
     end
 
@@ -129,6 +133,49 @@ module Citron
 
     def size = @lock.synchronize { @entries.size }
 
+    # Pinned prefixes: openings shared by several conversations (a long
+    # system prompt and tool list), saved at a checkpoint and restored by
+    # any replica for any conversation that starts with them. Never claimed
+    # away; the least recently used goes first beyond pins_limit.
+    attr_reader :pins
+
+    # A conversation reached a checkpoint at prefix (tokens), followed by
+    # tokens hashing to next. True once another conversation, followed by
+    # something else, did too and no pin holds this prefix yet: the caller
+    # then pins it.
+    def sighted(prefix, next_hash, limit)
+      @lock.synchronize do
+        return false if limit.zero? || @pins.any? { |pin| pin.tokens.size == prefix.size && pin.tokens == prefix }
+        seen = (@sightings[[prefix.size, prefix.hash]] ||= [])
+        seen << next_hash unless seen.include?(next_hash)
+        @sightings.shift while @sightings.size > SIGHTINGS
+        seen.size >= 2
+      end
+    end
+
+    # Add a pin if it fits the budget (dropping shadows and older pins).
+    def pin(entry, limit, cache)
+      @lock.synchronize do
+        @pins.delete_if { |pin| pin.tokens == entry.tokens }
+        @pins << entry
+        @sightings.delete([entry.tokens.size, entry.tokens.hash])
+        @pins.shift while @pins.size > limit
+        trim(Float::INFINITY, 0, cache)
+        @pins.include?(entry)
+      end
+    end
+
+    # The longest pin that ids start with, from more than min tokens up to
+    # max, made for layout; it becomes the most recently used.
+    def pin_for(ids, min, max, layout)
+      @lock.synchronize do
+        best = @pins.select { |pin| pin.tokens.size > min && pin.tokens.size <= max && pin.layout == layout &&
+                                    ids[0, pin.tokens.size] == pin.tokens }.max_by { |pin| pin.tokens.size }
+        @pins.push(@pins.delete(best)) if best
+        best
+      end
+    end
+
     def shadow_bytes = @lock.synchronize { @shadows.each_key.sum(&:bytes) }
     def shadow?(shadow) = @lock.synchronize { @shadows.key?(shadow) }
     def add_shadow(shadow, cache) = @lock.synchronize { @shadows[shadow] = cache }
@@ -138,7 +185,7 @@ module Citron
     def grow_shadow(shadow, extra)
       @lock.synchronize do
         return false unless @shadows.key?(shadow)
-        used = @entries.sum(&:bytes) + @shadows.each_key.sum(&:bytes) + checkpoint_bytes
+        used = @entries.sum(&:bytes) + @shadows.each_key.sum(&:bytes) + @pins.sum(&:bytes) + checkpoint_bytes
         return false if used + extra > budget
         shadow.bytes += extra
         true
@@ -196,11 +243,12 @@ module Citron
       @lock.synchronize do
         limit = budget
         others = checkpoint_bytes(except: cache)
-        held = -> { @entries.sum(&:bytes) + @shadows.each_key.sum(&:bytes) + reserved + others }
+        held = -> { @entries.sum(&:bytes) + @shadows.each_key.sum(&:bytes) + @pins.sum(&:bytes) + reserved + others }
         drop_shadow(@shadows.first.first, cache) while !@shadows.empty? && held.call > limit
         while !@entries.empty? && (@entries.size > count || held.call > limit)
           discard(@entries.shift, cache)
         end
+        @pins.shift while !@pins.empty? && held.call > limit
       end
     end
 
@@ -217,6 +265,7 @@ module Citron
       @lock.synchronize do
         discard(@entries.shift, nil) until @entries.empty?
         @shadows.clear
+        @pins.clear
         @spill&.close
         @spill = nil
       end

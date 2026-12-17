@@ -57,10 +57,10 @@ class SharedStoreTest < Minitest::Test
     end
   end
 
-  def with_caches(slots: 2, store: Citron::SessionStore.new, sync: false)
+  def with_caches(slots: 2, store: Citron::SessionStore.new, sync: false, pins: 0)
     targets = [Target.new(slots), Target.new(slots)]
     queue = targets.dup
-    caches = Array.new(2) { Citron::PromptCache.new(nil,nil,32768,slots:slots,sessions:8,store:store,sync:sync) }
+    caches = Array.new(2) { Citron::PromptCache.new(nil,nil,32768,slots:slots,sessions:8,store:store,sync:sync,pins:pins) }
     open = ->(*, slots:, **, &ready) { ready.call(queue.shift) }
     Citron::Qwen4Verifier.stub(:open, open) do
       caches.each { |c| c.prepare(nil, [0]) } # Bind in a known order: cache i gets target i.
@@ -188,6 +188,46 @@ class SharedStoreTest < Minitest::Test
     assert_equal %i[idle idle idle request idle idle], Array.new(calls.size) { calls.pop } # ... until a request ran.
   ensure
     scheduler&.close
+  end
+
+  def test_an_opening_two_conversations_share_is_pinned_for_any_gpu
+    with_caches(pins: 2) do |(a, b), (ta, tb), store|
+      opening = (1..9000).to_a
+      assert_equal 0, warm(a, opening + [1]*50, 'A')
+      assert_empty store.pins # Seen once.
+      assert_equal 0, warm(a, opening + [2]*50, 'B')
+      assert_equal [8192], store.pins.map { |pin| pin.tokens.size }
+      # A third conversation on the other GPU starts from the pin, which stays.
+      assert_equal 8192, warm(b, opening + [3]*50, 'C')
+      assert_equal opening + [3]*49, tb.tokens
+      assert_equal 1, store.pins.size
+      # Unkeyed too, and it continues exactly: rolling back to the pin works.
+      assert_equal 8192, warm(a, opening + [4]*50)
+      assert_equal 8192, warm(a, opening + [4]*10 + [5]*20)
+      # A conversation that holds more of its own does not take the pin.
+      assert_equal 9049, warm(b, opening + [3]*50 + [6], 'C')
+    end
+  end
+
+  def test_the_same_conversation_prefilled_again_is_not_pinned
+    with_caches(slots: 1, pins: 2) do |(a, _), _, store|
+      convo = (1..9000).to_a + [1]*50
+      warm(a, convo, 'A')
+      warm(a, [7]*20, 'other') # Parks A ...
+      store.entries.clear # ... and loses it.
+      assert_equal 0, warm(a, convo, 'A')
+      assert_empty store.pins
+    end
+  end
+
+  def test_pins_are_off_by_default
+    with_caches do |(a, b), _, store|
+      opening = (1..9000).to_a
+      warm(a, opening + [1]*50, 'A')
+      warm(a, opening + [2]*50, 'B')
+      assert_empty store.pins
+      assert_equal 0, warm(b, opening + [3]*50, 'C')
+    end
   end
 
   def test_unkeyed_conversation_moves_by_prefix

@@ -64,9 +64,10 @@ module Citron
     # with ram_mib and storage.
     # sync: copy idle resident conversations to the store in the background
     # (#sync_step), so that parking or moving one later costs little.
+    # pins: how many shared openings to keep (#maybe_pin); 0 keeps none.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil, sync: false,
-                   draft_batch_adapt: false)
+                   draft_batch_adapt: false, pins: 0)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
@@ -83,6 +84,7 @@ module Citron
       @file_backed = @store.file_backed
       # Spill files pack each range once, so they cannot grow a copy in place.
       @sync = sync && !@file_backed
+      @pin_limit = @file_backed ? 0 : pins
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
@@ -293,6 +295,7 @@ module Citron
         @target.sampling = sampling
       end
       boundary = ids.size - 1
+      @prompt_ids = ids
       @rewritten = false
       position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse) }
       mark_dirty(slot, @rewritten ? 0 : position)
@@ -642,8 +645,11 @@ module Citron
       active = reuse && key == @key ? reusable(live,@checkpoints,ids,boundary) : 0
       best = nil
       position = active
+      pin = @store.pin_for(ids, active, boundary, layout) if reuse && @pin_limit.positive?
       if reuse
-        best, position = @store.claim(key, active, layout) do |entry|
+        # A parked session must beat the pin to be taken out of the store.
+        floor = pin ? pin.tokens.size : active
+        best, position = @store.claim(key, floor, layout) do |entry|
           n = reusable(entry.tokens,entry.checkpoints,ids,boundary)
           n unless key.nil? && n*4 < entry.tokens.size
         end
@@ -653,6 +659,9 @@ module Citron
         # Every row is uploaded again, even those the slot already held.
         @rewritten = true
         resume(best,position)
+      elsif pin
+        @rewritten = true
+        return restore_pin(pin, key, active)
       elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size))
         park
       end
@@ -661,6 +670,47 @@ module Citron
         self.checkpoints = {}
       end
       position
+    end
+
+    # Start this request from a pinned opening (SessionStore#pin_for). The
+    # pin stays in the store for the next conversation.
+    def restore_pin(pin, key, active)
+      same = key && key == @key
+      park unless @target.tokens.empty? || same
+      size = pin.tokens.size
+      Profile.time('turn/pin restore') do
+        @target.transfer_kv(size,pin.kv,size)
+        @target.tokens.replace(pin.tokens)
+        @target.rewind(size,pin.target)
+        @drafter&.rewind(pin.draft)
+      end
+      # The conversation's own rollback points up to what it shared still hold.
+      self.checkpoints = same ? @checkpoints.select { |n,_| n <= active } : {}
+      @checkpoints[size] = [pin.target,pin.draft]
+      size
+    end
+
+    # At a checkpoint every SPACING tokens: once two conversations that go
+    # on differently have reached this one with the same opening, keep the
+    # opening as a pin. Prefill always stops at these positions, so a pin
+    # holds exactly what prefilling the opening would.
+    private def maybe_pin(position)
+      ids = @prompt_ids
+      return unless @pin_limit.positive? && ids && position.positive? && position % SPACING == 0 && ids.size > position
+      return unless @target.tokens.size == position && @target.respond_to?(:kv_bytes)
+      prefix = ids[0,position]
+      # Image placeholders are equal for different images.
+      return if prefix.any?(&:negative?)
+      # The rest of the prompt tells conversations apart. (One conversation
+      # prefilled again at a later turn counts as another: harmless, as
+      # its opening is then worth keeping too.)
+      return unless @store.sighted(prefix, ids[position..].hash, @pin_limit)
+      bytes = @target.kv_bytes(position) + state_bytes + position*8
+      return if bytes > @store.budget/4
+      kv = []
+      Profile.time('turn/pin') { @target.transfer_kv(position,kv) }
+      target, draft = @checkpoints.fetch(position)
+      @store.pin(Parked.new(nil,prefix,kv,target,draft,{},bytes,false,layout), @pin_limit, self)
     end
 
     def resume(entry,position)
@@ -838,6 +888,7 @@ module Citron
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = snapshot
+      maybe_pin(position)
     end
   end
 end
