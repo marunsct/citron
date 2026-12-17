@@ -19,9 +19,13 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params {
     uint query,pooled,scores,score_stride,position,keep,scratch,selected,last,tiles,slots,pooled_slot;
 } p;
-// Batched decode across slots: each row's pooled keys are in its own slot
-// region (slot table entry, 0 = no table). Verification rows share one.
-uint pooled_keys(uint row) { return p.pooled+(p.slots!=0 ? w[p.slots+row]*p.pooled_slot : 0); }
+// SLOT_ROWS (qwen4_select*_rows): batched decode across slots, where each
+// row's pooled keys are in its own slot region (slot table entry per row).
+#ifdef SLOT_ROWS
+uint pooled_keys(uint row) { return p.pooled+w[p.slots+row]*p.pooled_slot; }
+#else
+uint pooled_keys(uint row) { return p.pooled; }
+#endif
 
 // Per-row scratch, cleared by STAGE 2 after use (zero at upload).
 const uint HIST=0, CAND_COUNT=256, THRESHOLD=257, TILE_BASE=264;

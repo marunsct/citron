@@ -28,7 +28,8 @@ abort parser.to_s unless ARGV.size == 1 && slots.between?(2,8) && tokens.positiv
 path = ARGV.first
 model = Citron::GGUF.new(path)
 vocab = Citron::Vocab.open(path)
-text = File.read(File.expand_path('../examples/summary-prompt.txt', __dir__))
+# Long enough for eight conversations of up to 522 tokens, 97 tokens apart.
+text = File.read(File.expand_path('../benchmark.md', __dir__))
 prompts = begin
   base = Citron::Vocab.tokens(vocab,text)
   # Lengths 300, 300, 337, 374, ...: rows 0 and 1 sit at the same position.

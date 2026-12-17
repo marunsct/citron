@@ -248,12 +248,21 @@ build/qwen4_ssm_gate_q8.spv: shaders/qwen4_ssm_gate_q8.comp shaders/wave_sum64.g
 	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@
 build/qwen4_sparse_tiles.spv: shaders/qwen4_sparse_tiles.comp shaders/qwen4_kv.glsl shaders/private_words.glsl | build
 	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@
+# Batched decode across slots: per-row slot regions (see qwen4_prompt_graph.rb).
+SLOT_ROW_SHADERS = qwen4_delta_scalar_rows qwen4_sparse_tiles_rows qwen4_select0_rows qwen4_select1_rows qwen4_select2_rows qwen4_select3_rows
+all: $(addprefix build/,$(addsuffix .spv,$(SLOT_ROW_SHADERS)))
+build/qwen4_delta_scalar_rows.spv: shaders/qwen4_delta_scalar.comp | build
+	$(GLSLC) --target-env=vulkan1.3 -DSLOT_ROWS -O $< -o $@
+build/qwen4_sparse_tiles_rows.spv: shaders/qwen4_sparse_tiles.comp shaders/qwen4_kv.glsl shaders/private_words.glsl | build
+	$(GLSLC) --target-env=vulkan1.3 -DSLOT_ROWS -O $< -o $@
+build/qwen4_select0_rows.spv build/qwen4_select1_rows.spv build/qwen4_select2_rows.spv build/qwen4_select3_rows.spv: build/qwen4_select%_rows.spv: shaders/qwen4_select.comp | build
+	$(GLSLC) --target-env=vulkan1.3 -O -DSTAGE=$* -DSLOT_ROWS $< -o $@
 all: $(addprefix build/,$(addsuffix .spv,$(SELECT_STAGES)))
 build/qwen4_select0.spv build/qwen4_select1.spv build/qwen4_select2.spv build/qwen4_select3.spv: build/qwen4_select%.spv: shaders/qwen4_select.comp | build
 	$(GLSLC) --target-env=vulkan1.3 -O -DSTAGE=$* $< -o $@
 
 WORKSPACE_SHADERS = $(SELECT_STAGES) attention_tile attention_tile_prompt attention_tile_prompt_strided prompt_attention \
-    decode_qwen4_prompt_strided qwen4_attention_prompt_strided prepare_prompt_strided decode_qwen4 qwen4_attention prepare tile_matvec decode_qwen4_prompt decode_qwen4_prompt_rows prepare_prompt tile_prompt \
+    decode_qwen4_prompt_strided qwen4_attention_prompt_strided prepare_prompt_strided decode_qwen4 qwen4_attention prepare tile_matvec decode_qwen4_prompt decode_qwen4_prompt_rows $(SLOT_ROW_SHADERS) prepare_prompt tile_prompt \
     qwen4_norm_prepare qwen4_combine_norm qwen4_projection_prompt qwen4_panel1_prompt qwen4_panel2_prompt qwen4_panel4_prompt \
     qwen4_delta_prompt qwen4_delta_wave qwen4_router8_prompt qwen4_segment_prompt qwen4_router_prompt qwen4_transpose_input \
     qwen4_half_planes_prompt qwen4_pool_prompt qwen4_scores_prompt qwen4_scores_short qwen4_scores_matrix qwen4_cutoff_prompt qwen4_sparse_qk \

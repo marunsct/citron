@@ -3,9 +3,9 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
-// Batched decode across slots runs one row per sequence (gl_WorkGroupID.y):
-// row strides move the inputs and result, and the slot table (one region per
-// row, 0 = none) moves the state by whole slots. Decode leaves them zero.
+// SLOT_ROWS (qwen4_delta_scalar_rows): batched decode across slots, one row
+// per sequence (gl_WorkGroupID.y). Row strides move the inputs and result,
+// and the slot table (one region per row) moves the state by whole slots.
 layout(push_constant) uniform Params {
     uint op, input_at_base, alpha_base, beta_base, dt_bias, decay_weight, state_base, result_base, slots, state_slot,
          width, key_heads, eps, input_stride, alpha_stride, result_stride;
@@ -32,10 +32,14 @@ float inverse_norm(vec4 x) {
     return inversesqrt(s+uintBitsToFloat(p.eps));
 }
 void main() {
+#ifdef SLOT_ROWS
     uint token=gl_WorkGroupID.y;
     uint input_at=p.input_at_base+token*p.input_stride, result=p.result_base+token*p.result_stride;
     uint alpha=p.alpha_base+token*p.alpha_stride, beta_at=p.beta_base+token*p.alpha_stride;
-    uint state_at=p.state_base+(p.slots!=0 ? w[p.slots+token]*p.state_slot : 0);
+    uint state_at=p.state_base+w[p.slots+token]*p.state_slot;
+#else
+    uint input_at=p.input_at_base, result=p.result_base, alpha=p.alpha_base, beta_at=p.beta_base, state_at=p.state_base;
+#endif
     uint lane=gl_LocalInvocationIndex%32;
     uint row=(gl_GlobalInvocationID.x/32)*4, head=row/128;
     uint state=state_at+row*128+lane;

@@ -218,13 +218,14 @@ module Citron
 
     # Four dispatches selecting attention pools for `rows` rows, matching
     # op30, op35, qwen4_cutoff and op39/op40.
-    # slots: [slot table, pooled-key words per slot] for batch rows, else zeros.
-    def select_dispatches(score_args, cutoff_args, scratch, tiles, stride, slots = [0,0])
+    # slots: [slot table, pooled-key words per slot] for batch rows, which
+    # use the qwen4_select*_rows variants.
+    def select_dispatches(score_args, cutoff_args, scratch, tiles, stride, slots = nil)
       _, query, pooled, scores, position, keep = score_args
       _, _, selected, last = cutoff_args
       params = [query,pooled,scores,stride,position,keep,scratch,selected,last,tiles,*slots]
       [[0,SELECT_SCORE_GROUPS],[1,tiles],[2,1],[3,tiles]].map do |stage,groups|
-        [prompt_kernel("qwen4_select#{stage}"),groups,params]
+        [prompt_kernel("qwen4_select#{stage}#{'_rows' if slots}"),groups,params]
       end
     end
 
@@ -512,6 +513,7 @@ module Citron
           if @batching && rows > 1
             k, v = tile_op[2][1,2]
             raise 'batch rows need equal K and V slot strides' unless slot_stride(k) == slot_stride(v)
+            kernel = prompt_kernel('qwen4_sparse_tiles_rows')
             params += [slot_table, slot_stride(k)]
           end
           [[kernel,grid,params],[0,merge_op[1],merged]]
@@ -802,7 +804,7 @@ module Citron
       cutoff_op = @dispatches[-3]
       score_stride = @strides.fetch(scores)
       row_unit(score_op, @dispatches.last) do |_stride, rows|
-        slots = @batching && rows > 1 ? [slot_table, slot_stride(pooled)] : [0, 0]
+        slots = [slot_table, slot_stride(pooled)] if @batching && rows > 1
         select_dispatches(score_op[2], cutoff_op[2], scratch, tiles256, score_stride, slots)
       end
       [selected,last,budget+pool-1]
@@ -1021,7 +1023,7 @@ module Citron
             params = delta_op[2].dup.fill(0, delta_op[2].size...16)
             params[8], params[9] = slot_table, slot_stride(delta_state)
             params[13], params[14], params[15] = stride.(conv), stride.(beta_alpha), stride.(core)
-            [[0, conv_op[1], conv_op[2]], [prompt_kernel('qwen4_delta_scalar'), delta_op[1]/16, params]]
+            [[0, conv_op[1], conv_op[2]], [prompt_kernel('qwen4_delta_scalar_rows'), delta_op[1]/16, params]]
           else
             conv_saved = prefix_state(history)
             input = [qkvz,filter,history,inputs,conv_saved,rows,alpha,beta_alpha,dt_bias,ssm_a,coefficients,
