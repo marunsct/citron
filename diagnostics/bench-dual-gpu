@@ -84,7 +84,7 @@ def chat(port, salt, max_tokens, messages: nil, key: nil, cache: false)
     raise "HTTP #{res.code}: #{res.body}" unless res.is_a?(Net::HTTPSuccess)
     data = JSON.parse(res.body)
     {text: data.dig('choices', 0, 'message', 'content').to_s, tokens: data.dig('usage', 'completion_tokens'),
-     gpu: data.dig('timings', 'gpu'), cached: data.dig('usage', 'prompt_tokens_details', 'cached_tokens'),
+     gpu: data.dig('timings', 'gpu'), rate: data.dig('timings', 'predicted_per_second').to_f, cached: data.dig('usage', 'prompt_tokens_details', 'cached_tokens'),
      prompt: data.dig('usage', 'prompt_tokens')}
   end
 end
@@ -160,20 +160,35 @@ begin
   end
   puts format('cross-GPU: %d of 4 prompts identical on both GPUs', 4 - mismatches)
   if parallel >= 3
-    [['keyed', ->(tag) { "move-#{tag}" }], ['unkeyed', ->(_) { nil }]].each do |label, key|
-      # The reference serves the same two turns, cached, without a move. It
-      # is keyed ('ref-...') so that an unkeyed moved conversation cannot
-      # resume its state (unkeyed requests only match unkeyed entries), and
-      # it is cached like the moved turn because prefill widths change rounding.
-      first_ref, ref = conversation(port, "moved-#{label}", "ref-#{label}", false, decode)
-      first_moved, moved = conversation(port, "moved-#{label}", key.('moved'), true, decode)
-      puts format('move %-8s home GPU %s, second turn on GPU %s: %d of %d prompt tokens cached (unmoved %d of %d); %s',
-                  label, first_moved[:gpu], moved[:gpu], moved[:cached].to_i, moved[:prompt].to_i,
-                  ref[:cached].to_i, ref[:prompt].to_i,
-                  first_moved[:text] == first_ref[:text] && moved[:text] == ref[:text] ? 'same text as unmoved' : 'TEXT DIFFERS from the unmoved turn')
+    # Each case is two turns of one conversation, compared with the same two
+    # turns served cached without a move under a key ('ref-...'), which an
+    # unkeyed conversation cannot resume (unkeyed requests only match
+    # unkeyed entries). Cached prefill splits prompts differently from
+    # uncached prefill, which changes rounding, so the reference is cached
+    # too. Controls: the reference served again under another key (is a
+    # long conversation reproducible at all?), and an unkeyed conversation
+    # that stays home (does going without a key change anything?).
+    show = lambda do |label, turns, refs|
+      turns.zip(refs).each_with_index do |(t, r), i|
+        puts format('  %-14s turn %d on GPU %s: %d of %d cached, %.1f tok/s; %s', label, i+1, t[:gpu], t[:cached].to_i,
+                    t[:prompt].to_i, t[:rate], t[:text] == r[:text] ? 'same text as reference' : 'TEXT DIFFERS from reference')
+      end
     end
-    # With --cache-sync (the default with two GPUs) the donor only hands
-    # over a copy it made while idle, so these should be a few ms.
+    [['keyed', 'move-moved'], ['unkeyed', nil]].each do |label, key|
+      tag = "moved-#{label}"
+      ref = conversation(port, tag, "ref-#{label}", false, decode)
+      show.("ref #{label}", ref, ref)
+      show.('ref again', conversation(port, tag, "ref2-#{label}", false, decode), ref) if label == 'keyed'
+      if label == 'unkeyed'
+        stay_ref = conversation(port, 'stay-unkeyed', 'ref-stay', false, decode)
+        show.('stay keyed', stay_ref, stay_ref)
+        show.('stay unkeyed', conversation(port, 'stay-unkeyed', nil, false, decode), stay_ref)
+      end
+      moved = conversation(port, tag, key, true, decode)
+      show.("moved #{label}", moved, ref)
+    end
+    # The donor's part of each move (with --cache-sync, only the rows its
+    # background copy lacks).
     File.foreach(File.join(Dir.tmpdir, 'citron-dual-dual.log')).grep(/for another GPU/).each { |line| puts "  #{line.strip}" }
   end
 ensure

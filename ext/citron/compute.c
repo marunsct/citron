@@ -312,12 +312,15 @@ static void *transfer_kv_without_gvl(void *ptr) {
 
 // An upload may restore a shorter common prefix from a parked session.
 // Stream each layer through the same bounded staging range for RAM and file caches.
+// A download into a string appends to it (background sync grows a copy in
+// place); without one it returns a new string.
 static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, VALUE chunk, VALUE bytes,
                            VALUE data, VALUE position, VALUE restore) {
     Compute *c = gpu(ctx);
     uint32_t start = NUM2UINT(offset), host = NUM2UINT(scratch), step = NUM2UINT(chunk), len = NUM2UINT(bytes);
     int upload = RTEST(restore), fd = -1;
     int64_t pos = 0;
+    long base = 0;
     if (!NIL_P(position)) {
         fd = NUM2INT(data);
         pos = NUM2LL(position);
@@ -325,6 +328,12 @@ static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, V
     } else if (upload) {
         Check_Type(data, T_STRING);
         if (RSTRING_LEN(data) < len) rb_raise(rb_eArgError, "KV checkpoint is shorter than the prefix");
+    } else if (!NIL_P(data)) {
+        Check_Type(data, T_STRING);
+        rb_str_modify(data);
+        base = RSTRING_LEN(data);
+        if (base > LONG_MAX - (long)len) rb_raise(rb_eRangeError, "KV copy too long");
+        rb_str_resize(data, base + len);
     } else {
         data = rb_str_new(NULL, len);
     }
@@ -342,7 +351,7 @@ static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, V
         if (status) rb_raise(rb_eRuntimeError, "KV checkpoint transfer failed (%d)", status);
         if (!upload) {
             if (fd >= 0) citron_transfer_file(fd, pos+i, mapped, n, 0);
-            else memcpy(RSTRING_PTR(data)+i, mapped, n);
+            else memcpy(RSTRING_PTR(data)+base+i, mapped, n);
         }
         i += n;
     }

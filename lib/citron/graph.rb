@@ -116,9 +116,8 @@ module Citron
         first, last = (from/ratio)*stride*4, (to/ratio)*stride*4
         kv[pos] ||= ''.b
         raise ArgumentError, 'KV copy does not end where it should' unless kv[pos].bytesize == first
-        if last > first
-          kv[pos] << Compute.transfer_kv(ctx,offset*4+first,@kv_scratch.first*4,@kv_scratch.last*4,last-first,nil,nil,false)
-        end
+        # Appends in place (see r_transfer_kv): no second copy of the rows.
+        Compute.transfer_kv(ctx,offset*4+first,@kv_scratch.first*4,@kv_scratch.last*4,last-first,kv[pos],nil,false) if last > first
         pos += 1
       end
       pos

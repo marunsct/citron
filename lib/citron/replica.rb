@@ -53,7 +53,7 @@ module Citron
         @cache.move_out(slot, key, size)
       end)
       finished = Profile.clock
-      how = {copied: ', from its background copy', downloaded: ', copied now'}.fetch(moved, '')
+      how = moved.is_a?(Integer) ? format(', %d of its tokens\' rows from the background copy', moved) : ''
       warn format('citron %s: %s %d-token conversation for another GPU in %.1f ms after waiting %.1f ms for the GPU%s', label,
                   moved ? 'parked' : 'kept', size, finished-(began || finished), (began || finished)-started, how)
       !!moved

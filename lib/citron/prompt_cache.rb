@@ -419,15 +419,15 @@ module Citron
       @busy[slot] = true
       graphs = @lifetime
       activate(slot)
-      @copied = false
+      @copied = 0
       return false unless park
       @target.rewind(0, nil)
       @drafter&.rewind(nil)
       self.checkpoints = {}
       @key = nil
       @dirty[slot] = nil
-      # How the store got it, for the log: rows copied in the background or now.
-      @copied ? :copied : :downloaded
+      # For the log: how many tokens' rows were already in the store.
+      @copied
     rescue Cancelled, Stale
       raise
     rescue StandardError
@@ -707,7 +707,7 @@ module Citron
       @store.make_room(@key, max_entries-1, bytes, self)
       kv = @file_backed ? SpillFile.open : []
       begin
-        @copied = !!shadow
+        @copied = shadow ? [shadow.tokens.size, @dirty[@live] || shadow.tokens.size].min : 0
         if shadow
           # Only the rows written since the background copy move now.
           kv = shadow.kv

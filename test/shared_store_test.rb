@@ -124,7 +124,7 @@ class SharedStoreTest < Minitest::Test
       assert_empty store.entries
       assert_operator store.shadow_bytes, :>, 0
       snapshots = ta.snapshots
-      assert_equal :copied, a.move_out(slot, 'K', 9999)
+      assert_equal 9999, a.move_out(slot, 'K', 9999)
       assert_empty ta.downloads # No KV left the GPU for the move.
       assert_equal snapshots+1, ta.snapshots # The state did.
       assert_equal 0, store.shadow_bytes
