@@ -90,8 +90,11 @@ static void *gather_without_gvl(void *ptr) {
 }
 
 // Rows come from a file mapping and may fault in from disk (the n-gram table
-// is larger than RAM), so other threads, such as another GPU's, keep running.
+// is larger than RAM), so a prompt chunk's gather lets other threads, such as
+// another GPU's, keep running. A decode step's few rows keep the GVL: giving
+// it up and taking it back costs more than they do (about 2.5% of decode).
 // The arguments stay referenced on this stack frame, so GC cannot free them.
+#define GATHER_WITHOUT_GVL_ROWS 64
 static VALUE gather(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE rows,
                     VALUE ids, VALUE count, VALUE copies, VALUE dest, VALUE prefetch) {
     enum ggml_type type = weight_type(format);
@@ -102,7 +105,8 @@ static VALUE gather(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE r
     Gather g = {.src = citron_buffer_input(mapping, product(row_bytes(type, c), r)),
                 .ids = citron_buffer_input(ids, n * sizeof(uint32_t)), .out = citron_buffer_output(dest, bytes),
                 .type = type, .cols = c, .count = n, .copies = repeat, .prefetch = NUM2INT(prefetch), .rows = r};
-    rb_thread_call_without_gvl(gather_without_gvl, &g, NULL, NULL);
+    if (n >= GATHER_WITHOUT_GVL_ROWS) rb_thread_call_without_gvl(gather_without_gvl, &g, NULL, NULL);
+    else gather_without_gvl(&g);
     RB_GC_GUARD(mapping);
     RB_GC_GUARD(ids);
     RB_GC_GUARD(dest);
