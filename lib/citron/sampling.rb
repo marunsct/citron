@@ -77,6 +77,24 @@ module Citron
       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
     end
 
+    # The penalties of the target's penalty step (op 42 of qwen4_ops.glsl)
+    # on a list of candidates: every id among the recent tokens.
+    def penalize(ids, logits, recent)
+      seen = recent.to_h { |id| [id,true] }
+      ids.each_with_index.map do |id,i|
+        v = logits[i]
+        next v unless seen[id]
+        (v < 0 ? v*@repetition_penalty : v/@repetition_penalty) - @presence_penalty
+      end
+    end
+
+    # The drafter's proposal distribution over its candidates (in any
+    # order): this request's temperature, top-k, top-p and min-p.
+    def proposal(ids, logits)
+      order = logits.each_index.sort_by { |i| [-logits[i],i] }.first(@top_k)
+      Sampling.distribution(order.map { |i| ids[i] },order.map { |i| logits[i] },@temperature,@top_p,@min_p)
+    end
+
     def self.draw(dist,rng)
       r = rng.rand*dist.values.sum
       dist.each { |id,w| return id if (r-=w)<0 }

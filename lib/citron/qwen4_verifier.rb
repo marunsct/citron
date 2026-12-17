@@ -314,6 +314,8 @@ module Citron
     end
 
     attr_reader :tokens, :images
+    # The committed tokens that the penalty step looks at (nil without penalties).
+    attr_reader :penalty_history
     attr_writer :langfix_phase
 
     # The encoder whose image tokens prompts may contain.
