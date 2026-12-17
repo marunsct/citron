@@ -295,6 +295,9 @@ class SlotsTest < Minitest::Test
   def fake_speculation(calls)
     lambda do |v,handle,_,anchor,limit,_,_,sampling,rng,_,_,_,stop: nil,emitted_anchor: false,&block|
       calls << emitted_anchor
+      # Resuming, the live sequence must be this request's: its anchor
+      # follows from it.
+      raise 'speculating on another slot' if emitted_anchor && BatchTarget.next_token(v.tokens) != anchor
       emitted = 0
       emit = ->(id) { block.call(id); (emitted += 1) < limit }
       live = emitted_anchor ? limit.positive? : emit.call(anchor)

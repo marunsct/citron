@@ -416,6 +416,10 @@ module Citron
       anchor, shown = token, false
       loop do
         unless stop&.call
+          # Steps for other rows may have made another slot live, with its
+          # own penalty strengths, while this one was batched.
+          activate(slot)
+          @target.sampling = sampling
           result = Profile.time('draft/speculate') do
             DFlash2.decode(@target,@drafter,@vocab,anchor,limit-emitted,@capacity,8,sampling,rng,draft_rng,0.35,adaptive,
                            stop: stop, emitted_anchor: shown) do |id|
