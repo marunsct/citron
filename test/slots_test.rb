@@ -4,8 +4,10 @@ require_relative '../lib/citron/slot_scheduler'
 class SlotsTest < Minitest::Test
   # Device regions hold [tokens, attention rows]; region 0 is live.
   class Target
-    attr_reader :swaps
+    attr_reader :swaps, :seen
+    attr_accessor :sampling
     def initialize(slots)
+      @seen = []
       @regions = Array.new(slots) { [[],[]] }
       @swaps = []
     end
@@ -25,6 +27,7 @@ class SlotsTest < Minitest::Test
       raise 'wrong attention rows' unless @regions[0][1].first(n) == tokens
     end
     def prefill(ids)
+      @seen << [ids.first, sampling]
       n = position
       @regions[0][1][n,ids.size] = ids
       tokens.concat(ids)
@@ -48,8 +51,8 @@ class SlotsTest < Minitest::Test
     cache.close
   end
 
-  def warm(cache, ids, key = nil, pause: nil)
-    cache.generate(ids,0,sampling:Citron::Sampling.new,seed:1,reuse:true,key:key,pause:pause)
+  def warm(cache, ids, key = nil, pause: nil, sampling: Citron::Sampling.new)
+    cache.generate(ids,0,sampling:sampling,seed:1,reuse:true,key:key,pause:pause)
     cache.cached_tokens
   end
 
@@ -85,8 +88,9 @@ class SlotsTest < Minitest::Test
     with_cache(2) do |cache, target|
       a = Array.new(20_000) { |i| i }
       b = Array.new(20_000) { |i| -i-1 }
+      samplings = {'A' => Citron::Sampling.new(presence_penalty: 1.5), 'B' => Citron::Sampling.new}
       fibers = [[a,'A'],[b,'B']].map do |ids,key|
-        Fiber.new { warm(cache,ids,key,pause:-> { Fiber.yield }) }
+        Fiber.new { warm(cache,ids,key,pause:-> { Fiber.yield },sampling:samplings[key]) }
       end
       turns = []
       until fibers.none?(&:alive?)
@@ -98,6 +102,8 @@ class SlotsTest < Minitest::Test
       end
       # Each 8K chunk is a turn: both prompts make progress before either finishes.
       assert_equal [0,1,0,1,0,1], turns.first(6)
+      # Each chunk ran with its own request's penalty settings.
+      target.seen.each { |first,sampling| assert_same samplings[first.negative? ? 'B' : 'A'], sampling }
       assert_equal 19_999, warm(cache,a+[1],'A')
       assert_equal 19_999, warm(cache,b+[1],'B')
       assert_empty cache.instance_variable_get(:@parked)

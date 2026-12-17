@@ -232,23 +232,25 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, slots: 1, &work)
+    # With penalties the graph always applies the penalty step, and each
+    # request sets its strengths through #sampling= (neutral by default).
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, penalties: sampling&.penalties?, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, slots: 1, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
       options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, cached: !!lifetime, prompt_cache_layer: layers-1, slots: slots}
       if ordinary
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
-        groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
+        groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,penalties:penalties)
       else
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
-        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
+        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,penalties:penalties)
       end
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }
       bind = lambda do |active,device|
         if active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime))
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,penalties: penalties))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
@@ -262,7 +264,7 @@ module Citron
       embedding&.close unless lifetime
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false)
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, penalties: sampling&.penalties?)
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
       @batch = batch
       @chain = active.map { |_,ctx,_| ctx }
@@ -270,7 +272,16 @@ module Citron
       @initial_history = embedding.checkpoint if track
       @position = 0
       @rope = RotaryPositions.new
-      @penalty_history = [] if sampling&.penalties?
+      @penalty_history = [] if penalties
+      self.sampling = sampling
+    end
+
+    attr_reader :candidates
+
+    # The penalty strengths that the next rows apply. Settings without
+    # penalties write neutral values (no presence, repetition 1).
+    def sampling=(sampling)
+      @penalty_settings = sampling ? [sampling.presence_penalty, sampling.repetition_penalty] : [0.0, 1.0]
     end
 
     attr_reader :tokens, :images
@@ -481,7 +492,7 @@ module Citron
       if @penalty_history
         if head
           graph,_,arena = @active.last
-          history = graph.write_penalty_history(arena,@penalty_history,plain)
+          history = graph.write_penalty_history(arena,@penalty_history,plain,*@penalty_settings)
           @penalty_history = history unless @pending
         else
           @penalty_history = (@penalty_history + plain.last(Sampling::HISTORY)).last(Sampling::HISTORY)

@@ -138,7 +138,7 @@ module Citron
           pos += 1
           graphs.last.write_langfix_phase(active.last.last,phase,[id]) if phase && pos >= ids.size
           if history && pos >= ids.size
-            history = graphs.last.write_penalty_history(active.last.last, history, [id])
+            history = graphs.last.write_penalty_history(active.last.last, history, [id], sampling.presence_penalty, sampling.repetition_penalty)
           end
           Compute.check(Compute.run_chain(chain, pos < ids.size ? active.size-1 : active.size, 0))
           prompt_eval_seconds = clock-prompt_start if pos == ids.size
