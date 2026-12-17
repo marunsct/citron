@@ -4,12 +4,22 @@ require_relative 'weights'
 module Citron
   # A five-layer DFlash2 forecast reads confirmed target K/V from the ring.
   # Each layer puts its provisional K/V in the eight slots following the ring.
+  #
+  # With several resident slots every ring is slot-major (region r at
+  # base + r*RING_WORDS), like the target's per-sequence buffers. Forecasts,
+  # snapshots and single-sequence injections use region 0, the live
+  # sequence; #swap_slot exchanges regions in VRAM, and #inject_rows feeds
+  # one batched target step's rows to each row's own region.
   class DraftGraph
     SELECTOR_TABLES = %w[selector_predecessor.weight selector_successor.weight].freeze
     MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q6_K'=>46}.freeze
-    attr_reader :taps
+    RING_WORDS = (2048+8)*128
+    # Injection params: pos, rows, first, source row, 0, per-row flag, 0, 0,
+    # then eight per-row positions and eight per-row ring offsets.
+    INJECT_WORDS = 24
+    attr_reader :taps, :slots
 
-    def initialize(path,width,target:nil)
+    def initialize(path,width,target:nil,slots:1)
       @model = GGUF.new(path)
       meta = @model.metadata
       @taps = meta.fetch('dflash.target_layers')
@@ -35,7 +45,12 @@ module Citron
       @shared_head = target && %w[Q8_0 Q6_K].include?(@head.type) &&
         (!@model.tensors.key?('output.weight') || matching_head?(target))
       validate_weights
+      raise ArgumentError, 'slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       @width = width
+      @slots = slots
+      # Host half of each region's ring: [first, next position]. Region 0's
+      # pair is @first and @next_pos.
+      @regions = Array.new(slots) { [nil,nil] }
       @words = 0
       @weights = {}
       @model.tensors.each do |name,t|
@@ -48,11 +63,12 @@ module Citron
         @weights['output.weight'] = reserve(Weights.row_size(@head)*@vocab/4)
       end
       @params = reserve(4)
-      @inject_params = reserve(4)
+      @inject_params = reserve(INJECT_WORDS)
       @features = reserve(32*10240)
       @input = reserve(width*2048)
       @result = reserve((width-1)*272)
-      @kv = Array.new(5) { Array.new(2) { reserve((2048+8)*128) } }
+      @kv = Array.new(5) { Array.new(2) { reserve(slots*RING_WORDS) } }
+      @swap_scratch = reserve(2048*128) if slots > 1
       @hidden,@norm,@convolved,@proj = Array.new(4) { reserve(32*2048) }
       @dynamic = reserve(width*512)
       @q = reserve(width*2048)
@@ -70,6 +86,7 @@ module Citron
       raise 'missing shared draft buffers' if (@shared_head && !buffers) || (buffers && buffers.size!=6)
       @kernels = {}
       @first = @next_pos = @pending_injection = nil
+      @regions = Array.new(@slots) { [nil,nil] }
       code = File.expand_path('../../build/dflash2.spv',__dir__)
       profile = ENV['CITRON_PROFILE_DRAFT']=='1'
       @profile_labels = [] if profile
@@ -93,7 +110,7 @@ module Citron
         mask = @embedding.gather([@mask])
         upload[(@input+2048)*4,(@width-1)*8192] = mask*(@width-1)
         Compute.check(Compute.upload(ctx))
-        ranges = [[@params,4],[@inject_params,4],[@input,2048],[@result,(@width-1)*272]]
+        ranges = [[@params,4],[@inject_params,INJECT_WORDS],[@input,2048],[@result,(@width-1)*272]]
         ranges << [@features,32*10240] unless buffers
         @state_ranges = @kv.flatten.map { |offset| [offset,2048*128] } if lifetime
         @host = Compute::TransferArena.new(ctx,ranges + (@state_ranges || []))
@@ -138,7 +155,7 @@ module Citron
       end
       raise 'nonconsecutive draft features' if @next_pos && pos!=@next_pos
       @first ||= pos
-      @host[@inject_params*4,16] = [pos,n,@first,source_row].pack('L4')
+      @host[@inject_params*4,24] = [pos,n,@first,source_row,0,0].pack('L6')
       mode = n<=8 ? 2 : 3
       if defer
         @pending_injection = mode
@@ -146,6 +163,47 @@ module Citron
         Compute.check(Compute.run_chain(@chain,1,mode))
       end
       @next_pos=pos+n
+    end
+
+    # Feed the rows of one batched target step (Qwen4Verifier#step_batch) to
+    # the drafters of their sequences: rows is [[region, position], ...] in
+    # row order, at most eight, with distinct regions. Runs at once, before
+    # the next target step overwrites the feature taps.
+    def inject_rows(rows)
+      raise 'unconsumed draft features' if @pending_injection
+      raise ArgumentError, 'invalid feature rows' unless rows.size.between?(1,8)
+      raise 'batched draft injection needs resident feature taps' unless @buffers
+      regions = rows.map(&:first)
+      raise ArgumentError, 'rows need distinct regions' unless regions.uniq.size == regions.size
+      store_live
+      rows.each do |region,pos|
+        raise ArgumentError, "invalid region #{region}" unless region.between?(0,@slots-1)
+        _,next_pos = @regions[region]
+        raise 'nonconsecutive draft features' if next_pos && pos != next_pos
+      end
+      positions = rows.map(&:last)
+      rings = regions.map { |r| r*RING_WORDS }
+      params = [0,rows.size,0,0,0,1,0,0] + positions.fill(0,rows.size...8) + rings.fill(0,rows.size...8)
+      @host[@inject_params*4,INJECT_WORDS*4] = params.pack('L*')
+      Compute.check(Compute.run_chain(@chain,1,2))
+      rows.each do |region,pos|
+        state = @regions[region]
+        state[0] ||= pos
+        state[1] = pos+1
+      end
+      load_live
+    end
+
+    # Exchange the live sequence's ring (region 0) with region other's, in VRAM.
+    def swap_slot(other)
+      return if other.zero?
+      raise ArgumentError, "invalid region #{other}" unless other.between?(1,@slots-1)
+      flush_injection
+      triples = @kv.flatten.map { |base| [base*4,(base+other*RING_WORDS)*4,2048*128*4] }
+      Compute.swap_regions(@ctx,triples.flatten.pack('Q*'),triples.size,@swap_scratch*4,2048*128*4)
+      store_live
+      @regions[0],@regions[other] = @regions[other],@regions[0]
+      load_live
     end
 
     def flush_injection
@@ -192,6 +250,9 @@ module Citron
     end
 
     private
+
+    def store_live = @regions[0] = [@first,@next_pos]
+    def load_live = (@first,@next_pos = @regions[0])
 
     # Prepared drafts may carry a custom head. Share a prepared head only
     # when its packed weights match the selected target byte for byte.
@@ -296,7 +357,7 @@ module Citron
     end
 
     def record_injection(n)
-      Compute.input(@ctx,@inject_params*4,16)
+      Compute.input(@ctx,@inject_params*4,INJECT_WORDS*4)
       if @buffers
         dispatch(kernel('dflash2_features'),[16,n,5],@inject_params,@features,*@buffers.first(5).map(&:last))
       else

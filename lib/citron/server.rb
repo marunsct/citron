@@ -44,6 +44,16 @@ module Citron
         @last_token = clock
       end
 
+      # DFlash2 rounds: proposals drafted and accepted. Tokens decoded in
+      # batched steps (no drafting) count separately.
+      def record_draft(rounds, proposed, accepted)
+        @draft = (@draft || [0,0,0,0]).zip([rounds,proposed,accepted,0]).map(&:sum)
+      end
+
+      def record_batched
+        @draft = (@draft || [0,0,0,0]).tap { |d| d[3] += 1 }
+      end
+
       def to_h
         prompt_ms = @prompt_n.positive? ? @decode_start - @start : 0.0
         steps = [@predicted_n - 1, 0].max
@@ -53,7 +63,14 @@ module Citron
          prompt_per_second: prompt_ms.positive? ? 1000 * @prompt_n / prompt_ms : 0.0,
          predicted_n: @predicted_n, predicted_ms: decode_ms,
          predicted_per_token_ms: steps.positive? ? decode_ms / steps : 0.0,
-         predicted_per_second: decode_ms.positive? ? 1000 * steps / decode_ms : 0.0}
+         predicted_per_second: decode_ms.positive? ? 1000 * steps / decode_ms : 0.0,
+         **draft_fields}
+      end
+
+      private def draft_fields
+        return {} unless @draft
+        rounds, proposed, accepted, batched = @draft
+        {draft_rounds: rounds, draft_n: proposed, draft_n_accepted: accepted, draft_batched_n: batched}
       end
 
       private def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
@@ -108,7 +125,8 @@ module Citron
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
-                   queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, **sampling_options)
+                   queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2,
+                   **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -128,7 +146,8 @@ module Citron
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
       @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
-                               storage:cache_storage,images:@images,slots:parallel,batched:batch_decode)
+                               storage:cache_storage,images:@images,slots:parallel,batched:batch_decode,
+                               draft_batch_min:draft_batch_min)
       # The queue admits requests in order, one per slot; the slot scheduler
       # then gives the admitted ones turns on the GPU.
       @scheduler = Scheduler.new(slots: parallel, depth: queue_depth)

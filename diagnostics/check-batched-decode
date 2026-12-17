@@ -7,10 +7,13 @@
 #   batched: all N at once with #step_batch, rows in rotated region order.
 # Every row's candidate IDs and logits must match byte for byte. Also prints
 # the median step times. With --penalties each conversation has its own
-# presence and repetition penalties, which the batched rows carry.
+# presence and repetition penalties, which the batched rows carry. With
+# --draft the groups are the DFlash2 verifier's, tapped for that drafter,
+# and every row's drafter features must match too.
 #
-#   diagnostics/check-batched-decode [--slots N] [--tokens K] [--context-size N] [--verifier] [--penalties] MODEL.gguf
+#   diagnostics/check-batched-decode [--slots N] [--tokens K] [--context-size N] [--verifier] [--penalties] [--draft FILE] MODEL.gguf
 require_relative '../lib/citron/qwen4_verifier'
+require_relative '../lib/citron/draft_graph'
 require 'optparse'
 
 slots = 4
@@ -18,6 +21,7 @@ tokens = 32
 capacity = 32_768
 ordinary = true
 penalties = false
+draft = nil
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options] MODEL.gguf"
   opts.on('--slots N', Integer, 'Conversations and resident slots, 2-8 (default 4)') { |n| slots = n }
@@ -25,6 +29,10 @@ parser = OptionParser.new do |opts|
   opts.on('--context-size N', Integer, 'Context capacity per slot (default 32768)') { |n| capacity = n }
   opts.on('--verifier', 'Use the DFlash2 verifier groups instead of the ordinary ones') { ordinary = false }
   opts.on('--penalties', 'Give each conversation its own presence and repetition penalties') { penalties = true }
+  opts.on('--draft FILE', 'Tap the verifier groups for this DFlash2 drafter and compare features (implies --verifier)') do |file|
+    draft = file
+    ordinary = false
+  end
 end
 parser.parse!
 abort parser.to_s unless ARGV.size == 1 && slots.between?(2,8) && tokens.positive?
@@ -51,8 +59,9 @@ median = ->(xs) { xs.sort[xs.size/2] }
 greedy = ->(row) { row.unpack1('L<') }
 batch = Citron::Qwen4.prefill_batch(prompts.map(&:size).max,model:model,capacity:capacity,verifier:!ordinary)
 batch = [batch,8].max
+taps = draft ? Citron::DraftGraph.new(draft,8,target:model).taps : []
 open = lambda do |&work|
-  Citron::Qwen4Verifier.open(model,capacity,batch:batch,slots:slots,batched:true,ordinary:ordinary,
+  Citron::Qwen4Verifier.open(model,capacity,batch:batch,slots:slots,batched:true,ordinary:ordinary,taps:taps,
                              candidates:penalties ? Citron::Sampling::MAX_TOP_K : 20,penalties:penalties,&work)
 end
 # Conversation i: presence 0.5*i, repetition 1.1 for odd i (0: none).
@@ -68,7 +77,9 @@ prepare = lambda do |v|
   end
 end
 
+features = ->(v,rows) { v.features(rows).unpack('a40960'*rows) if draft }
 alone = []
+alone_features = []
 alone_ms = []
 open.call do |v|
   puts v.device
@@ -78,10 +89,12 @@ open.call do |v|
     v.swap_slot(i)
     v.sampling = samplings[i]
     id = prompts[i].last
+    alone_features << []
     alone << Array.new(tokens) do
       start = clock.call
       row = v.step(id)
       alone_ms << 1000*(clock.call-start)
+      alone_features.last << features.call(v,1)&.first
       id = greedy.call(row)
       row
     end
@@ -91,6 +104,7 @@ end
 
 order = (0...slots).to_a.rotate(1)
 batched = Array.new(slots) { [] }
+batched_features = Array.new(slots) { [] }
 batched_ms = []
 open.call do |v|
   prepare.call(v)
@@ -99,8 +113,10 @@ open.call do |v|
     start = clock.call
     rows = v.step_batch(order.map { |r| [r,ids[r],samplings[r]] })
     batched_ms << 1000*(clock.call-start)
+    taps_out = features.call(v,slots)
     order.each_with_index do |r,j|
       batched[r] << rows[j]
+      batched_features[r] << taps_out&.at(j)
       ids[r] = greedy.call(rows[j])
     end
   end
@@ -115,6 +131,14 @@ slots.times do |i|
          "alone #{greedy.call(alone[i][first])}, batched #{greedy.call(batched[i][first])}"
   else
     puts "conversation #{i} (#{prompts[i].size} tokens): all #{tokens} rows match"
+  end
+  next unless draft
+  step = (0...tokens).find { |t| batched_features[i][t] != alone_features[i][t] }
+  if step
+    failures += 1
+    puts "conversation #{i}: drafter features first differ at step #{step}"
+  else
+    puts "conversation #{i}: drafter features match at all #{tokens} steps"
   end
 end
 a, b = median.call(alone_ms), median.call(batched_ms)

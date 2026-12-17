@@ -388,6 +388,12 @@ module Citron
       @slot_contexts&.[](region)&.tokens || []
     end
 
+    # The position of the sequence in a device region.
+    def slot_position(region)
+      return @position if region.zero?
+      @slot_contexts&.[](region)&.position || 0
+    end
+
     # Apply a pending commit before anything else reads the live state.
     def flush_deferred
       return unless @deferred_restore

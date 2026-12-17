@@ -240,6 +240,157 @@ class SlotsTest < Minitest::Test
     cache&.close
   end
 
+  # A drafter whose rings record, per device region, the next position it
+  # expects features for (nil: any, after a reset).
+  class Drafter
+    attr_reader :batched_rows, :next
+    def initialize(slots)
+      @next = Array.new(slots)
+      @pending = nil
+      @batched_rows = []
+    end
+    def run(**) = yield(self)
+    def taps = []
+    def state_bytes = 0
+    def snapshot
+      flush_injection
+      @next[0]
+    end
+    def rewind(state) = (@pending = nil; @next[0] = state.is_a?(Integer) ? state : nil)
+    def inject(pos, n, source_row: 0, defer: false)
+      raise 'unconsumed draft features' if @pending
+      @pending = [pos,n]
+      flush_injection unless defer
+    end
+    def flush_injection
+      return unless @pending
+      pos, n = @pending
+      @pending = nil
+      raise "region 0 expects #{@next[0]}, got #{pos}" unless @next[0].nil? || @next[0] == pos
+      @next[0] = pos+n
+    end
+    def inject_rows(rows)
+      raise 'unconsumed draft features' if @pending
+      @batched_rows << rows.size
+      rows.each do |region,pos|
+        raise "region #{region} expects #{@next[region]}, got #{pos}" unless @next[region].nil? || @next[region] == pos
+        @next[region] = pos+1
+      end
+    end
+    def swap_slot(region)
+      raise 'swapped with pending features' if @pending
+      @next[0], @next[region] = @next[region], @next[0]
+    end
+  end
+
+  class DraftTarget < BatchTarget
+    def flush_deferred; end
+    def slot_position(region) = @regions[region][0].size
+    def region_sizes = @regions.map { |tokens,_| tokens.size }
+    def draft_buffers = []
+  end
+
+  # Stands in for DFlash2.decode: one token per round, with its contract
+  # for stop, emitted_anchor and the deferred injection.
+  def fake_speculation(calls)
+    lambda do |v,handle,_,anchor,limit,_,_,sampling,rng,_,_,_,stop: nil,emitted_anchor: false,&block|
+      calls << emitted_anchor
+      # Resuming, the live sequence must be this request's: its anchor
+      # follows from it.
+      raise 'speculating on another slot' if emitted_anchor && BatchTarget.next_token(v.tokens) != anchor
+      emitted = 0
+      emit = ->(id) { block.call(id); (emitted += 1) < limit }
+      live = emitted_anchor ? limit.positive? : emit.call(anchor)
+      while live
+        if stop&.call
+          handle.flush_injection
+          return [0,emitted,0,0,{},[anchor,sampling]]
+        end
+        sampling = sampling.after_token(anchor)
+        handle.flush_injection
+        pos = v.position
+        row = v.step(anchor)
+        handle.inject(pos,1,defer:true)
+        anchor = sampling.sample(row,rng)
+        live = emit.call(anchor)
+      end
+      [0,emitted,0,0,{},nil]
+    end
+  end
+
+  def test_draft_requests_batch_while_others_decode_and_speculate_alone
+    slots = 3
+    cache = Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',slots:slots)
+    target = DraftTarget.new(slots)
+    drafter = Drafter.new(slots)
+    open = ->(*, slots:, batched:, **, &ready) { assert batched; ready.call(target) }
+    scheduler = Citron::SlotScheduler.new(slots, quantum: 4)
+    prompts = Array.new(slots) { |i| Array.new(5+i) { |j| 10*i+j+1 } }
+    sampling = Citron::Sampling.new(temperature: 0)
+    limits = [10,14,40]
+    calls = []
+    outputs = Citron::Qwen4Verifier.stub(:open, open) do
+      Citron::DraftGraph.stub(:new, ->(*, slots:, **) { assert_equal 3, slots; drafter }) do
+        Citron::DFlash2.stub(:decode, fake_speculation(calls)) do
+          Citron::Vocab.stub(:eog?, ->(_,_) { false }) do
+            prompts.each_with_index.map do |ids,i|
+              Thread.new do
+                out = []
+                work = ->(pause, emit) { cache.generate(ids,limits[i],sampling:sampling,seed:1,reuse:true,key:"c#{i}",pause:pause,quantum:4) { |id| emit.call(id) } }
+                scheduler.run(:shared, work, prepare: -> { cache.prepare(sampling,ids) }) { |id| out << id }
+                out
+              end
+            end.map(&:value)
+          end
+        end
+      end
+    end
+    prompts.each_with_index do |ids,i|
+      sequence = ids.dup
+      expected = Array.new(limits[i]) { sequence << BatchTarget.next_token(sequence); sequence.last }
+      assert_equal expected, outputs[i], "conversation #{i}"
+    end
+    # Rows were batched, with every row's drafter fed, and the longest
+    # conversation went back to speculating once it decoded alone.
+    refute_empty target.batches
+    assert_equal target.batches.map(&:size).sum, drafter.batched_rows.sum
+    assert_includes calls, true
+    # Every drafter ring holds features up to its sequence's position.
+    assert_equal target.region_sizes, drafter.next
+    refute cache.pending?
+  ensure
+    scheduler&.close
+    cache&.close
+  end
+
+  def test_a_lone_draft_request_only_speculates
+    cache = Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',slots:2)
+    target = DraftTarget.new(2)
+    drafter = Drafter.new(2)
+    open = ->(*, **, &ready) { ready.call(target) }
+    scheduler = Citron::SlotScheduler.new(2, quantum: 4)
+    calls = []
+    sampling = Citron::Sampling.new(temperature: 0)
+    out = []
+    Citron::Qwen4Verifier.stub(:open, open) do
+      Citron::DraftGraph.stub(:new, ->(*, **) { drafter }) do
+        Citron::DFlash2.stub(:decode, fake_speculation(calls)) do
+          Citron::Vocab.stub(:eog?, ->(_,_) { false }) do
+            work = ->(pause, emit) { cache.generate([1,2,3],20,sampling:sampling,seed:1,reuse:true,pause:pause,quantum:4) { |id| emit.call(id) } }
+            scheduler.run(:shared, work, prepare: -> { cache.prepare(sampling,[1,2,3]) }) { |id| out << id }
+          end
+        end
+      end
+    end
+    assert_equal 20, out.size
+    assert_equal [false], calls
+    assert_empty target.batches
+    assert_empty drafter.batched_rows
+  ensure
+    scheduler&.close
+    cache&.close
+  end
+
   def test_scheduler_runs_one_step_for_all_waiting_requests_and_keeps_turns_fair
     scheduler = Citron::SlotScheduler.new(3, quantum: 4)
     step = Class.new do

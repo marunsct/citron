@@ -25,6 +25,8 @@ concurrent = 4
 decode = 128
 decode_only = false
 details = false
+reasoning = 'off'
+presence = nil
 prompt = 'Count slowly from one upward, one number per line.'
 OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options]"
@@ -35,10 +37,14 @@ OptionParser.new do |opts|
   opts.on('--decode N', Integer, "Tokens per decode request (default #{decode})") { |v| decode = v }
   opts.on('--decode-only', 'Run only the concurrent decode section') { decode_only = true }
   opts.on('--prompt TEXT', "Concurrent decode prompt (default: #{prompt})") { |v| prompt = v }
+  opts.on('--reasoning EFFORT', "reasoning_effort of every request (default #{reasoning})") { |v| reasoning = v }
+  opts.on('--presence-penalty N', Float, 'presence_penalty of every request (default: the server\'s)') { |v| presence = v }
   opts.on('--details', 'Print each concurrent request\'s server timings') { details = true }
 end.parse!
 
 URI_BASE = URI(url)
+REASONING = reasoning
+PRESENCE = presence
 CLOCK = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
 TEXT = File.read(File.expand_path('../examples/summary-prompt.txt', __dir__))
 
@@ -46,7 +52,8 @@ TEXT = File.read(File.expand_path('../examples/summary-prompt.txt', __dir__))
 # number of streamed pieces and the server's timings.
 def chat(content, max_tokens:, key: nil, salt: rand(1 << 30))
   body = {messages: [{role: 'user', content: "#{salt}\n#{content}"}], max_tokens: max_tokens, stream: true,
-          temperature: 0, reasoning_effort: 'off', stream_options: {include_usage: true}}
+          temperature: 0, reasoning_effort: REASONING, stream_options: {include_usage: true}}
+  body[:presence_penalty] = PRESENCE if PRESENCE
   body[:prompt_cache_key] = key if key
   request = Net::HTTP::Post.new('/v1/chat/completions', 'Content-Type' => 'application/json')
   request.body = JSON.generate(body)
@@ -135,5 +142,12 @@ if details
                 r[:ttft], t['predicted_n'].to_i, t['predicted_ms'].to_f, t['predicted_per_second'].to_f, r[:total])
   end
   puts
+end
+draft = results.map { |r| (r[:timings] || {}).values_at('draft_rounds','draft_n','draft_n_accepted','draft_batched_n') }
+if draft.any? { |d| d.first }
+  rounds, proposed, accepted, batched = draft.map { |d| d.map(&:to_i) }.transpose.map(&:sum)
+  puts format('draft: %d rounds, %d of %d proposals accepted (%.1f%%), %.2f tokens per round; %d tokens in batched steps',
+              rounds, accepted, proposed, proposed.positive? ? 100.0*accepted/proposed : 0, rounds.positive? ? (rounds+accepted).to_f/rounds : 0,
+              batched)
 end
 puts "output digests: #{results.map { |r| Digest::SHA256.hexdigest(r[:text])[0,12] }.join(' ')}"
