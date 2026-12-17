@@ -313,7 +313,7 @@ module Citron
       end
       if @drafter
         @drafter.inject(boundary,1,defer:true)
-        draft_decode(slot,token,limit,sampling,rng,seed,graphs,pause,emit_token,emit)
+        draft_decode(slot,token,limit,sampling,rng,seed,graphs,pause,emit_token,emit,timings)
       elsif @batched && pause
         # Each step waits at a pause for the decoding requests in other
         # slots; the scheduler then runs all their steps at once (#flush)
@@ -407,7 +407,7 @@ module Citron
     # decode too. The drafter stays current through the batched steps
     # (#call injects every row's features), so speculation resumes with its
     # whole context. Greedy output is the same either way.
-    def draft_decode(slot, token, limit, sampling, rng, seed, graphs, pause, emit_solo, emit)
+    def draft_decode(slot, token, limit, sampling, rng, seed, graphs, pause, emit_solo, emit, timings = nil)
       @decoding[slot] = true
       draft_rng = Random.new(seed ^ 0x85ebca6b)
       adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
@@ -428,6 +428,7 @@ module Citron
             end
           end
           @drafter.flush_injection
+          timings&.record_draft(*result.values_at(0,2,3)) if timings.respond_to?(:record_draft)
           anchor, sampling = result.last
           return unless anchor
           shown = true
@@ -448,6 +449,7 @@ module Citron
           return if Vocab.eog?(@vocab,anchor)
           Profile.time('step resumes/emit') { emit.call(anchor) }
           emitted += 1
+          timings.record_batched if timings.respond_to?(:record_batched)
           break unless crowded?
         end
       end

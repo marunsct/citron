@@ -44,6 +44,16 @@ module Citron
         @last_token = clock
       end
 
+      # DFlash2 rounds: proposals drafted and accepted. Tokens decoded in
+      # batched steps (no drafting) count separately.
+      def record_draft(rounds, proposed, accepted)
+        @draft = (@draft || [0,0,0,0]).zip([rounds,proposed,accepted,0]).map(&:sum)
+      end
+
+      def record_batched
+        @draft = (@draft || [0,0,0,0]).tap { |d| d[3] += 1 }
+      end
+
       def to_h
         prompt_ms = @prompt_n.positive? ? @decode_start - @start : 0.0
         steps = [@predicted_n - 1, 0].max
@@ -53,7 +63,14 @@ module Citron
          prompt_per_second: prompt_ms.positive? ? 1000 * @prompt_n / prompt_ms : 0.0,
          predicted_n: @predicted_n, predicted_ms: decode_ms,
          predicted_per_token_ms: steps.positive? ? decode_ms / steps : 0.0,
-         predicted_per_second: decode_ms.positive? ? 1000 * steps / decode_ms : 0.0}
+         predicted_per_second: decode_ms.positive? ? 1000 * steps / decode_ms : 0.0,
+         **draft_fields}
+      end
+
+      private def draft_fields
+        return {} unless @draft
+        rounds, proposed, accepted, batched = @draft
+        {draft_rounds: rounds, draft_n: proposed, draft_n_accepted: accepted, draft_batched_n: batched}
       end
 
       private def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)

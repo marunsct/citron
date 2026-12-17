@@ -8,7 +8,10 @@
 #   --parallel 8 --no-batch-decode        speculation only, slots take turns
 #   --parallel 8                          speculate alone, batch while 2+ decode
 #   --parallel 8 --draft-batch-min 3      batch only while 3+ decode
-# Greedy output digests must be the same in every configuration.
+# Greedy output digests must be the same in every configuration. Each run
+# also reports DFlash2 acceptance. --reasoning, --presence-penalty and
+# --prompt change the requests (by default reasoning off, which also means
+# presence penalty 1.5, and a story prompt).
 #
 #   diagnostics/bench-draft-server [--decode N] [--port P] [--concurrent LIST] MODEL.gguf -- --draft DRAFT.gguf [server options]
 require 'json'
@@ -22,11 +25,15 @@ concurrent = [1,2,4,8]
 story = 'Write a long, detailed story about a lighthouse keeper and a storm. Do not stop early.'
 configs = [['--parallel', '1'], ['--parallel', '8', '--no-batch-decode'], ['--parallel', '8'],
            ['--parallel', '8', '--draft-batch-min', '3']]
+request = []
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options] MODEL.gguf -- --draft DRAFT.gguf [server options]"
   opts.on('--decode N', Integer, "Tokens per request (default #{decode})") { |v| decode = v }
   opts.on('--port P', Integer, "Server port (default #{port})") { |v| port = v }
   opts.on('--concurrent LIST', Array, "Concurrent request counts (default #{concurrent.join(',')})") { |v| concurrent = v.map { |n| Integer(n) } }
+  opts.on('--reasoning EFFORT', 'reasoning_effort of the requests (default off)') { |v| request << '--reasoning' << v }
+  opts.on('--presence-penalty N', 'presence_penalty of the requests') { |v| request << '--presence-penalty' << v }
+  opts.on('--prompt TEXT', 'Request prompt (default: a long story)') { |v| story = v }
   opts.on('--only N', Integer, 'Run only configuration N (0-3) of the list above') { |v| configs = [configs.fetch(v)] }
 end
 args = parser.parse!
@@ -61,7 +68,7 @@ configs.each do |flags|
     system(bench, '--url', url, '--decode-only', '--concurrent', '1', '--decode', '8', out: File::NULL, exception: true)
     concurrent.each do |n|
       system(bench, '--url', url, '--decode-only', '--concurrent', n.to_s, '--decode', decode.to_s, '--prompt', story,
-             exception: true)
+             *request, exception: true)
     end
   ensure
     Process.kill('TERM', pid) rescue nil
