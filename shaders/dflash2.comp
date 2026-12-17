@@ -21,7 +21,9 @@ float reduce_sum(float x) {
 }
 void norm() {
     // a = channels per head, b = weight, c = heads, d = position,
-    // e = write rotated keys to a ring (1) or temporary rows (2).
+    // e = write rotated keys to a ring (1) or temporary rows (2). A ring
+    // write with word 5 of its params set takes each row's position and
+    // ring (slot) offset from words 8+row and 16+row instead.
     uint n=p.a, start=(row*p.c+group)*n;
     float ss=0;
     for(uint i=lane;i<n;i+=128) {float x=readf(p.x+start+i); ss+=x*x;}
@@ -30,15 +32,16 @@ void norm() {
         if(lane>=64) return;
         float a=readf(p.x+start+lane)*inv*readf(p.b+lane);
         float b=readf(p.x+start+lane+64)*inv*readf(p.b+lane+64);
-        uint pos=w[p.d]+row;
+        uint pos=w[p.d]+row, ring=0u;
+        if(p.e==1u && w[p.d+5]!=0u) { pos=w[p.d+8+row]; ring=w[p.d+16+row]; }
         float angle=float(pos)*pow(1e7,-float(lane)/64.0);
         float lo=a*cos(angle)-b*sin(angle), hi=a*sin(angle)+b*cos(angle);
         if(p.e==0) {
             put(p.outv+start+lane,lo); put(p.outv+start+lane+64,hi);
         } else if(row<w[p.d+1]) {
             uint slot=p.e==1 ? pos%2048 : 2048+row;
-            w[p.outv+(slot*2+group)*64+lane]=packHalf2x16(vec2(lo,hi));
-            w[p.f+(slot*2+group)*64+lane]=packHalf2x16(vec2(readf(p.g+start+lane),readf(p.g+start+lane+64)));
+            w[p.outv+ring+(slot*2+group)*64+lane]=packHalf2x16(vec2(lo,hi));
+            w[p.f+ring+(slot*2+group)*64+lane]=packHalf2x16(vec2(readf(p.g+start+lane),readf(p.g+start+lane+64)));
         }
     } else {
         for(uint i=lane;i<n;i+=128) put(p.outv+start+i,readf(p.x+start+i)*inv*readf(p.b+i));

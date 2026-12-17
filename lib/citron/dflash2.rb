@@ -60,7 +60,13 @@ module Citron
       def cost(n) = @cost[n] || @unit*RELATIVE_COST.fetch(n)
     end
 
-    def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive)
+    # stop, when given, is asked before each round: if it returns true,
+    # decoding pauses there with no verification or injection pending, and
+    # the last element of the result is [anchor, sampling] to continue from
+    # (the anchor already emitted; nil when decoding finished). Pass
+    # emitted_anchor: true to continue from such an anchor.
+    def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive,
+                    stop: nil, emitted_anchor: false)
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
       emit = lambda do |id|
@@ -69,8 +75,13 @@ module Citron
         emitted += 1
         emitted<limit
       end
-      live = emit.call(anchor)
+      live = emitted_anchor ? limit.positive? : emit.call(anchor)
       while live
+        if stop&.call
+          handle.flush_injection
+          v.flush_deferred
+          return [rounds,emitted,proposed,accepted,elapsed,[anchor,sampling]]
+        end
         sampling = sampling.after_token(anchor)
         pos = v.position
         if pos+width>capacity
@@ -101,7 +112,7 @@ module Citron
         anchor = next_id
         live=emit.call(anchor) if live
       end
-      [rounds,emitted,proposed,accepted,elapsed]
+      [rounds,emitted,proposed,accepted,elapsed,nil]
     end
 
     def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil)

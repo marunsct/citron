@@ -1,0 +1,71 @@
+#!/usr/bin/env ruby
+# Served throughput of DFlash2 (--draft) requests with and without batched
+# decode across slots. Starts a fresh `bin/citron --listen` for each
+# configuration, warms it up, then runs bench-parallel-slots --decode-only
+# with 1, 2, 4 and 8 concurrent requests on a prompt that writes for the
+# whole --decode budget:
+#   --parallel 1                          speculation only, one request at a time
+#   --parallel 8 --no-batch-decode        speculation only, slots take turns
+#   --parallel 8                          speculate alone, batch while 2+ decode
+#   --parallel 8 --draft-batch-min 3      batch only while 3+ decode
+# Greedy output digests must be the same in every configuration.
+#
+#   diagnostics/bench-draft-server [--decode N] [--port P] [--concurrent LIST] MODEL.gguf -- --draft DRAFT.gguf [server options]
+require 'json'
+require 'tmpdir'
+require 'net/http'
+require 'optparse'
+
+decode = 256
+port = 8095
+concurrent = [1,2,4,8]
+story = 'Write a long, detailed story about a lighthouse keeper and a storm. Do not stop early.'
+configs = [['--parallel', '1'], ['--parallel', '8', '--no-batch-decode'], ['--parallel', '8'],
+           ['--parallel', '8', '--draft-batch-min', '3']]
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf -- --draft DRAFT.gguf [server options]"
+  opts.on('--decode N', Integer, "Tokens per request (default #{decode})") { |v| decode = v }
+  opts.on('--port P', Integer, "Server port (default #{port})") { |v| port = v }
+  opts.on('--concurrent LIST', Array, "Concurrent request counts (default #{concurrent.join(',')})") { |v| concurrent = v.map { |n| Integer(n) } }
+  opts.on('--only N', Integer, 'Run only configuration N (0-3) of the list above') { |v| configs = [configs.fetch(v)] }
+end
+args = parser.parse!
+abort parser.to_s if args.empty?
+model, *extra = args
+extra.shift if extra.first == '--'
+abort 'pass --draft DRAFT.gguf after --' unless extra.include?('--draft')
+root = File.expand_path('..', __dir__)
+url = "http://127.0.0.1:#{port}"
+bench = File.join(root, 'diagnostics/bench-parallel-slots')
+
+def wait_ready(url, pid)
+  600.times do
+    raise 'server exited' if Process.waitpid(pid, Process::WNOHANG)
+    begin
+      return if Net::HTTP.get_response(URI("#{url}/health")).is_a?(Net::HTTPSuccess)
+    rescue SystemCallError, IOError
+    end
+    sleep 1
+  end
+  raise 'server did not start'
+end
+
+configs.each do |flags|
+  puts "# #{flags.join(' ')}"
+  $stdout.flush
+  log = File.join(Dir.tmpdir, "citron-draft-bench-#{flags.join('_')}.log")
+  pid = Process.spawn(File.join(root, 'bin/citron'), '--listen', "127.0.0.1:#{port}", '--model', model, *flags, *extra,
+                      out: log, err: log)
+  begin
+    wait_ready(url, pid)
+    system(bench, '--url', url, '--decode-only', '--concurrent', '1', '--decode', '8', out: File::NULL, exception: true)
+    concurrent.each do |n|
+      system(bench, '--url', url, '--decode-only', '--concurrent', n.to_s, '--decode', decode.to_s, '--prompt', story,
+             exception: true)
+    end
+  ensure
+    Process.kill('TERM', pid) rescue nil
+    Process.wait(pid) rescue nil
+  end
+  puts
+end

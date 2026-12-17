@@ -256,6 +256,8 @@ module Citron
         # when a sequence joins or leaves; the host keeps them current.
         Compute.inputs(ctx,[[slot_table*4,width*4],[base*4,params.bytesize]])
         record_prompt_rows(ctx,previous,width,dispatches)
+        # A drafter reads each row's target features (#inject_rows).
+        record_aux_outputs(ctx,width)
         Compute.output(ctx,@output*4,width*@output_size*4) if readback
         Compute.check(Compute.finish(ctx))
       end

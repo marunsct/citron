@@ -79,13 +79,18 @@ module Citron
 
     # batched: decoding requests in different slots share one step of the
     # GPU (Qwen4Verifier#step_batch) when they run under a SlotScheduler.
-    # DFlash2 and langfix requests always decode alone.
+    # With a drafter, a request runs DFlash2 rounds while fewer than
+    # draft_batch_min requests are decoding, and otherwise joins the batched
+    # steps (one token per row), switching back once the others finish.
+    # Langfix requests always decode alone.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   storage: :ram, images: nil, slots: 1, batched: true)
+                   storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
+      raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
       @slots = slots
-      @batched = batched && slots > 1 && !draft && !langfix && !ENV.key?('CITRON_SPLIT_FFN')
+      @draft_batch_min = draft_batch_min
+      @batched = batched && slots > 1 && !langfix && !ENV.key?('CITRON_SPLIT_FFN')
       @pending = []
       reset_slots
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
@@ -118,6 +123,7 @@ module Citron
       @region = (0...@slots).to_a
       @idle = Array.new(@slots)
       @busy = Array.new(@slots, false)
+      @decoding = Array.new(@slots, false)
       @used = Array.new(@slots, 0)
       @live = 0
       @clock = 0
@@ -137,19 +143,18 @@ module Citron
     end
 
     # Make slot s live. The previous live sequence keeps its device state in
-    # the region s vacates; its checkpoints and drafter state go with it.
+    # the region s vacates (the drafter's ring too); its checkpoints go with it.
     def activate(slot)
       return if slot == @live || !@target
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) if TRACE
-      draft = @drafter&.snapshot
-      @idle[@live] = Idle.new(@key, @checkpoints, draft)
+      @idle[@live] = Idle.new(@key, @checkpoints, nil)
       @target.swap_slot(@region[slot])
+      @drafter&.swap_slot(@region[slot])
       @region[@live], @region[slot] = @region[slot], 0
       entry = @idle[slot] || Idle.new(nil, {}, nil)
       @idle[slot] = nil
       # Not through checkpoints=: these tables keep their own spill references.
       @key, @checkpoints = entry.key, entry.checkpoints
-      @drafter&.rewind(entry.draft || [nil,nil,nil])
       if TRACE
         warn format('citron slot %d -> %d: %d live tokens, %.2f ms', @live, slot, @target.position,
                     Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)-started)
@@ -239,6 +244,9 @@ module Citron
       @target.sampling = sampling
       yield_gpu = lambda do
         next unless pause
+        # Others' batched steps overwrite the features a deferred
+        # injection reads; they do not make this slot live first.
+        @drafter&.flush_injection
         pause.call
         # Another request's failure rebuilds the graphs and empties every slot.
         raise Stale, 'GPU state was reset by another request' unless @lifetime.equal?(graphs)
@@ -303,7 +311,10 @@ module Citron
         emit.call(id)
         yield_gpu.call if ((emitted += 1) % quantum).zero?
       end
-      if @batched && pause
+      if @drafter
+        @drafter.inject(boundary,1,defer:true)
+        draft_decode(slot,token,limit,sampling,rng,seed,graphs,pause,emit_token,emit)
+      elsif @batched && pause
         # Each step waits at a pause for the decoding requests in other
         # slots; the scheduler then runs all their steps at once (#flush)
         # and keeps turns fair itself, so there is no quantum here.
@@ -315,11 +326,6 @@ module Citron
           row = batched_step(slot,token,sampling,graphs,pause)
           token = Profile.time('step resumes/sample') { sampling.sample(row,rng) }
         end
-      elsif @drafter
-        @drafter.inject(boundary,1,defer:true)
-        adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
-        DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit_token)
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)
@@ -337,7 +343,10 @@ module Citron
       release_graph
       raise
     ensure
-      @busy[slot] = false if slot && @lifetime.equal?(graphs)
+      if slot && @lifetime.equal?(graphs)
+        @busy[slot] = false
+        @decoding[slot] = false
+      end
     end
 
     # Run every waiting decode step: up to 8 rows share one batched step;
@@ -355,11 +364,16 @@ module Citron
             Profile.time('step/alone') do
               activate(row.slot)
               @target.sampling = row.sampling
+              pos = @target.position
               row.result = @target.step(row.token)
+              @drafter&.inject(pos,1)
             end
           else
             Profile.time("step/rows #{chunk.size}") do
+              regions = chunk.map { |r| @region[r.slot] }
+              positions = regions.map { |r| @target.slot_position(r) } if @drafter
               results = @target.step_batch(chunk.map { |r| [@region[r.slot], r.token, r.sampling] })
+              Profile.time("step/rows #{chunk.size}/draft features") { @drafter.inject_rows(regions.zip(positions)) } if @drafter
               chunk.zip(results) { |r,result| r.result = result }
             end
           end
@@ -383,6 +397,57 @@ module Citron
     private
 
     Row = Struct.new(:slot, :token, :sampling, :graphs, :result, :error)
+
+    # Whether enough requests decode at once for batched steps to beat
+    # speculating alone.
+    def crowded? = @decoding.count(true) >= @draft_batch_min
+
+    # Decode with the drafter: DFlash2 rounds while this request is the
+    # only one decoding (as without slots), batched steps while others
+    # decode too. The drafter stays current through the batched steps
+    # (#call injects every row's features), so speculation resumes with its
+    # whole context. Greedy output is the same either way.
+    def draft_decode(slot, token, limit, sampling, rng, seed, graphs, pause, emit_solo, emit)
+      @decoding[slot] = true
+      draft_rng = Random.new(seed ^ 0x85ebca6b)
+      adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
+      stop = @batched && pause ? -> { crowded? } : nil
+      emitted = 0
+      anchor, shown = token, false
+      loop do
+        unless stop&.call
+          result = Profile.time('draft/speculate') do
+            DFlash2.decode(@target,@drafter,@vocab,anchor,limit-emitted,@capacity,8,sampling,rng,draft_rng,0.35,adaptive,
+                           stop: stop, emitted_anchor: shown) do |id|
+              emitted += 1
+              emit_solo.call(id)
+            end
+          end
+          @drafter.flush_injection
+          anchor, sampling = result.last
+          return unless anchor
+          shown = true
+        end
+        # Batched steps until this request decodes alone again.
+        @drafter.flush_injection
+        unless shown
+          return if Vocab.eog?(@vocab,anchor)
+          emit.call(anchor)
+          emitted += 1
+          shown = true
+        end
+        loop do
+          return if emitted >= limit
+          sampling = sampling.after_token(anchor)
+          row = batched_step(slot,anchor,sampling,graphs,pause)
+          anchor = Profile.time('step resumes/sample') { sampling.sample(row,rng) }
+          return if Vocab.eog?(@vocab,anchor)
+          Profile.time('step resumes/emit') { emit.call(anchor) }
+          emitted += 1
+          break unless crowded?
+        end
+      end
+    end
 
     # Queue this slot's next decode step and wait at a pause for #call.
     def batched_step(slot, token, sampling, graphs, pause)
@@ -409,7 +474,7 @@ module Citron
       park_all if @target
       release_graph
       @lifetime = Compute::Lifetime.new
-      draft = DraftGraph.new(@draft,8,target:@model) if @draft
+      draft = DraftGraph.new(@draft,8,target:@model,slots:@slots) if @draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:Sampling::MAX_TOP_K,penalties:true,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
                          lifetime:@lifetime,prompt_tokens:prompt_tokens,slots:@slots,batched:@batched) do |target|
