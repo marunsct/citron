@@ -396,10 +396,13 @@ void qwen4_op() {
         // the full-vocabulary argmax or top-k reduction. The presence and
         // repetition penalties follow the 64 ids in the same input row, so
         // one recorded graph serves every request's settings.
+        // Neutral settings leave the logits untouched, as when the graph had
+        // no penalty step, without relying on v/1.0-0.0 compiling exactly.
         uint id=w[p.b+lane];
-        if(id!=0xffffffffu) {
-            float v=readf(p.a+id), repeat=readf(p.b+64);
-            put(p.a+id,(v<0.0 ? v*repeat : v/repeat)-readf(p.b+65));
+        float repeat=readf(p.b+64), presence=readf(p.b+65);
+        if(id!=0xffffffffu && (repeat!=1.0 || presence!=0.0)) {
+            float v=readf(p.a+id);
+            put(p.a+id,(v<0.0 ? v*repeat : v/repeat)-presence);
         }
         return;
     }
