@@ -149,13 +149,12 @@ module Citron
         next if width == 1
         @batch = width
         @expert_order = nil
-        if width == max_batch && @zero.empty?
-          @verify[width] = main
-        else
-          super
-          mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
-          @verify[width] = [@prompt_base,@prompt_params,@prompt_dispatches]
-        end
+        # Every width, the head's eight included, records verification rows:
+        # its ordinary 8-row schedule is a short prefill tail, whose fused
+        # norm and projections need not round like decode.
+        super
+        mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
+        @verify[width] = [@prompt_base,@prompt_params,@prompt_dispatches]
       end
       @param_prefixes = nil
       # Kernel ids are final once the layers have registered their weights.
