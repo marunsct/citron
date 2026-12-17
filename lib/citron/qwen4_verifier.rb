@@ -533,14 +533,14 @@ module Citron
 
     private
 
-    def empty_context = SlotContext.new(@tokens && [], 0, RotaryPositions.new(@images), @initial_history,
+    def empty_context = SlotContext.new(@tokens && [], 0, RotaryPositions.new(@images), @initial_history || @fresh_history,
                                         @penalty_history && [], nil)
 
     def live_context = SlotContext.new(@tokens, @position, @rope, @embedding.checkpoint, @penalty_history, @langfix_phase)
 
     def load_context(c)
       @tokens, @position, @rope, @penalty_history, @langfix_phase = c.tokens, c.position, c.rope, c.penalty_history, c.langfix_phase
-      @embedding.restore(c.history || @initial_history)
+      @embedding.restore(c.history || @initial_history || @fresh_history)
       @pending_prompt_features = false
     end
 
