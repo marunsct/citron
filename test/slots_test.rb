@@ -318,6 +318,44 @@ class SlotsTest < Minitest::Test
     end
   end
 
+  # LangFix keeps a language phase per sequence, which batched rows carry.
+  def test_langfix_requests_share_batched_steps
+    slots = 2
+    cache = Citron::PromptCache.new(nil,nil,32768,slots:slots,langfix:true)
+    target = BatchTarget.new(slots)
+    phases = []
+    target.define_singleton_method(:langfix_phase=) { |phase| phases << phase }
+    open = ->(*, slots:, batched:, langfix:, **, &ready) { assert batched; assert langfix; ready.call(target) }
+    scheduler = Citron::SlotScheduler.new(slots, quantum: 4)
+    prompts = Array.new(slots) { |i| Array.new(5+i) { |j| 10*i+j+1 } }
+    sampling = Citron::Sampling.new(temperature: 0)
+    limit = 8
+    outputs = Citron::Qwen4Verifier.stub(:open, open) do
+      Citron::Vocab.stub(:eog?, ->(_,_) { false }) do
+        Citron::LangFixPhase.stub(:new, ->(_,ids) { ids.dup }) do
+          prompts.each_with_index.map do |ids,i|
+            Thread.new do
+              out = []
+              work = ->(pause, emit) { cache.generate(ids,limit,sampling:sampling,seed:1,reuse:true,key:"c#{i}",pause:pause) { |id| emit.call(id) } }
+              scheduler.run(:shared, work, prepare: -> { cache.prepare(sampling,ids) }) { |id| out << id }
+              out
+            end
+          end.map(&:value)
+        end
+      end
+    end
+    prompts.each_with_index do |ids,i|
+      sequence = ids.dup
+      expected = Array.new(limit) { sequence << BatchTarget.next_token(sequence); sequence.last }
+      assert_equal expected, outputs[i], "conversation #{i}"
+    end
+    assert_equal prompts.sort, phases.sort
+    assert target.batches.any? { |rows| rows.size == 2 }, 'langfix requests never shared a step'
+  ensure
+    scheduler&.close
+    cache&.close
+  end
+
   def test_draft_requests_batch_while_others_decode_and_speculate_alone
     slots = 3
     cache = Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',slots:slots)

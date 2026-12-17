@@ -56,7 +56,7 @@ module Citron
     # With a drafter, a request runs DFlash2 rounds while fewer than
     # draft_batch_min requests are decoding, and otherwise joins the batched
     # steps (one token per row), switching back once the others finish.
-    # Langfix requests always decode alone.
+    # Langfix requests batch too: each row carries its own language phase.
     # store: the SessionStore that parked sessions go to, shared by the
     # replicas of a server with several GPUs; by default a store of its own
     # with ram_mib and storage.
@@ -69,7 +69,7 @@ module Citron
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
       @slots = slots
       @draft_batch_min = draft_batch_min
-      @batched = batched && slots > 1 && !langfix && !ENV.key?('CITRON_SPLIT_FFN')
+      @batched = batched && slots > 1 && !ENV.key?('CITRON_SPLIT_FFN')
       @pending = []
       @state_pool = []
       reset_slots
