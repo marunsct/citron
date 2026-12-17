@@ -68,6 +68,8 @@ module Citron
     MAX_CHECKPOINTS = 32
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     Idle = Struct.new(:key, :checkpoints, :draft)
+    # CITRON_SLOT_TRACE=1 logs the cost of every slot switch.
+    TRACE = ENV['CITRON_SLOT_TRACE'] == '1'
     attr_reader :cached_tokens, :slots
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
@@ -133,6 +135,7 @@ module Citron
     # the region s vacates; its checkpoints and drafter state go with it.
     def activate(slot)
       return if slot == @live || !@target
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) if TRACE
       draft = @drafter&.snapshot
       @idle[@live] = Idle.new(@key, @checkpoints, draft)
       @target.swap_slot(@region[slot])
@@ -142,6 +145,10 @@ module Citron
       # Not through checkpoints=: these tables keep their own spill references.
       @key, @checkpoints = entry.key, entry.checkpoints
       @drafter&.rewind(entry.draft || [nil,nil,nil])
+      if TRACE
+        warn format('citron slot %d -> %d: %d live tokens, %.2f ms', @live, slot, @target.position,
+                    Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)-started)
+      end
       @live = slot
     end
 
@@ -269,7 +276,8 @@ module Citron
         return
       end
 
-      yield_gpu.call
+      # No turn here: the first token follows the prompt at once, so a short
+      # request answers within one turn of arriving.
       rng = Random.new(seed)
       @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
       row = @target.step(ids.last)

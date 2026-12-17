@@ -1,4 +1,5 @@
 #include "bindings.h"
+#include <ruby/thread.h>
 #include "compute.h"
 
 typedef struct Context {
@@ -318,12 +319,25 @@ static VALUE r_local_copies(VALUE self, VALUE ctx, VALUE copies, VALUE count) {
     return Qnil;
 }
 
+typedef struct { Compute *c; uint64_t *triples; uint32_t count, scratch_bytes; uint64_t scratch; int status; } SwapCall;
+
+static void *swap_without_gvl(void *ptr) {
+    SwapCall *call = ptr;
+    call->status = citron_swap_regions(call->c, call->triples, call->count, call->scratch, call->scratch_bytes);
+    return NULL;
+}
+
 // Swap the occupied prefixes of two resident slots, entirely on the device.
+// HTTP threads keep running while the GPU copies.
 static VALUE r_swap_regions(VALUE self, VALUE ctx, VALUE triples, VALUE count, VALUE scratch, VALUE scratch_bytes) {
     uint32_t n = NUM2UINT(count);
-    int status = citron_swap_regions(gpu(ctx), citron_buffer_input(triples, 3 * sizeof(uint64_t) * n), n,
-                                     NUM2ULL(scratch), NUM2UINT(scratch_bytes));
-    if (status) rb_raise(rb_eRuntimeError, "slot swap failed (%d)", status);
+    size_t bytes = 3 * sizeof(uint64_t) * n;
+    SwapCall call = {gpu(ctx), malloc(bytes ? bytes : 1), n, NUM2UINT(scratch_bytes), NUM2ULL(scratch), 0};
+    if (!call.triples) rb_raise(rb_eNoMemError, "slot swap ranges");
+    memcpy(call.triples, citron_buffer_input(triples, bytes), bytes);
+    rb_thread_call_without_gvl(swap_without_gvl, &call, NULL, NULL);
+    free(call.triples);
+    if (call.status) rb_raise(rb_eRuntimeError, "slot swap failed (%d)", call.status);
     return Qnil;
 }
 
