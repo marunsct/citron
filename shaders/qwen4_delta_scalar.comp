@@ -18,9 +18,12 @@ vec4 reduce32(vec4 v) {
     [[unroll]] for(uint step=16;step>0;step>>=1) v+=subgroupShuffleXor(v,step);
     return v;
 }
+// The coefficients feed precise state arithmetic, so glslang already marks
+// them exact. qwen4_delta_input (verification rows) declares the same values
+// precise; keep both explicit so neither driver may reshape them.
 float inverse_norm(vec4 x) {
     precise vec2 pair=fma(x.zw,x.zw,x.xy*x.xy);
-    float s=pair.x+pair.y;
+    precise float s=pair.x+pair.y;
     [[unroll]] for(uint step=16;step>0;step>>=1) s+=subgroupShuffleXor(s,step);
     return inversesqrt(s+uintBitsToFloat(p.eps));
 }
@@ -33,13 +36,14 @@ void main() {
     uint qi=p.input_at+(head%p.key_heads)*128+lane, ki=qi+p.key_heads*128;
     vec4 q=vec4(readf(qi),readf(qi+32),readf(qi+64),readf(qi+96));
     vec4 k=vec4(readf(ki),readf(ki+32),readf(ki+64),readf(ki+96));
-    float qs=inverse_norm(q)*inversesqrt(128.0), ks=inverse_norm(k);
+    precise float qs=inverse_norm(q)*inversesqrt(128.0), ks=inverse_norm(k);
     float a=readf(p.alpha+head)+readf(p.dt_bias+head);
     // Preserve the scalar kernel's FP32 softplus and decay rounding.
     const float LOG2E=1.4426950408889634, LN2=0.6931471805599453;
-    float softplus=fma(log2(1.0+exp(-abs(a))),LN2,max(a,0.0));
-    float decay=exp2((readf(p.decay_weight+head)*LOG2E)*softplus);
-    float beta=1.0/(1.0+exp(-readf(p.beta+head)));
+    // qwen4_delta_input (verification rows) spells these identically.
+    precise float softplus=fma(log2(1.0+exp(-abs(a))),LN2,max(a,0.0));
+    precise float decay=exp2((readf(p.decay_weight+head)*LOG2E)*softplus);
+    precise float beta=1.0/(1.0+exp(-readf(p.beta+head)));
     uint vi=p.input_at+256*p.key_heads+row;
     vec4 v=vec4(readf(vi),readf(vi+1),readf(vi+2),readf(vi+3));
 

@@ -1,0 +1,14 @@
+#!/bin/sh
+# glslc, then mark the module's float arithmetic exact (see exact-spirv.rb).
+set -e
+glslc "$@"
+out=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift ;;
+    -o*) out=${1#-o} ;;
+  esac
+  shift
+done
+[ -n "$out" ] || { echo "glslc-exact: no -o output" >&2; exit 1; }
+exec ruby "$(dirname "$0")/exact-spirv.rb" "$out"
