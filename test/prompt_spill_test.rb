@@ -6,7 +6,7 @@ class PromptSpillTest < Minitest::Test
   class Target
     attr_accessor :position
     def state_bytes = 32
-    def snapshot = [[format('%032d',position)], "history #{position}"]
+    def snapshot(into: nil) = [[format('%032d',position)], "history #{position}"]
   end
 
   class SessionTarget
@@ -18,7 +18,7 @@ class PromptSpillTest < Minitest::Test
     def position = @tokens.size
     def state_bytes = 16
     def kv_bytes(n) = n*8
-    def snapshot = [[[position,@tokens.sum].pack('Q2')],@tokens.last]
+    def snapshot(into: nil) = [[[position,@tokens.sum].pack('Q2')],@tokens.last]
 
     def prefill(ids)
       pos = position

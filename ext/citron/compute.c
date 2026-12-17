@@ -376,6 +376,27 @@ static VALUE r_swap_regions(VALUE self, VALUE ctx, VALUE triples, VALUE count, V
     return Qnil;
 }
 
+typedef struct { Compute *c; uint64_t *pairs; uint32_t count; int status; } ZeroCall;
+
+static void *zero_without_gvl(void *ptr) {
+    ZeroCall *call = ptr;
+    call->status = citron_zero_regions(call->c, call->pairs, call->count);
+    return NULL;
+}
+
+// Reset the live slot's recurrent state to zeros on the device.
+static VALUE r_zero_regions(VALUE self, VALUE ctx, VALUE pairs, VALUE count) {
+    uint32_t n = NUM2UINT(count);
+    size_t bytes = 2 * sizeof(uint64_t) * n;
+    ZeroCall call = {gpu(ctx), malloc(bytes ? bytes : 1), n, 0};
+    if (!call.pairs) rb_raise(rb_eNoMemError, "state zero ranges");
+    memcpy(call.pairs, citron_buffer_input(pairs, bytes), bytes);
+    rb_thread_call_without_gvl(zero_without_gvl, &call, NULL, NULL);
+    free(call.pairs);
+    if (call.status) rb_raise(rb_eRuntimeError, "state reset failed (%d)", call.status);
+    return Qnil;
+}
+
 void citron_init_compute(VALUE citron) {
     VALUE mod = rb_define_module_under(citron, "Compute");
     context_class = rb_define_class_under(mod, "Context", rb_cObject);
@@ -416,4 +437,5 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "transfer_kv", r_transfer_kv, 8);
     rb_define_singleton_method(mod, "local_copies", r_local_copies, 3);
     rb_define_singleton_method(mod, "swap_regions", r_swap_regions, 5);
+    rb_define_singleton_method(mod, "zero_regions", r_zero_regions, 3);
 }

@@ -24,6 +24,14 @@ class NativeTest < Minitest::Test
       assert_equal '567', view[0, 3]
       assert_raises(RangeError) { view[2, 2] }
       assert_raises(IOError) { view[0, 1] = 'x' }
+      out = +'xyz'
+      assert_same out, view.read_into(0, out)
+      assert_equal '567', out
+      kept = out.dup
+      view.read_into(0, out)
+      assert_equal '567', kept
+      assert_raises(RangeError) { view.read_into(1, +'abc') }
+      assert_raises(FrozenError) { view.read_into(0, 'abc'.freeze) }
       Citron::Weights.unmap_weights(mapping)
       assert_raises(IOError) { view[0, 1] }
     end

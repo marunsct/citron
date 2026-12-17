@@ -71,7 +71,12 @@ module Citron
     # a few dozen tokens (it reads every recurrent state back to the host).
     # Closer than this to the previous one, rolling back recomputes less.
     MIN_TAIL = 64
-    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
+    # owned: the target state belongs to this entry alone (no checkpoint
+    # shares it), so its strings can be reused once the entry goes.
+    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned)
+    # Spare sets of recurrent-state strings kept for the next snapshot.
+    # Filling fresh 60 MB allocations costs several times the copy itself.
+    STATE_POOL = 2
     Idle = Struct.new(:key, :checkpoints, :draft)
     # CITRON_SLOT_TRACE=1 logs the cost of every slot switch.
     TRACE = ENV['CITRON_SLOT_TRACE'] == '1'
@@ -92,6 +97,7 @@ module Citron
       @draft_batch_min = draft_batch_min
       @batched = batched && slots > 1 && !langfix && !ENV.key?('CITRON_SPLIT_FFN')
       @pending = []
+      @state_pool = []
       reset_slots
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
@@ -113,6 +119,7 @@ module Citron
     private def release_graph
       @lifetime&.close
       @lifetime = @configuration = @target = @drafter = nil
+      @state_pool.clear
       self.checkpoints = {}
       @idle.each { |entry| release_checkpoints(entry.checkpoints) if entry }
       reset_slots
@@ -217,8 +224,13 @@ module Citron
       [[parts,history],draft]
     end
 
-    private def snapshot
-      target, draft = @target.snapshot, @drafter&.snapshot
+    # owned: the caller keeps the target state to itself (see Parked), so
+    # it may fill recycled strings. Spilled states are always copied out
+    # before this returns, so their strings go straight back to the pool.
+    private def snapshot(owned: false)
+      reuse = owned || @file_backed
+      target = reuse && !@state_pool.empty? ? @target.snapshot(into: @state_pool.pop) : @target.snapshot
+      draft = @drafter&.snapshot
       return [target,draft] unless @file_backed
 
       # The target and drafter share one slot. Keep the embedding history
@@ -230,7 +242,14 @@ module Citron
         draft = [first,next_pos,ranges.size]
       end
       @spill ||= SpillFile.new(state_bytes)
-      [[@spill.store(parts),parts.map(&:bytesize),target.last],draft]
+      index = @spill.store(parts)
+      recycle(target.first)
+      [[index,parts.map(&:bytesize),target.last],draft]
+    end
+
+    private def recycle(states)
+      return unless states.is_a?(Array) && states.all? { |part| part.is_a?(String) && !part.frozen? }
+      @state_pool << states if @state_pool.size < STATE_POOL
     end
 
     # pause, when given, is called where this request may give the GPU to
@@ -554,6 +573,7 @@ module Citron
     def parked_bytes = @parked.sum(&:bytes)
 
     def discard(entry)
+      recycle(entry.target.first) if entry.owned && entry.target.is_a?(Array)
       return unless @file_backed
       entry.kv.close
       @spill.release(entry.target.first)
@@ -587,14 +607,15 @@ module Citron
           @spill&.retain(target.first)
           points[tokens.size] = tip
         else
-          target,draft = snapshot
+          target,draft = snapshot(owned: true)
+          owned = !@file_backed
         end
         points.each_value { |state,_| @spill.retain(state.first) } if @file_backed
       rescue StandardError
         kv.close if @file_backed
         raise
       end
-      @parked << Parked.new(@key,tokens.dup,kv,target,draft,points,bytes)
+      @parked << Parked.new(@key,tokens.dup,kv,target,draft,points,bytes,owned)
     end
 
     def checkpoint(position)

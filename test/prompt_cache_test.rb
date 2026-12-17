@@ -13,7 +13,7 @@ class PromptCacheTest < Minitest::Test
     def position = @tokens.size
     def state_bytes = 16
     def kv_bytes(n) = 8*n
-    def snapshot = position
+    def snapshot(into: nil) = position
     def rewind(n,state)
       raise 'wrong checkpoint' unless (state || 0) == n
       @tokens.slice!(n..)
@@ -73,6 +73,23 @@ class PromptCacheTest < Minitest::Test
     io&.close
   end
 
+  def test_vulkan_zero_regions
+    skip unless ENV['CITRON_VULKAN_MODEL'] && defined?(Citron::Compute::Context)
+    vk = Citron::Compute
+    vk.open(4096,File.expand_path('../build/prepare.spv',__dir__)) do |ctx,arena|
+      bytes = (1..64).to_a.pack('L*')
+      arena[0,bytes.size] = bytes
+      vk.check(vk.upload(ctx))
+      vk::TransferArena.new(ctx,[[0,16]])
+      vk.zero_regions(ctx,vk.pack_ranges([[4,8],[40,4]]),2)
+      expected = (1..64).to_a
+      expected[4,8] = [0]*8
+      expected[40,4] = [0]*4
+      assert_equal expected.pack('L*'),vk.transfer_kv(ctx,0,0,64,bytes.size,nil,nil,false)
+      assert_raises(RuntimeError) { vk.zero_regions(ctx,[2,4].pack('Q*'),1) }
+    end
+  end
+
   def test_vulkan_session_restore
     path = ENV['CITRON_VULKAN_MODEL']
     skip unless path && defined?(Citron::Compute::Context)
@@ -125,9 +142,9 @@ class PromptCacheTest < Minitest::Test
     assert graph.tail_modes(4096,4095,cached:true).all? { |_,mode| mode.between?(2,39) }
   end
 
-  def with_cache(sessions: 4, ram_mib: 8192)
+  def with_cache(sessions: 4, ram_mib: 8192, target: Target)
     cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
-    open = ->(*, **, &ready) { ready.call(Target.new) }
+    open = ->(*, **, &ready) { ready.call(target.new) }
     Citron::Qwen4Verifier.stub(:open, open) { yield cache }
   ensure
     cache.close
@@ -164,6 +181,48 @@ class PromptCacheTest < Minitest::Test
         assert_equal [long.size-1], c.instance_variable_get(:@checkpoints).keys
         # A prompt-only request still saves its end.
         assert_equal short.size-1, (warm(c,short,'c'); c.instance_variable_get(:@checkpoints).keys.max)
+      end
+    end
+  end
+
+  # Recurrent state as host strings, filled in place when the cache hands
+  # back the strings of a session it no longer keeps (as Qwen4Verifier does).
+  class StateTarget < Target
+    attr_reader :reused
+    def initialize
+      super
+      @reused = 0
+    end
+    def state = [position,@tokens.sum].pack('Q2')
+    def snapshot(into: nil)
+      return [[state],position] unless into
+      @reused += 1
+      into.first[0,16] = state
+      [[into.first],position]
+    end
+    def rewind(n,saved)
+      @tokens.slice!(n..)
+      raise 'wrong attention rows' unless @rows.first(n) == @tokens
+      raise 'wrong state' unless n.zero? ? saved.nil? : saved.first == [state]
+    end
+    def step(id)
+      @rows[position] = id
+      @tokens << id
+      [7,1.0].pack('L<e')
+    end
+  end
+
+  def test_parked_state_strings_are_reused_without_corrupting_kept_sessions
+    with_cache(sessions:2, target: StateTarget) do |c|
+      Citron::Vocab.stub(:eog?, ->(_,_) { false }) do
+        prompts = %w[A B C D].to_h { |k| [k,[1,k.ord,3]] }
+        prompts.each { |k,ids| c.generate(ids,2,sampling:@sampling,seed:1,reuse:true,key:k) { } }
+        target = c.instance_variable_get(:@target)
+        assert_operator target.reused, :>=, 1
+        assert_equal ['C'], c.instance_variable_get(:@parked).map(&:key)
+        # C's state sits in strings recycled from A or B; resuming checks it.
+        assert_equal 4, warm(c,[1,'C'.ord,3,7,9],'C')
+        assert_equal 4, warm(c,[1,'D'.ord,3,7,9],'D')
       end
     end
   end
