@@ -1,0 +1,39 @@
+#!/usr/bin/env ruby
+# Build the DFlash2 verifier groups with resident slots (no GPU run) and
+# report what batched decode across slots still needs:
+#   * that relocating every row to region 0 leaves the 2-8 row params as recorded;
+#   * how many per-row records move when rows go to regions 0, 1, ...;
+#   * which fused row kernels still address slot 0 of a per-sequence buffer.
+#
+#   diagnostics/inspect-slot-rows [--slots N] [--context-size N] MODEL.gguf
+require_relative '../lib/citron/qwen4_verifier'
+require 'optparse'
+
+slots = 2
+capacity = 65_536
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf"
+  opts.on('--slots N', Integer, 'Resident slots (default 2)') { |n| slots = n }
+  opts.on('--context-size N', Integer, 'Context capacity per slot (default 65536)') { |n| capacity = n }
+end
+parser.parse!
+abort parser.to_s unless ARGV.size == 1 && slots >= 2
+model = Citron::GGUF.new(ARGV.first)
+layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
+groups = Citron::Qwen4VerifierGraph.groups(model,0...layers,capacity,32,slots:slots,prompt_cache_layer:layers-1)
+bound = Hash.new(0)
+groups.each_with_index do |g,i|
+  recorded = g.relocated_verify_params([0]*8)
+  regions = Array.new(8) { |row| row % slots }
+  moved = g.relocated_verify_params(regions)
+  changed = recorded.sum do |width,params|
+    a, b = params.unpack('L*'), moved.fetch(width).unpack('L*')
+    a.each_index.count { |k| a[k] != b[k] }
+  end
+  g.slot_bound_row_kernels.each { |name| bound[name] += 1 }
+  puts format('group %2d: %d slot buffers, %d param words move for rows in regions %s',
+              i, g.slot_buffers.size, changed, regions.inspect)
+end
+puts
+puts 'Fused row kernels that still address slot 0 (groups):'
+bound.sort_by { |name,_| name.to_s }.each { |name,n| puts "  #{name} (#{n})" }

@@ -1,4 +1,5 @@
 require_relative 'qwen4_prompt_graph'
+require_relative 'slot_rows'
 
 module Citron
   # All widths share a single set of weights, KV caches and recurrent state.
@@ -42,7 +43,33 @@ module Citron
       prompt_times(ctx,*@verify.fetch(width))
     end
 
+    # Params of the 2-8 row verification schedules, by width, with row r
+    # moved to slot region regions[r]. All zeros give the recorded params.
+    def relocated_verify_params(regions)
+      widths = verify_widths
+      schedules = widths.map { |w| @verify.fetch(w) }
+      widths.zip(SlotRows.new(@slot_buffers).relocate(schedules,regions,generic_row_kernel)).to_h
+    end
+
+    # Fused row kernels that still address slot 0 of a per-sequence buffer
+    # whatever the rows' regions. Batched decode needs slot-aware versions.
+    def slot_bound_row_kernels
+      schedules = verify_widths.map { |w| @verify.fetch(w) }
+      SlotRows.new(@slot_buffers).slot_bound(schedules,generic_row_kernel).map do |kernel|
+        @prompt_kernels.key(kernel)&.first || kernel
+      end
+    end
+
     private
+
+    def verify_widths = @verify.keys.select { |w| w.between?(2,8) }.sort
+
+    # Generic prompt shaders take one params record per row. Workspace
+    # variants keep their shader name in the key.
+    def generic_row_kernel
+      names = (0...KERNELS.size).map { |k| prompt_shader(k) }
+      ->(kernel) { kernel.is_a?(Integer) && names.include?(@prompt_kernels.key(kernel)&.first) }
+    end
 
     # DFlash2 consumes each tapped attention block's normalized, gated input.
     def mix(x, prefix, **kwargs)
