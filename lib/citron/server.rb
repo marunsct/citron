@@ -4,11 +4,12 @@ require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
+require_relative 'scheduler'
 
 module Citron
   class Server
     class Timings
-      attr_reader :predicted_n
+      attr_reader :predicted_n, :cache_n
       # Called with llama.cpp's prompt_progress fields during prefill.
       attr_accessor :on_progress
 
@@ -85,6 +86,8 @@ module Citron
       end
     end
 
+    PROGRESS = Object.new.freeze
+
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
 
@@ -102,12 +105,17 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
+                   cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
+                   parallel: 1, quantum: 32, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
       @model = GGUF.new(path)
-      @capacity = context_size
+      raise ArgumentError, 'parallel must be a positive integer' unless parallel.is_a?(Integer) && parallel.positive?
+      raise ArgumentError, 'quantum must be a positive integer' unless quantum.is_a?(Integer) && quantum.positive?
+      # Like llama-server, the slots split the context between them.
+      @capacity = context_size / parallel
+      @quantum = quantum
       Generation.validate_model(@model, @capacity)
       @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       @draft, @gpu_index = draft, gpu_index
@@ -118,12 +126,13 @@ module Citron
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
       @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
-                               storage:cache_storage,images:@images)
-      @slot = Mutex.new
+                               storage:cache_storage,images:@images,slots:parallel)
+      @scheduler = Scheduler.new(parallel)
       @created = Time.now.to_i
     end
 
     def close
+      @scheduler&.close
       @cache.close
       @images&.close
       Vocab.close(@vocab)
@@ -148,7 +157,7 @@ module Citron
                when '/health' then {status: 'ok'}
                when '/props' then properties
                when '/tools' then []
-               when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
+               when '/slots' then slots
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{@name}" then model
                when '/v1/chat/completions', '/v1/completions'
@@ -174,7 +183,7 @@ module Citron
     private
 
     def properties
-      {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
+      {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: @scheduler.slots,
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
@@ -182,6 +191,13 @@ module Citron
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
          presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
+    end
+
+    # Requests are not pinned to a slot id for their whole life (a slot's
+    # sequence can move between device regions), so report occupancy.
+    def slots
+      busy = @scheduler.processing
+      Array.new(@scheduler.slots) { |id| {id: id, is_processing: id < busy, n_ctx: @capacity} }
     end
 
     def error(res, status, message, code = nil)
@@ -245,15 +261,24 @@ module Citron
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       timings = Timings.new
+      thinking = chat && effort != 'off'
+      configuration = @cache.configuration(sampling, ids)
       generate = proc do |&emit|
-        @slot.synchronize do
-          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
+        # Prefill progress is written by the requesting thread, like tokens.
+        report = timings.on_progress
+        # Timings are read where they change, on the GPU thread.
+        deliver = ->(field, value, stats) { field.equal?(PROGRESS) ? report.call(value) : emit.call(field, value, stats) }
+        work = lambda do |pause, out|
+          timings.on_progress = report && ->(fields) { out.call(PROGRESS, fields) }
+          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key,
+                                         pause) { |field,value| out.call(field,value,timings.to_h) }
           stats = timings.to_h
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])
           [reason, usage, stats]
         end
+        @scheduler.run(configuration, work, prepare: -> { @cache.prepare(sampling, ids) }, &deliver)
       end
       if stream
         stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate,
@@ -283,7 +308,7 @@ module Citron
             send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], prompt_progress: fields))
           end
         end
-        reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
+        reason, usage, stats = generate.call { |field,value,now| chunk.call(field, value, nil, live_timings && now) }
         chunk.call(nil,nil,reason,stats)
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
         socket.write("data: [DONE]\n\n")
@@ -319,14 +344,15 @@ module Citron
       ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
+    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil)
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
       reason = catch(:stop) do
-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings) do |id|
+        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
+                        pause: pause, quantum: @quantum) do |id|
           timings.record_token
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub
@@ -362,7 +388,7 @@ module Citron
           'stop'
         end
       end
-      [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: @cache.cached_tokens},
+      [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: timings.cache_n},
                 completion_tokens: timings.predicted_n, total_tokens: ids.size + timings.predicted_n}]
     end
   end

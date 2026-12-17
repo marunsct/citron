@@ -728,6 +728,55 @@ void citron_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count)
                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
 
+// Exchange occupied ranges of two resident sequence slots without leaving VRAM.
+// Each triple is (a, b, bytes); every chunk moves b to scratch, a to b, then
+// scratch to a, with a barrier between dependent copies.
+int citron_swap_regions(Compute *c, const uint64_t *triples, uint32_t count, uint64_t scratch, uint32_t scratch_bytes) {
+    if (!count) return VK_SUCCESS;
+    if (!c->local_buffer || !scratch_bytes || (scratch_bytes & 3) || scratch > c->bytes ||
+        scratch_bytes > c->bytes - scratch) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t a = triples[3*i], b = triples[3*i+1], n = triples[3*i+2];
+        if (((a | b | n) & 3) || a > c->bytes || b > c->bytes || n > c->bytes - a || n > c->bytes - b ||
+            (a < b ? b - a : a - b) < n || (scratch < a + n && a < scratch + scratch_bytes) ||
+            (scratch < b + n && b < scratch + scratch_bytes)) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkCommandBuffer cmd;
+    VkCommandBufferAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkResult rc = vkAllocateCommandBuffers(c->device, &alloc, &cmd);
+    if (rc != VK_SUCCESS) return rc;
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    rc = vkBeginCommandBuffer(cmd, &begin);
+    if (rc == VK_SUCCESS) {
+        VkAccessFlags rw = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        memory_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, rw);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t a = triples[3*i], b = triples[3*i+1], n = triples[3*i+2];
+            for (uint64_t done = 0; done < n;) {
+                uint64_t step = n - done < scratch_bytes ? n - done : scratch_bytes;
+                VkBufferCopy moves[3] = {{b+done, scratch, step}, {a+done, b+done, step}, {scratch, a+done, step}};
+                for (int m = 0; m < 3; ++m) {
+                    vkCmdCopyBuffer(cmd, c->local_buffer, c->local_buffer, 1, &moves[m]);
+                    memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, rw);
+                }
+                done += step;
+            }
+        }
+        memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        rc = vkEndCommandBuffer(cmd);
+    }
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+    if (rc == VK_SUCCESS) rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
+    if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(c->queue);
+    vkFreeCommandBuffers(c->device, c->commands, 1, &cmd);
+    return rc;
+}
+
 // Submit complete device-side schedules in order, with a single host wait for
 // the result. A speculative round can restore, checkpoint and verify here.
 static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n) {

@@ -318,6 +318,15 @@ static VALUE r_local_copies(VALUE self, VALUE ctx, VALUE copies, VALUE count) {
     return Qnil;
 }
 
+// Swap the occupied prefixes of two resident slots, entirely on the device.
+static VALUE r_swap_regions(VALUE self, VALUE ctx, VALUE triples, VALUE count, VALUE scratch, VALUE scratch_bytes) {
+    uint32_t n = NUM2UINT(count);
+    int status = citron_swap_regions(gpu(ctx), citron_buffer_input(triples, 3 * sizeof(uint64_t) * n), n,
+                                     NUM2ULL(scratch), NUM2UINT(scratch_bytes));
+    if (status) rb_raise(rb_eRuntimeError, "slot swap failed (%d)", status);
+    return Qnil;
+}
+
 void citron_init_compute(VALUE citron) {
     VALUE mod = rb_define_module_under(citron, "Compute");
     context_class = rb_define_class_under(mod, "Context", rb_cObject);
@@ -357,4 +366,5 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "last_ticks", r_last_ticks, 3);
     rb_define_singleton_method(mod, "transfer_kv", r_transfer_kv, 8);
     rb_define_singleton_method(mod, "local_copies", r_local_copies, 3);
+    rb_define_singleton_method(mod, "swap_regions", r_swap_regions, 5);
 }

@@ -75,6 +75,10 @@ Use `--langfix` to reduce unintended language switching in the answer. Citron sk
 
 Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/1574631bdf25566d969a65292cc41234da4228c8/mlx/default_t3/loop_adapter_mlx.safetensors) and pass its path with `--looped /path/to/loop_adapter_mlx.safetensors`. Add `--draft "$draft_gguf"` to use DFlash2 with the three-pass target.
 
+### Parallel Requests
+
+`--parallel N` keeps N conversations resident on the GPU at once. Like llama-server, the slots split `--context-size`: `--parallel 4` with the default 256K window serves up to 4 × 64K tokens, in about the same VRAM. Requests take turns on the GPU after each 8K-token prefill chunk and every `--slot-quantum` decoded tokens (default 32), so one long prompt no longer blocks short ones. Switching between resident conversations moves their KV and recurrent state within VRAM. Only a conversation that loses its slot is parked in host RAM, as with `--parallel 1`. Requests that need differently recorded graphs (a different top-k or penalty setting) wait for the running ones to finish. `diagnostics/bench-parallel-slots` measures the difference against a running server.
+
 ### Command-line Mode
 
 Without `--listen`, Citron reads a prompt from stdin and writes its response to stdout.

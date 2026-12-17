@@ -10,8 +10,17 @@ module Citron
     attr_writer :storage_bytes
     protected attr_reader :weights
 
-    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0)
+    # Resident sequence slots. Every per-sequence buffer (KV rows and recurrent
+    # state) is slot-major: slot s of a buffer lives at base + s*words, where
+    # base is the slot-0 address that the recorded commands use.
+    SWAP_SCRATCH_WORDS = 4 * 1024**2
+    attr_reader :slots, :slot_buffers
+
+    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0, slots: 1)
+      raise ArgumentError, 'slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       @model = model
+      @slots = slots
+      @slot_buffers = []
       @owner, @region_start = owner, start
       @words = start
       @batch = batch
@@ -46,6 +55,27 @@ module Citron
       end
       build_prompt_schedule if @batch > 1
       place_temporaries unless @temporary.empty?
+      @swap_scratch = reserve(SWAP_SCRATCH_WORDS) if @slots > 1 && !@slot_buffers.empty?
+    end
+
+    # Words between consecutive slots of the slot-major buffer at offset.
+    def slot_stride(offset)
+      @slot_buffers.find { |base,_| base == offset }&.at(1) or raise ArgumentError, "no slot buffer at #{offset}"
+    end
+
+    # Exchange the sequence in slot 0 (the recorded addresses) with the one in
+    # slot `other`, without leaving device memory. KV rows move only up to the
+    # longer of the two occupied prefixes; recurrent state moves whole.
+    def swap_slot(ctx, other, tokens)
+      return if other.zero? || @slot_buffers.empty?
+      raise ArgumentError, "invalid slot #{other}" unless other < @slots
+      triples = @slot_buffers.filter_map do |base,words,kv,transient|
+        next if transient
+        n = kv ? [(tokens/kv[1])*kv[0], words].min : words
+        [base*4, (base+other*words)*4, n*4] if n.positive?
+      end
+      return if triples.empty?
+      Compute.swap_regions(ctx, triples.flatten.pack('Q*'), triples.size, @swap_scratch*4, SWAP_SCRATCH_WORDS*4)
     end
 
     def arena_bytes = @storage_bytes || @words * 4
@@ -129,6 +159,11 @@ module Citron
         end
         arena[@table_offset*4, @tables.bytesize] = @tables
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
+        # Idle slots start empty too.
+        @slot_buffers.each do |base,words,kv,transient|
+          next if kv || transient
+          (1...@slots).each { |s| arena[(base+s*words)*4, words*4] = "\0" * (words*4) }
+        end
         if resident
           Compute.check(@owner ? Compute.upload_region(ctx,@owner.ctx,@region_start*4) : Compute.upload(ctx))
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
@@ -289,8 +324,24 @@ module Citron
     end
 
     def state(words)
-      offset = reserve(words)
+      offset = slot_reserve(words)
       @zero << [offset, words]
+      offset
+    end
+
+    # Reserve one buffer per resident slot, slot-major with a uniform stride.
+    # kv: [row stride in words, tokens per row] for position-indexed rows,
+    # whose occupied prefix grows with the sequence.
+    # A transient buffer (verification snapshots) is not carried across a swap.
+    def slot_reserve(words, kv: nil, transient: false)
+      offset = reserve(words*@slots)
+      @slot_buffers << [offset, words, kv, transient]
+      offset
+    end
+
+    def kv_buffer(rows, stride, ratio = 1)
+      offset = slot_reserve(rows*stride, kv: [stride, ratio])
+      @kv_layout << [offset,stride,ratio]
       offset
     end
 
@@ -359,8 +410,7 @@ module Citron
     end
 
     def write_attention_cache(vec,blocks,_dim)
-      cache = reserve(@capacity * blocks * 9)
-      @kv_layout << [cache,blocks*9,1]
+      cache = kv_buffer(@capacity, blocks*9)
       record(0, blocks, 6, vec, cache, @position, blocks)
       cache
     end

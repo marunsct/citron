@@ -54,17 +54,28 @@ module Citron
     def close = @io.close
   end
 
-  # One resident sequence. The token history describes the KV actually written on
-  # device, including any accepted draft tokens. Checkpoints only belong to this history.
+  # Resident sequences, one per GPU slot. The token history describes the KV
+  # actually written on device, including any accepted draft tokens.
+  # Checkpoints only belong to this history.
+  #
+  # The live slot is the one whose sequence sits at the recorded addresses
+  # (region 0). @key and @checkpoints always describe the live slot; the
+  # others keep theirs in @idle until activate swaps them in, which moves
+  # their KV and recurrent state within VRAM rather than through host RAM.
+  # Sessions that lose their slot are parked in host RAM as before.
   class PromptCache
     SPACING = 8192
     MAX_CHECKPOINTS = 32
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
-    attr_reader :cached_tokens
+    Idle = Struct.new(:key, :checkpoints, :draft)
+    attr_reader :cached_tokens, :slots
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   storage: :ram, images: nil)
+                   storage: :ram, images: nil, slots: 1)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
+      raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
+      @slots = slots
+      reset_slots
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
       @images = images
@@ -86,6 +97,88 @@ module Citron
       @lifetime&.close
       @lifetime = @configuration = @target = @drafter = nil
       self.checkpoints = {}
+      @idle.each { |entry| release_checkpoints(entry.checkpoints) if entry }
+      reset_slots
+    end
+
+    # Slot s holds a sequence in device region @region[s]; the live one is in region 0.
+    private def reset_slots
+      @region = (0...@slots).to_a
+      @idle = Array.new(@slots)
+      @busy = Array.new(@slots, false)
+      @used = Array.new(@slots, 0)
+      @live = 0
+      @clock = 0
+    end
+
+    private def release_checkpoints(table)
+      table.each_value { |target,_| @spill.release(target.first) } if @spill
+    end
+
+    # The sampling configuration that a request needs its graphs recorded
+    # for. Requests with different configurations cannot share slots.
+    def configuration(sampling, ids)
+      sampling = sampling.for_generation(@vocab, ids)
+      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
+      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
+      [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
+    end
+
+    # Record graphs for this request's configuration ahead of generate.
+    def prepare(sampling, ids)
+      bind(sampling.for_generation(@vocab, ids), ids.size-1)
+    end
+
+    # Make slot s live. The previous live sequence keeps its device state in
+    # the region s vacates; its checkpoints and drafter state go with it.
+    def activate(slot)
+      return if slot == @live || !@target
+      draft = @drafter&.snapshot
+      @idle[@live] = Idle.new(@key, @checkpoints, draft)
+      @target.swap_slot(@region[slot])
+      @region[@live], @region[slot] = @region[slot], 0
+      entry = @idle[slot] || Idle.new(nil, {}, nil)
+      @idle[slot] = nil
+      # Not through checkpoints=: these tables keep their own spill references.
+      @key, @checkpoints = entry.key, entry.checkpoints
+      @drafter&.rewind(entry.draft || [nil,nil,nil])
+      @live = slot
+    end
+
+    def busy_slots = @busy.count(true)
+
+    # Prefer the slot that holds this conversation, then the longest shared
+    # prefix, then an empty slot, then the least recently used one.
+    private def acquire(key, ids, reuse)
+      free = (0...@slots).reject { |s| @busy[s] }
+      raise 'no free slot' if free.empty?
+      slot = free.find { |s| key && slot_key(s) == key }
+      if !slot && reuse && !key
+        best = free.filter_map do |s|
+          next unless slot_key(s).nil?
+          tokens = slot_tokens(s)
+          n = 0
+          n += 1 while n < tokens.size && n < ids.size && tokens[n] == ids[n]
+          [n,s] if n.positive?
+        end.max
+        slot = best&.last
+      end
+      slot ||= free.find { |s| slot_tokens(s).empty? }
+      slot ||= free.min_by { |s| @used[s] }
+      @busy[slot] = true
+      @used[slot] = (@clock += 1)
+      slot
+    end
+
+    private def slot_key(s) = s == @live ? @key : @idle[s]&.key
+    private def slot_tokens(s)
+      return @target.tokens if s == @live
+      @slots > 1 ? @target.slot_tokens(@region[s]) : []
+    end
+
+    # Checkpoints held by sequences in idle slots share the host budget.
+    private def idle_checkpoint_bytes
+      @idle.sum { |entry| entry ? entry.checkpoints.size : 0 } * state_bytes
     end
 
     # Replacing the table returns slots that no checkpoint uses any more.
@@ -123,9 +216,21 @@ module Citron
       [[@spill.store(parts),parts.map(&:bytesize),target.last],draft]
     end
 
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+    # pause, when given, is called where this request may give the GPU to
+    # another one: between prefill chunks and every few decoded tokens.
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, &emit)
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
+      graphs = @lifetime
+      slot = acquire(key,ids,reuse)
+      activate(slot)
+      yield_gpu = lambda do
+        next unless pause
+        pause.call
+        # Another request's failure rebuilds the graphs and empties every slot.
+        raise Stale, 'GPU state was reset by another request' unless @lifetime.equal?(graphs)
+        activate(slot)
+      end
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
       unless position == @target.position
@@ -157,35 +262,54 @@ module Citron
           end
         end
         checkpoint(stop)
+        yield_gpu.call if @target.position < boundary
       end
       if limit.zero?
         timings&.finish_prompt
         return
       end
 
+      yield_gpu.call
       rng = Random.new(seed)
       @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
       row = @target.step(ids.last)
       token = sampling.sample(row,rng)
       timings&.finish_prompt
+      emitted = 0
+      # Every quantum tokens, at a point where no verification is pending.
+      emit_token = lambda do |id|
+        emit.call(id)
+        yield_gpu.call if ((emitted += 1) % quantum).zero?
+      end
       if @drafter
         @drafter.inject(boundary,1,defer:true)
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
+                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit_token)
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab,token)
-          yield token
+          emit_token.call(token)
           sampling = sampling.after_token(token)
           token = sampling.sample(@target.step(token),rng) if i+1 < limit
         end
       end
+    rescue Cancelled, Stale
+      # Both happen only at a pause, where the device state is whole (or
+      # already belongs to newer graphs).
+      raise
     rescue StandardError
       # A failed dispatch may already have changed part of the device state.
       release_graph
       raise
+    ensure
+      @busy[slot] = false if slot && @lifetime.equal?(graphs)
     end
+
+    # Raised at a pause point when the client has gone away.
+    class Cancelled < StandardError; end
+    # Raised at a pause point when another request's failure released the graphs.
+    class Stale < StandardError; end
 
     private
 
@@ -195,18 +319,29 @@ module Citron
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
       return if key == @configuration
-      park(@session_limit) if @target
+      raise 'cannot rebuild graphs while another slot is generating' if @busy.any?
+      park_all if @target
       release_graph
       @lifetime = Compute::Lifetime.new
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
+                         lifetime:@lifetime,prompt_tokens:prompt_tokens,slots:@slots) do |target|
         @target = target
         target.images = @images if @images
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
       end
       @configuration = key
+    end
+
+    # Before the graphs are rebuilt, keep every resident sequence in host RAM.
+    def park_all
+      order = (0...@slots).reject { |s| s == @live } + [@live]
+      order.each do |s|
+        next if slot_tokens(s).empty?
+        activate(s)
+        park(@session_limit)
+      end
     end
 
     def reusable(tokens, checkpoints, ids, boundary)
@@ -312,7 +447,7 @@ module Citron
         self.checkpoints = kept
         return
       end
-      kept.shift while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + parked_bytes > @budget)
+      kept.shift while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + parked_bytes + idle_checkpoint_bytes > @budget)
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = snapshot

@@ -60,6 +60,14 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v
   end
+  opts.on('--parallel N', Integer, 'Resident GPU slots sharing --context-size, with --listen (default 1)') do |v|
+    raise OptionParser::InvalidArgument, 'parallel must be positive' unless v.positive?
+    server_options[:parallel] = v
+  end
+  opts.on('--slot-quantum N', Integer, 'Decoded tokens before a request yields the GPU to another slot (default 32)') do |v|
+    raise OptionParser::InvalidArgument, 'slot-quantum must be positive' unless v.positive?
+    server_options[:quantum] = v
+  end
   opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
     server_options[:cache_storage] = v.to_sym
   end

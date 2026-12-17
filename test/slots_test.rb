@@ -1,0 +1,196 @@
+require 'minitest/autorun'
+require_relative '../lib/citron/scheduler'
+
+class SlotsTest < Minitest::Test
+  # Device regions hold [tokens, attention rows]; region 0 is live.
+  class Target
+    attr_reader :swaps
+    def initialize(slots)
+      @regions = Array.new(slots) { [[],[]] }
+      @swaps = []
+    end
+    def tokens = @regions[0][0]
+    def position = tokens.size
+    def state_bytes = 16
+    def kv_bytes(n) = 8*n
+    def snapshot = position
+    def slot_tokens(region) = @regions[region][0]
+    def swap_slot(region)
+      @swaps << region
+      @regions[0], @regions[region] = @regions[region], @regions[0]
+    end
+    def rewind(n,state)
+      raise 'wrong checkpoint' unless (state || 0) == n
+      tokens.slice!(n..)
+      raise 'wrong attention rows' unless @regions[0][1].first(n) == tokens
+    end
+    def prefill(ids)
+      n = position
+      @regions[0][1][n,ids.size] = ids
+      tokens.concat(ids)
+      yield n,ids.size
+    end
+    def transfer_kv(n, data, stored_tokens=nil)
+      if stored_tokens
+        @regions[0][1] = data.first(n)
+      else
+        data.concat(@regions[0][1].first(n))
+      end
+    end
+  end
+
+  def with_cache(slots)
+    cache = Citron::PromptCache.new(nil,nil,32768,slots:slots)
+    target = Target.new(slots)
+    open = ->(*, slots:, **, &ready) { ready.call(target) }
+    Citron::Qwen4Verifier.stub(:open, open) { yield cache, target }
+  ensure
+    cache.close
+  end
+
+  def warm(cache, ids, key = nil, pause: nil)
+    cache.generate(ids,0,sampling:Citron::Sampling.new,seed:1,reuse:true,key:key,pause:pause)
+    cache.cached_tokens
+  end
+
+  def test_resident_slots_keep_conversations_without_parking_to_host
+    with_cache(2) do |cache, target|
+      assert_equal 0, warm(cache,[1,2,3],'A')
+      assert_equal 0, warm(cache,[4,5,6],'B')
+      assert_empty cache.instance_variable_get(:@parked)
+      assert_equal 2, warm(cache,[1,2,3,7],'A')
+      assert_equal 2, warm(cache,[4,5,6,8],'B')
+      assert_empty cache.instance_variable_get(:@parked)
+      assert_equal [1,1,1], target.swaps
+      # A third conversation takes the least recently used slot (A's), which parks A in host RAM.
+      assert_equal 0, warm(cache,[9,9,9],'C')
+      assert_equal ['A'], cache.instance_variable_get(:@parked).map(&:key)
+      assert_equal 3, warm(cache,[4,5,6,8,1],'B')
+    end
+  end
+
+  def test_unkeyed_requests_find_their_prefix_in_any_slot
+    with_cache(3) do |cache, _|
+      a = (1..40).to_a
+      b = (100..140).to_a
+      assert_equal 0, warm(cache,a)
+      assert_equal 0, warm(cache,b)
+      assert_equal a.size-1, warm(cache,a+[0])
+      assert_equal b.size-1, warm(cache,b+[0])
+      assert_empty cache.instance_variable_get(:@parked)
+    end
+  end
+
+  def test_prefill_chunks_interleave_and_each_slot_keeps_its_rows
+    with_cache(2) do |cache, target|
+      a = Array.new(20_000) { |i| i }
+      b = Array.new(20_000) { |i| -i-1 }
+      fibers = [[a,'A'],[b,'B']].map do |ids,key|
+        Fiber.new { warm(cache,ids,key,pause:-> { Fiber.yield }) }
+      end
+      turns = []
+      until fibers.none?(&:alive?)
+        fibers.each_with_index do |f,i|
+          next unless f.alive?
+          f.resume
+          turns << i
+        end
+      end
+      # Each 8K chunk is a turn: both prompts make progress before either finishes.
+      assert_equal [0,1,0,1,0,1], turns.first(6)
+      assert_equal 19_999, warm(cache,a+[1],'A')
+      assert_equal 19_999, warm(cache,b+[1],'B')
+      assert_empty cache.instance_variable_get(:@parked)
+      refute_empty target.swaps
+    end
+  end
+
+  def test_graph_buffers_are_slot_major_and_swaps_move_only_occupied_rows
+    g = Citron::Graph.allocate
+    {words: 100, slots: 3, slot_buffers: [], kv_layout: [], zero: [], capacity: 10, swap_scratch: 5000}.each do |k,v|
+      g.instance_variable_set(:"@#{k}", v)
+    end
+    kv = g.send(:kv_buffer, 10, 4)          # 10 rows of 4 words
+    st = g.send(:state, 5)
+    pooled = g.send(:kv_buffer, 3, 2, 4)    # one row per four tokens
+    assert_equal [100, 220, 235], [kv, st, pooled]
+    assert_equal 253, g.instance_variable_get(:@words)
+    assert_equal [40, 5, 6], [kv, st, pooled].map { |o| g.slot_stride(o) }
+    assert_equal [[st,5]], g.zero
+    assert_equal [[kv,4,1],[pooled,2,4]], g.instance_variable_get(:@kv_layout)
+    calls = []
+    Citron::Compute.stub(:swap_regions, ->(*args) { calls << args }) do
+      g.swap_slot(:ctx, 2, 7)
+      g.swap_slot(:ctx, 0, 7)
+    end
+    assert_equal 1, calls.size
+    _, triples, count, scratch, bytes = calls.first
+    assert_equal [[kv*4,(kv+80)*4,28*4],[st*4,(st+10)*4,5*4],[pooled*4,(pooled+12)*4,2*4]], triples.unpack('Q*').each_slice(3).to_a
+    assert_equal [3, 20000, Citron::Graph::SWAP_SCRATCH_WORDS*4], [count, scratch, bytes]
+  end
+
+  def test_scheduler_interleaves_requests_and_queues_beyond_the_slots
+    scheduler = Citron::Scheduler.new(2)
+    log = Queue.new
+    work = lambda do |name|
+      lambda do |pause, out|
+        3.times do |i|
+          log << [name,i]
+          out.call(name,i)
+          sleep 0.03 # GPU work
+          pause.call
+        end
+        name
+      end
+    end
+    threads = %w[a b c].map do |name|
+      Thread.new { [scheduler.run(:same, work.call(name)) { |*_| }, name] }.tap { sleep 0.01 }
+    end
+    assert_equal %w[a b c], threads.map { |t| t.value.first }
+    order = Array.new(log.size) { log.pop }
+    # c waits for a free slot, so it starts only after a or b finishes.
+    first_c = order.index(['c',0])
+    assert order.first(first_c).count { |n,_| n == 'a' } == 3 || order.first(first_c).count { |n,_| n == 'b' } == 3
+    assert_operator order.index(['b',0]), :<, order.index(['a',2])
+  ensure
+    scheduler&.close
+  end
+
+  def test_scheduler_waits_for_a_compatible_configuration
+    scheduler = Citron::Scheduler.new(4)
+    log = Queue.new
+    gate = Queue.new
+    first = Thread.new do
+      scheduler.run(:greedy, lambda { |pause,_| log << :greedy_start; gate.pop; pause.call; log << :greedy_end }) { }
+    end
+    sleep 0.05
+    second = Thread.new { scheduler.run(:sampled, lambda { |_,_| log << :sampled }) { } }
+    sleep 0.05
+    gate << true
+    [first,second].each(&:join)
+    assert_equal %i[greedy_start greedy_end sampled], Array.new(log.size) { log.pop }
+  ensure
+    scheduler&.close
+  end
+
+  def test_client_disconnect_cancels_at_the_next_pause
+    scheduler = Citron::Scheduler.new(1)
+    reached = Queue.new
+    work = lambda do |pause, out|
+      100.times do |i|
+        out.call(i)
+        reached << i
+        sleep 0.005 # GPU work
+        pause.call
+      end
+    end
+    assert_raises(Errno::EPIPE) do
+      scheduler.run(:x, work) { |i| raise Errno::EPIPE if i == 2 }
+    end
+    assert_operator reached.size, :<, 100
+    # The slot is free again.
+    assert_equal :ok, scheduler.run(:x, ->(_,_) { :ok }) { }
+  ensure
+    scheduler&.close
+  end
+end
