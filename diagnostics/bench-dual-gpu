@@ -168,7 +168,9 @@ begin
                   ref[:cached].to_i, ref[:prompt].to_i,
                   first_moved[:text] == first_ref[:text] && moved[:text] == ref[:text] ? 'same text as unmoved' : 'TEXT DIFFERS from the unmoved turn')
     end
-    puts "  (see 'parked ... for another GPU' in #{File.join(Dir.tmpdir, 'citron-dual-dual.log')})"
+    # With --cache-sync (the default with two GPUs) the donor only hands
+    # over a copy it made while idle, so these should be a few ms.
+    File.foreach(File.join(Dir.tmpdir, 'citron-dual-dual.log')).grep(/for another GPU/).each { |line| puts "  #{line.strip}" }
   end
 ensure
   stop(dual) if dual

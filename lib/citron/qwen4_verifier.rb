@@ -331,6 +331,17 @@ module Citron
       Profile.time('state/kv transfer') { @active.each { |g,ctx,_| pos = g.transfer_kv(ctx,tokens,kv,stored_tokens,pos) } }
     end
 
+    # Copy the KV rows of tokens from...to into kv (see Graph#append_kv).
+    def append_kv(from, to, kv)
+      pos = 0
+      Profile.time('state/kv transfer') { @active.each { |g,ctx,_| pos = g.append_kv(ctx,from,to,kv,pos) } }
+    end
+
+    def truncate_kv(kv, tokens)
+      pos = 0
+      @active.each { |g,_,_| pos = g.truncate_kv(tokens,kv,pos) }
+    end
+
     # into: the states of an earlier snapshot that nothing uses any more;
     # their strings are filled again instead of allocating new ones.
     def snapshot(into: nil)

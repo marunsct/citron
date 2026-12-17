@@ -91,6 +91,9 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-size-max must be nonnegative' if v.negative?
     server_options[:cache_limit] = v
   end
+  opts.on('--[no-]cache-sync', 'Copy idle conversations to the prompt cache in the background, so that parking or moving them is cheap (default on with a --gpu list)') do |v|
+    server_options[:cache_sync] = v
+  end
   opts.on('--queue-depth N', Integer, 'Requests that may wait for the GPU before new ones get 503 (default 8)') do |v|
     raise OptionParser::InvalidArgument, 'queue-depth must be nonnegative' if v.negative?
     server_options[:queue_depth] = v

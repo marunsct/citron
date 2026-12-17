@@ -20,7 +20,11 @@ module Citron
     Cancelled = PromptCache::Cancelled
     Job = Struct.new(:work, :configuration, :events, :fiber, :cancelled, :prepare, :step)
 
-    def initialize(slots, quantum: 32, name: 'citron-gpu')
+    # idle, when given, is called on the GPU thread while no request is
+    # admitted or waiting, again as long as it returns true: short pieces of
+    # background work (PromptCache#sync_step), so that a request arriving
+    # meanwhile waits for one piece at most.
+    def initialize(slots, quantum: 32, name: 'citron-gpu', idle: nil)
       raise ArgumentError, 'slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'quantum must be a positive integer' unless quantum.is_a?(Integer) && quantum.positive?
       @slots = slots
@@ -31,6 +35,8 @@ module Citron
       @waiting = []
       @active = []
       @closed = false
+      @idle = idle
+      @idle_done = false
       @thread = Thread.new { serve }
       @thread.name = name if @thread.respond_to?(:name=)
     end
@@ -93,6 +99,11 @@ module Citron
 
     def serve
       while (job = next_job)
+        if job == :idle
+          run_idle
+          next
+        end
+        @idle_done = false
         if job.step
           run_step(job)
           next
@@ -164,10 +175,18 @@ module Citron
           admit
           return @active.shift unless @active.empty?
           return nil if @closed
+          return :idle if @idle && !@idle_done && @waiting.empty?
           Profile.report if @waiting.empty?
           @ready.wait(@mutex)
         end
       end
+    end
+
+    def run_idle
+      @idle_done = !@idle.call
+    rescue StandardError => e
+      warn "citron background work failed: #{e.message}"
+      @idle_done = true
     end
 
     # slots: how many slots @active may fill; run_step passes fewer while

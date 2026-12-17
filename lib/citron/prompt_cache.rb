@@ -32,6 +32,13 @@ module Citron
     # one hash per CHAIN_BLOCK tokens of its prefix.
     Resident = Struct.new(:slot, :key, :size, :chain, :busy)
     CHAIN_BLOCK = 64
+    # A background copy of a resident conversation (#sync_step): the KV rows
+    # of tokens, and the state after them once target is set. It lives in
+    # the store (SessionStore#add_shadow) until it is parked or dropped.
+    Shadow = Struct.new(:key, :tokens, :kv, :target, :draft, :bytes, :owned)
+    # Tokens of KV rows one background step copies: a request that arrives
+    # meanwhile waits at most this long (about 25 ms).
+    SYNC_TOKENS = 4096
 
     # Cumulative hashes of tokens, one per whole block: equal leading
     # entries mean equal prefixes (barring hash collisions), so a router can
@@ -53,8 +60,10 @@ module Citron
     # store: the SessionStore that parked sessions go to, shared by the
     # replicas of a server with several GPUs; by default a store of its own
     # with ram_mib and storage.
+    # sync: copy idle resident conversations to the store in the background
+    # (#sync_step), so that parking or moving one later costs little.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil)
+                   storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil, sync: false)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
@@ -68,6 +77,8 @@ module Citron
       @store = store || SessionStore.new(ram_mib: ram_mib, storage: storage)
       @store.register(self)
       @file_backed = @store.file_backed
+      # Spill files pack each range once, so they cannot grow a copy in place.
+      @sync = sync && !@file_backed
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
@@ -106,6 +117,7 @@ module Citron
       @state_pool.clear
       self.checkpoints = {}
       @idle.each { |entry| release_checkpoints(entry.checkpoints) if entry }
+      @store&.drop_shadows(self)
       reset_slots
     end
 
@@ -116,6 +128,12 @@ module Citron
       @busy = Array.new(@slots, false)
       @decoding = Array.new(@slots, false)
       @used = Array.new(@slots, 0)
+      # Per slot: its Shadow, and the lowest position rewritten since the
+      # shadow last caught up (nil: nothing).
+      @shadows = Array.new(@slots)
+      @dirty = Array.new(@slots)
+      # Slots whose copy stopped for want of room, until they change again.
+      @full = Array.new(@slots, false)
       @live = 0
       @clock = 0
     end
@@ -268,7 +286,9 @@ module Citron
         @target.sampling = sampling
       end
       boundary = ids.size - 1
+      @rewritten = false
       position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse) }
+      mark_dirty(slot, @rewritten ? 0 : position)
       Profile.time('turn/rewind') do
         unless position == @target.position
           target_state, draft_state = saved_state(@checkpoints[position])
@@ -397,6 +417,7 @@ module Citron
       @drafter&.rewind(nil)
       self.checkpoints = {}
       @key = nil
+      @dirty[slot] = nil
       true
     rescue Cancelled, Stale
       raise
@@ -581,6 +602,8 @@ module Citron
         position ||= active
       end
       if best
+        # Every row is uploaded again, even those the slot already held.
+        @rewritten = true
         resume(best,position)
       elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size))
         park
@@ -630,14 +653,30 @@ module Citron
       tip = points.delete(tokens.size)
       points.shift until points.empty? || bytes + points.size*state_bytes <= budget
       bytes += points.size*state_bytes
+      shadow = take_shadow(@live)
+      # A copy of the conversation the slot held before is no use.
+      if shadow && shadow.key != @key
+        recycle_parked(shadow)
+        shadow = nil
+      end
       @store.make_room(@key, max_entries-1, bytes, self)
       kv = @file_backed ? SpillFile.open : []
       begin
-        @target.transfer_kv(tokens.size,kv)
+        current = false
+        if shadow
+          # Only the rows written since the background copy move now.
+          kv = shadow.kv
+          current = catch_up(shadow, @dirty[@live]) && shadow.target
+        else
+          @target.transfer_kv(tokens.size,kv)
+        end
         if tip
           target,draft = tip
           @spill&.retain(target.first)
           points[tokens.size] = tip
+          recycle_parked(shadow) if current
+        elsif current
+          target, draft, owned = shadow.target, shadow.draft, shadow.owned
         else
           target,draft = snapshot(owned: true)
           owned = !@file_backed
@@ -647,8 +686,116 @@ module Citron
         kv.close if @file_backed
         raise
       end
+      @dirty[@live] = nil
       @store.add(Parked.new(@key,tokens.dup,kv,target,draft,points,bytes,owned,layout))
     end
+
+    # Copy part of an idle resident conversation to the store, on the GPU
+    # thread while no request runs (SlotScheduler's idle work): at most
+    # SYNC_TOKENS tokens of KV rows, or else the recurrent state. True if
+    # it did anything, false once every slot is current or out of room.
+    def sync_step
+      return false unless @sync && @target && @target.respond_to?(:append_kv)
+      slot = ([@live] + (0...@slots).to_a).uniq.find { |s| needs_sync?(s) }
+      return false unless slot
+      @busy[slot] = true
+      graphs = @lifetime
+      activate(slot)
+      Profile.time('sync') { sync_live(slot) }
+      true
+    rescue StandardError
+      # A failed transfer may have left the device in any state.
+      release_graph
+      raise
+    ensure
+      @busy[slot] = false if slot && graphs && @lifetime.equal?(graphs)
+    end
+
+    # Whether slot's conversation has a current copy in the store.
+    def synced?(slot)
+      shadow = shadow(slot)
+      !!(shadow&.target && @dirty[slot].nil? && shadow.key == slot_key(slot) &&
+         shadow.tokens.size == slot_tokens(slot).size)
+    end
+
+    private def needs_sync?(s)
+      !@busy[s] && !@full[s] && !slot_tokens(s).empty? && !synced?(s)
+    end
+
+    private def shadow(slot)
+      shadow = @shadows[slot]
+      shadow if shadow && @store.shadow?(shadow)
+    end
+
+    private def mark_dirty(slot, position)
+      @dirty[slot] = [@dirty[slot] || position, position].min
+      @full[slot] = false
+    end
+
+    # Out of the store for good, for this cache to park; nil if it was dropped.
+    private def take_shadow(slot)
+      shadow = @shadows[slot]
+      @shadows[slot] = nil
+      shadow if shadow && @store.take_shadow(shadow)
+    end
+
+    # Bring shadow's rows up to the live tokens (rows from dirty on were
+    # rewritten). True if the state it holds still matches them.
+    private def catch_up(shadow, dirty)
+      tokens = @target.tokens
+      keep = [shadow.tokens.size, dirty || shadow.tokens.size].min
+      same = keep == shadow.tokens.size && keep == tokens.size && dirty.nil?
+      if keep < shadow.tokens.size
+        @target.truncate_kv(shadow.kv, keep)
+        shadow.tokens = shadow.tokens.first(keep)
+      end
+      unless same
+        shadow.owned = false
+        shadow.target = shadow.draft = nil
+      end
+      @target.append_kv(keep, tokens.size, shadow.kv) if keep < tokens.size
+      shadow.tokens = tokens.dup
+      same
+    end
+
+    private def sync_live(slot)
+      tokens = @target.tokens
+      shadow = shadow(slot)
+      if shadow && shadow.key != @key
+        @store.drop_shadow(shadow, self)
+        shadow = nil
+      end
+      unless shadow
+        shadow = @shadows[slot] = Shadow.new(@key, [], [], nil, nil, 0, false)
+        @store.add_shadow(shadow, self)
+        @dirty[slot] = nil
+      end
+      dirty = @dirty[slot]
+      if dirty
+        keep = [shadow.tokens.size, dirty].min
+        @target.truncate_kv(shadow.kv, keep)
+        shadow.tokens = shadow.tokens.first(keep)
+        shadow.owned = false
+        shadow.target = shadow.draft = nil
+        shadow.bytes = @target.kv_bytes(keep) + keep*8
+        @dirty[slot] = nil
+      end
+      from = shadow.tokens.size
+      if from < tokens.size
+        upto = [from + SYNC_TOKENS, tokens.size].min
+        extra = @target.kv_bytes(upto) - @target.kv_bytes(from) + (upto-from)*8
+        return @full[slot] = true unless @store.grow_shadow(shadow, extra)
+        @target.append_kv(from, upto, shadow.kv)
+        shadow.tokens.concat(tokens[from...upto])
+      elsif !shadow.target
+        return @full[slot] = true unless @store.grow_shadow(shadow, state_bytes)
+        target, draft = snapshot(owned: true)
+        shadow.draft = draft
+        shadow.target = target
+        shadow.owned = true
+      end
+    end
+    public :sync_step, :synced?
 
     def checkpoint(position)
       kept = @checkpoints.select { |n,_| n % SPACING == 0 }

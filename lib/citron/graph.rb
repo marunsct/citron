@@ -109,6 +109,29 @@ module Citron
       pos
     end
 
+    # Background sync grows a RAM copy (one string per range, as above)
+    # from the rows of from tokens to those of to tokens, or cuts it back.
+    def append_kv(ctx, from, to, kv, pos)
+      @kv_layout.each do |offset,stride,ratio|
+        first, last = (from/ratio)*stride*4, (to/ratio)*stride*4
+        kv[pos] ||= ''.b
+        raise ArgumentError, 'KV copy does not end where it should' unless kv[pos].bytesize == first
+        if last > first
+          kv[pos] << Compute.transfer_kv(ctx,offset*4+first,@kv_scratch.first*4,@kv_scratch.last*4,last-first,nil,nil,false)
+        end
+        pos += 1
+      end
+      pos
+    end
+
+    def truncate_kv(tokens, kv, pos)
+      @kv_layout.each do |_,stride,ratio|
+        kv[pos]&.slice!((tokens/ratio)*stride*4..)
+        pos += 1
+      end
+      pos
+    end
+
     attr_accessor :workspace_bytes
 
     def shader_path(name)

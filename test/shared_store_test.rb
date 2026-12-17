@@ -8,10 +8,11 @@ require_relative '../lib/citron/slot_scheduler'
 class SharedStoreTest < Minitest::Test
   # Device regions hold [tokens, attention rows]; region 0 is live.
   class Target
-    attr_reader :swaps, :seen
+    attr_reader :swaps, :seen, :downloads, :appends, :snapshots
     attr_accessor :sampling
     def initialize(slots)
       @seen = []
+      @downloads, @appends, @snapshots = [], [], 0
       @regions = Array.new(slots) { [[],[]] }
       @swaps = []
     end
@@ -19,8 +20,17 @@ class SharedStoreTest < Minitest::Test
     def position = tokens.size
     def state_bytes = 16
     def kv_bytes(n) = 8*n
-    def snapshot(into: nil) = position
+    def snapshot(into: nil)
+      @snapshots += 1
+      position
+    end
     def slot_tokens(region) = @regions[region][0]
+    def append_kv(from, to, kv)
+      raise 'copy does not end at from' unless kv.size == from
+      @appends << [from, to]
+      kv.concat(@regions[0][1][from...to])
+    end
+    def truncate_kv(kv, n) = kv.slice!(n..)
     def swap_slot(region)
       @swaps << region
       @regions[0], @regions[region] = @regions[region], @regions[0]
@@ -41,15 +51,16 @@ class SharedStoreTest < Minitest::Test
       if stored_tokens
         @regions[0][1] = data.first(n)
       else
+        @downloads << n
         data.concat(@regions[0][1].first(n))
       end
     end
   end
 
-  def with_caches(slots: 2, store: Citron::SessionStore.new)
+  def with_caches(slots: 2, store: Citron::SessionStore.new, sync: false)
     targets = [Target.new(slots), Target.new(slots)]
     queue = targets.dup
-    caches = Array.new(2) { Citron::PromptCache.new(nil,nil,32768,slots:slots,sessions:8,store:store) }
+    caches = Array.new(2) { Citron::PromptCache.new(nil,nil,32768,slots:slots,sessions:8,store:store,sync:sync) }
     open = ->(*, slots:, **, &ready) { ready.call(queue.shift) }
     Citron::Qwen4Verifier.stub(:open, open) do
       caches.each { |c| c.prepare(nil, [0]) } # Bind in a known order: cache i gets target i.
@@ -91,6 +102,82 @@ class SharedStoreTest < Minitest::Test
       assert_equal convo.size-1, warm(b, convo+[7], 'K')
       assert_equal 'K', b.residents.find { |r| r.size == 300 }.key
     end
+  end
+
+  def sync_all(cache)
+    n = 0
+    n += 1 while cache.sync_step
+    n
+  end
+
+  def test_background_copy_makes_a_move_free_for_the_donor
+    with_caches(sync: true) do |(a, b), (ta, _), store|
+      convo = (1..10_000).to_a
+      warm(a, convo, 'K')
+      # As after a request that decoded: no checkpoint at the end.
+      a.instance_variable_get(:@checkpoints).delete(9999)
+      slot = a.residents.find { |r| r.key == 'K' }.slot
+      refute a.synced?(slot)
+      # 9999 tokens in chunks of 4096, then the state.
+      assert_equal 4, sync_all(a)
+      assert a.synced?(slot)
+      assert_equal [[0, 4096], [4096, 8192], [8192, 9999]], ta.appends
+      assert_empty store.entries
+      assert_operator store.shadow_bytes, :>, 0
+      snapshots = ta.snapshots
+      assert a.move_out(slot, 'K', 9999)
+      assert_empty ta.downloads # No KV left the GPU for the move ...
+      assert_equal snapshots, ta.snapshots # ... and no state either.
+      assert_equal 0, store.shadow_bytes
+      assert_equal convo.size-1, warm(b, convo+[7], 'K')
+    end
+  end
+
+  def test_background_copy_catches_up_with_new_and_rewritten_rows
+    with_caches(slots: 1, sync: true) do |(a, b), (ta, _), store|
+      convo = (1..300).to_a
+      warm(a, convo, 'K')
+      sync_all(a)
+      warm(a, convo + (1..100).to_a, 'K') # Appends 101 rows.
+      ta.appends.clear
+      sync_all(a)
+      assert_equal [[299, 399]], ta.appends # The last prompt token is not prefilled.
+      # A different continuation rewinds to position 0 (no checkpoint in
+      # between): the copy starts over and rows are never mixed.
+      warm(a, convo.first(150) + [8]*50, 'K')
+      ta.appends.clear
+      assert_equal 0, warm(a, [9]*20, 'other') # Parks K from its stale copy.
+      assert_empty ta.downloads
+      assert_equal [[0, 199]], ta.appends
+      assert_equal ['K'], store.entries.map(&:key)
+      assert_equal 199, warm(b, convo.first(150) + [8]*50 + [1], 'K')
+    end
+  end
+
+  def test_background_copy_stops_when_the_store_is_full
+    store = Citron::SessionStore.new(ram_mib: 1)
+    with_caches(sync: true, store: store) do |(a, _), (ta, _), _|
+      warm(a, (1..200_000).to_a.map { |i| i % 5000 }, 'K') # 1.6 MB of rows: more than the store.
+      steps = sync_all(a)
+      assert_operator steps, :<, 49
+      refute a.synced?(a.residents.find { |r| r.key == 'K' }.slot)
+      refute a.sync_step # Stays stopped until the slot changes.
+    end
+  end
+
+  def test_slot_scheduler_runs_idle_work_between_requests
+    calls = Queue.new
+    left = 3
+    scheduler = Citron::SlotScheduler.new(1, idle: -> { calls << :idle; (left -= 1).positive? })
+    sleep 0.05 until calls.size >= 3
+    sleep 0.05
+    assert_equal 3, calls.size # Stops once it returns false ...
+    left = 2
+    scheduler.run(nil, ->(_pause, _out) { calls << :request; nil })
+    sleep 0.05 until calls.size >= 6
+    assert_equal %i[idle idle idle request idle idle], Array.new(calls.size) { calls.pop } # ... until a request ran.
+  ensure
+    scheduler&.close
   end
 
   def test_unkeyed_conversation_moves_by_prefix

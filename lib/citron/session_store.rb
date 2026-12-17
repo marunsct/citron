@@ -71,6 +71,12 @@ module Citron
   #
   # Each entry has one owner at a time: #claim removes the entry it returns.
   #
+  # Shadows are copies of conversations that are still resident on a GPU
+  # (background sync, PromptCache#sync_step). Only the cache that made one
+  # uses it, when it parks that conversation; nobody claims it. They count
+  # toward the byte budget but not toward the session count, and are the
+  # first to go when room is needed.
+  #
   # The byte budget is ram_mib, and may grow up to max_mib while the host
   # keeps more than a floor of memory available (MemAvailable); when it
   # does not, the store trims back toward ram_mib, oldest entries first.
@@ -89,6 +95,7 @@ module Citron
       @meminfo = meminfo
       @entries = []
       @members = []
+      @shadows = {}.compare_by_identity
       @lock = Monitor.new
     end
 
@@ -122,6 +129,37 @@ module Citron
 
     def size = @lock.synchronize { @entries.size }
 
+    def shadow_bytes = @lock.synchronize { @shadows.each_key.sum(&:bytes) }
+    def shadow?(shadow) = @lock.synchronize { @shadows.key?(shadow) }
+    def add_shadow(shadow, cache) = @lock.synchronize { @shadows[shadow] = cache }
+
+    # Let shadow hold extra more bytes, if they fit the budget without
+    # dropping anything else. False if they do not or the shadow is gone.
+    def grow_shadow(shadow, extra)
+      @lock.synchronize do
+        return false unless @shadows.key?(shadow)
+        used = @entries.sum(&:bytes) + @shadows.each_key.sum(&:bytes) + checkpoint_bytes
+        return false if used + extra > budget
+        shadow.bytes += extra
+        true
+      end
+    end
+
+    # Remove shadow from the store for its cache to use. False if it was dropped.
+    def take_shadow(shadow) = @lock.synchronize { !!@shadows.delete(shadow) }
+
+    # Drop shadow (or every shadow of cache) and let its strings be reused.
+    def drop_shadow(shadow, cache)
+      @lock.synchronize { discard(shadow, cache) if @shadows.delete(shadow) }
+    end
+
+    def drop_shadows(cache)
+      @lock.synchronize do
+        mine = @shadows.select { |_, owner| owner.equal?(cache) }.keys
+        mine.each { |shadow| drop_shadow(shadow, cache) }
+      end
+    end
+
     # Take the entry of key whose reusable prefix (the block's answer, nil
     # for none) is longest and beats min, out of the store.
     def claim(key, min, layout = nil)
@@ -153,12 +191,14 @@ module Citron
     def add(entry) = @lock.synchronize { @entries << entry }
 
     # Drop the oldest entries until at most count remain and the entries
-    # plus reserved bytes fit the budget.
+    # plus reserved bytes fit the budget. Shadows go first.
     def trim(count, reserved, cache)
       @lock.synchronize do
         limit = budget
         others = checkpoint_bytes(except: cache)
-        while !@entries.empty? && (@entries.size > count || @entries.sum(&:bytes)+reserved+others > limit)
+        held = -> { @entries.sum(&:bytes) + @shadows.each_key.sum(&:bytes) + reserved + others }
+        drop_shadow(@shadows.first.first, cache) while !@shadows.empty? && held.call > limit
+        while !@entries.empty? && (@entries.size > count || held.call > limit)
           discard(@entries.shift, cache)
         end
       end
@@ -175,6 +215,7 @@ module Citron
     def close
       @lock.synchronize do
         discard(@entries.shift, nil) until @entries.empty?
+        @shadows.clear
         @spill&.close
         @spill = nil
       end

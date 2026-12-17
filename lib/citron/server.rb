@@ -139,7 +139,7 @@ module Citron
                    cache_limit: nil,
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
                    queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2,
-                   **sampling_options)
+                   cache_sync: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -165,13 +165,17 @@ module Citron
       cache_ram ||= multi ? DEFAULT_MULTI_GPU_CACHE_MIB : DEFAULT_CACHE_MIB
       cache_limit ||= multi ? [DEFAULT_MULTI_GPU_CACHE_LIMIT_MIB, cache_ram].max : cache_ram
       raise ArgumentError, 'cache-size-max must be at least cache-size' if cache_limit < cache_ram
+      # Background copies make moves cheap for the GPU a conversation leaves.
+      cache_sync = multi if cache_sync.nil?
       @store = SessionStore.new(ram_mib: cache_ram, max_mib: cache_limit, storage: cache_storage)
       @replicas = gpus.each_with_index.map do |gpu, i|
         # --cache-sessions counts per GPU: the store is shared.
         cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:cache_sessions*gpus.size,
-                                store:@store,images:@images,slots:parallel,batched:batch_decode,draft_batch_min:draft_batch_min)
+                                store:@store,images:@images,slots:parallel,batched:batch_decode,draft_batch_min:draft_batch_min,
+                                sync:cache_sync)
+        idle = -> { cache.sync_step } if cache_sync
         # One GPU loads lazily on its first request, as before.
-        Replica.new(i, cache, SlotScheduler.new(parallel, quantum: quantum, name: multi ? "citron-gpu#{gpu}" : 'citron-gpu'),
+        Replica.new(i, cache, SlotScheduler.new(parallel, quantum: quantum, name: multi ? "citron-gpu#{gpu}" : 'citron-gpu', idle: idle),
                     gpu_index: gpu, state: multi ? :loading : :ready)
       end
       @router = Router.new(@replicas)
