@@ -6,7 +6,8 @@
 #   1. on a fresh server (its slot never held anything);
 #   2. after P other conversations, longer than X, took every slot, so X's
 #      slot holds rows of a longer conversation past X's end;
-#   3. again, after P conversations shorter than X took every slot.
+#   3. again, after P conversations shorter than X took every slot;
+#   4. four times after two short conversations decoded together.
 #
 # Every run of X must give the same text as run 1 (greedy, reasoning off).
 # Prints each run's decode rate too: a slot-dependent kernel path shows as
@@ -41,8 +42,8 @@ def notes(seed, n)
   Array.new(n/21) { |i| "Log #{seed}-#{i}: the tide ran #{%w[high low calm rough][(i+seed)%4]} at #{(i*seed)%24}:00.\n" }.join
 end
 
-def chat(port, content, key)
-  body = {messages: [{role: 'user', content: content}], max_tokens: 128, temperature: 0, reasoning_effort: 'off',
+def chat(port, content, key, max_tokens = 128)
+  body = {messages: [{role: 'user', content: content}], max_tokens: max_tokens, temperature: 0, reasoning_effort: 'off',
           cache_prompt: true, prompt_cache_key: key}
   Net::HTTP.start('127.0.0.1', port, read_timeout: 3600) do |http|
     res = http.post('/v1/chat/completions', JSON.generate(body), 'Content-Type' => 'application/json')
@@ -77,6 +78,10 @@ begin
   report.('X again', chat(port, x, 'x2'), ref)
   parallel.times { |i| report.("shorter filler #{i}", chat(port, "#{notes(20+i, 2000)}#{PROMPT}", "short#{i}"), nil) }
   report.('X after shorter fillers', chat(port, x, 'x3'), ref)
+  # As in bench-dual-gpu, where X then took a slow path: two short
+  # conversations decode together (batched rows) for 1024 tokens first.
+  2.times.map { |i| Thread.new { chat(port, "#{notes(30+i, 1000)}#{PROMPT}", "batch#{i}", 1024) } }.each(&:join)
+  4.times { |i| report.("X after batched fillers #{i+1}", chat(port, x, "x#{4+i}"), ref) }
 ensure
   Process.kill('TERM', pid) rescue nil
   Process.wait(pid) rescue nil
