@@ -47,10 +47,16 @@ module Citron
     # whether it moved; on false the other replica prefills it instead.
     def release(slot, key, size)
       started = Profile.clock
-      moved = @slot_scheduler.run(@cache.configuration(nil, nil), ->(_pause, _out) { @cache.move_out(slot, key, size) })
-      warn format('citron %s: %s %d-token conversation for another GPU in %.0f ms', label, moved ? 'parked' : 'kept',
-                  size, Profile.clock-started)
-      moved
+      began = nil
+      moved = @slot_scheduler.run(@cache.configuration(nil, nil), lambda do |_pause, _out|
+        began = Profile.clock
+        @cache.move_out(slot, key, size)
+      end)
+      finished = Profile.clock
+      how = {copied: ', from its background copy', downloaded: ', copied now'}.fetch(moved, '')
+      warn format('citron %s: %s %d-token conversation for another GPU in %.1f ms after waiting %.1f ms for the GPU%s', label,
+                  moved ? 'parked' : 'kept', size, finished-(began || finished), (began || finished)-started, how)
+      !!moved
     rescue StandardError => e
       warn "citron #{label}: could not release a conversation: #{e.message}"
       false

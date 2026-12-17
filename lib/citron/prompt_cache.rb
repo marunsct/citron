@@ -412,13 +412,15 @@ module Citron
       @busy[slot] = true
       graphs = @lifetime
       activate(slot)
+      @copied = false
       return false unless park
       @target.rewind(0, nil)
       @drafter&.rewind(nil)
       self.checkpoints = {}
       @key = nil
       @dirty[slot] = nil
-      true
+      # How the store got it, for the log: rows copied in the background or now.
+      @copied ? :copied : :downloaded
     rescue Cancelled, Stale
       raise
     rescue StandardError
@@ -663,6 +665,7 @@ module Citron
       kv = @file_backed ? SpillFile.open : []
       begin
         current = false
+        @copied = !!shadow
         if shadow
           # Only the rows written since the background copy move now.
           kv = shadow.kv
