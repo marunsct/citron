@@ -20,10 +20,14 @@ shared float squares[8][2][64];
 float readf(uint i) { return uintBitsToFloat(w[i]); }
 float sigmoid(float x) { return 1.0/(1.0+exp(-x)); }
 float silu(float x) { return x*sigmoid(x); }
+const float LOG2E=1.4426950408889634, LN2=0.6931471805599453;
 
 // sum64's QWEN4 tree: pair lanes 32 apart, then halve within 32 lanes.
+// precise: decode's sums feed precise state arithmetic, which glslang marks
+// exact all the way back, so the driver may not reshape them. Unmarked here,
+// it may (Mesa 26.2 does), and the two round differently.
 float tree64(uint r, uint half_index, uint lane) {
-    float x=squares[r][half_index][lane%32]+squares[r][half_index][32+lane%32];
+    precise float x=squares[r][half_index][lane%32]+squares[r][half_index][32+lane%32];
     x+=subgroupShuffleXor(x,16);
     x+=subgroupShuffleXor(x,8);
     x+=subgroupShuffleXor(x,4);
@@ -61,25 +65,29 @@ void main() {
     for(uint r=t/64;r<p.rows;r+=4) {
         // op 33's loop, reading the convolution output back.
         uint i=t%64, q=p.conv+r*channels+g*128, k=q+p.kh*128;
-        float qs=0, ks=0;
-        for(uint c=i;c<128;c+=64) {
-            float x=readf(q+c), y=readf(k+c);
-            qs+=x*x; ks+=y*y;
-        }
+        // qwen4_delta_scalar's pairing, fused explicitly: whether a driver
+        // contracts x*x+y*y into an FMA must not decide the result.
+        float q0=readf(q+i), q1=readf(q+i+64), k0=readf(k+i), k1=readf(k+i+64);
+        precise float qs=fma(q1,q1,q0*q0), ks=fma(k1,k1,k0*k0);
         squares[r][0][i]=qs; squares[r][1][i]=ks;
     }
     barrier();
     uint r=t/32, lane=t%32;
     if(r>=p.rows) return;
-    float qs=tree64(r,0,lane), ks=tree64(r,1,lane);
-    float qscale=inversesqrt(qs+uintBitsToFloat(p.eps))*inversesqrt(128.0);
-    float kscale=inversesqrt(ks+uintBitsToFloat(p.eps));
+    precise float qs=tree64(r,0,lane), ks=tree64(r,1,lane);
+    precise float qscale=inversesqrt(qs+uintBitsToFloat(p.eps))*inversesqrt(128.0);
+    precise float kscale=inversesqrt(ks+uintBitsToFloat(p.eps));
     for(uint h=g;h<p.vh;h+=p.kh) if(lane==0) {
         uint row=r*p.vh+h, dst=p.coefficients+4*row;
         float a=readf(p.alpha+r*2*p.vh+h)+readf(p.dt_bias+h);
+        // Spelled exactly as qwen4_delta_scalar (decode) spells them, and
+        // exact (precise) there too, so both round alike on any driver.
+        precise float softplus=fma(log2(1.0+exp(-abs(a))),LN2,max(a,0.0));
+        precise float decay=exp2((readf(p.ssm_a+h)*LOG2E)*softplus);
         w[dst]=floatBitsToUint(qscale);
         w[dst+1]=floatBitsToUint(kscale);
-        w[dst+2]=floatBitsToUint(exp(readf(p.ssm_a+h)*(max(a,0.0)+log(1.0+exp(-abs(a))))));
-        w[dst+3]=floatBitsToUint(sigmoid(readf(p.beta+r*2*p.vh+h)));
+        w[dst+2]=floatBitsToUint(decay);
+        precise float beta=1.0/(1.0+exp(-readf(p.beta+r*2*p.vh+h)));
+        w[dst+3]=floatBitsToUint(beta);
     }
 }
