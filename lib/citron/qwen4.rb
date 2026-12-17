@@ -742,8 +742,7 @@ module Citron
 
     def write_attention_cache(vec,blocks,dim)
       return super unless dim == 256 && @capacity > meta('attention.indexer.top_k')
-      cache = reserve(@capacity * (blocks/2) * 17)
-      @kv_layout << [cache,(blocks/2)*17,1]
+      cache = kv_buffer(@capacity, (blocks/2)*17)
       record(0,blocks/2,41,vec,cache,@position,blocks)
       cache
     end
@@ -763,8 +762,7 @@ module Citron
       query = alloc(width*heads)
       record(0, heads, 5, q, weight('indexer.q_norm.weight').first, query, width, width,
              meta('rope.dimension_count'), rope_position, @eps, bits(meta('rope.freq_base')))
-      pooled = reserve(blocks*width/2)
-      @kv_layout << [pooled,width/2,pool]
+      pooled = kv_buffer(blocks, width/2, pool)
       ring = state(pool*width)
       record(0, 1, 29, k, ring, pooled, @position, weight('indexer.k_norm.weight').first,
              @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')), 0, view(rope_position,3))

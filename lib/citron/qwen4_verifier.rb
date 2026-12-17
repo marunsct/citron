@@ -58,7 +58,8 @@ module Citron
     def state(words, rows: true)
       live = super(words)
       return live unless rows
-      saved = reserve(8*words)
+      # Batched decode will give each row's sequence its own snapshots.
+      saved = slot_reserve(8*words, transient: true)
       @prefix_states[live] = saved
       @strides[saved] = words
       live
@@ -233,11 +234,11 @@ module Citron
 
     # With penalties the graph always applies the penalty step, and each
     # request sets its strengths through #sampling= (neutral by default).
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, penalties: sampling&.penalties?, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, &work)
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, penalties: sampling&.penalties?, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, slots: 1, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, cached: !!lifetime, prompt_cache_layer: layers-1}
+      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, cached: !!lifetime, prompt_cache_layer: layers-1, slots: slots}
       if ordinary
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
         groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,penalties:penalties)
@@ -326,6 +327,41 @@ module Citron
       @embedding.restore(history || @initial_history)
       @penalty_history = Images.plain(@tokens.last(Sampling::HISTORY)) if @penalty_history
       @pending = @deferred_restore = nil
+    end
+
+    # Host-side half of a resident sequence; its device half sits in one
+    # slot-major region of every group.
+    SlotContext = Struct.new(:tokens, :position, :rope, :history, :penalty_history, :langfix_phase)
+
+    def slots = @active.first.first.slots
+
+    # Exchange the live sequence (region 0, which the recorded commands
+    # address) with the sequence held in region `other`. The device copy
+    # stays in VRAM; host bookkeeping swaps with it.
+    def swap_slot(other)
+      return if other.zero?
+      raise 'pending verification' if @pending
+      raise ArgumentError, "invalid slot #{other}" unless other.between?(1,slots-1)
+      flush_deferred
+      @slot_contexts ||= Array.new(slots) { empty_context }
+      parked = @slot_contexts[other]
+      longer = [@position, parked.position].max
+      @active[0...-1].each { |g,ctx,_| g.swap_slot(ctx,other,longer) }
+      @slot_contexts[other] = live_context
+      load_context(parked)
+    end
+
+    # The token history of the sequence in a device region.
+    def slot_tokens(region)
+      return @tokens if region.zero?
+      @slot_contexts&.[](region)&.tokens || []
+    end
+
+    # Apply a pending commit before anything else reads the live state.
+    def flush_deferred
+      return unless @deferred_restore
+      Compute.check(Compute.run_chain(@chain,@active.size-1,@deferred_restore))
+      @deferred_restore = nil
     end
 
     def active_weight_bytes(gguf: false) = @active.sum { |g,_,_| g.active_weight_bytes(gguf:gguf) }
@@ -424,6 +460,17 @@ module Citron
     end
 
     private
+
+    def empty_context = SlotContext.new(@tokens && [], 0, RotaryPositions.new(@images), @initial_history,
+                                        @penalty_history && [], nil)
+
+    def live_context = SlotContext.new(@tokens, @position, @rope, @embedding.checkpoint, @penalty_history, @langfix_phase)
+
+    def load_context(c)
+      @tokens, @position, @rope, @penalty_history, @langfix_phase = c.tokens, c.position, c.rope, c.penalty_history, c.langfix_phase
+      @embedding.restore(c.history || @initial_history)
+      @pending_prompt_features = false
+    end
 
     def run(mode,head,checkpoint:false)
       Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0))

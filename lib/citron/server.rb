@@ -6,11 +6,12 @@ require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
 require_relative 'scheduler'
+require_relative 'slot_scheduler'
 
 module Citron
   class Server
     class Timings
-      attr_reader :predicted_n
+      attr_reader :predicted_n, :cache_n
       # Called with llama.cpp's prompt_progress fields during prefill.
       attr_accessor :on_progress
 
@@ -90,6 +91,7 @@ module Citron
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
     DEFAULT_QUEUE_DEPTH = 8
+    PROGRESS = Object.new.freeze
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
@@ -106,12 +108,16 @@ module Citron
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
-                   queue_depth: DEFAULT_QUEUE_DEPTH, **sampling_options)
+                   queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
       @model = GGUF.new(path)
-      @capacity = context_size
+      raise ArgumentError, 'parallel must be a positive integer' unless parallel.is_a?(Integer) && parallel.positive?
+      raise ArgumentError, 'quantum must be a positive integer' unless quantum.is_a?(Integer) && quantum.positive?
+      # Like llama-server, the slots split the context between them.
+      @capacity = context_size / parallel
+      @quantum = quantum
       Generation.validate_model(@model, @capacity)
       @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       @draft, @gpu_index = draft, gpu_index
@@ -122,12 +128,16 @@ module Citron
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
       @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
-                               storage:cache_storage,images:@images)
-      @scheduler = Scheduler.new(depth: queue_depth)
+                               storage:cache_storage,images:@images,slots:parallel)
+      # The queue admits requests in order, one per slot; the slot scheduler
+      # then gives the admitted ones turns on the GPU.
+      @scheduler = Scheduler.new(slots: parallel, depth: queue_depth)
+      @slot_scheduler = SlotScheduler.new(parallel)
       @created = Time.now.to_i
     end
 
     def close
+      @slot_scheduler&.close
       @cache.close
       @images&.close
       Vocab.close(@vocab)
@@ -277,12 +287,21 @@ module Citron
       socket = req.instance_variable_get(:@socket) if req.instance_variable_defined?(:@socket)
       generate = proc do |on_position = nil, &emit|
         ticket.run(cancelled: -> { Server.disconnected?(socket) }, on_position: on_position) do
-          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
-          stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
-          warn format("citron %s: queued %.0f ms; prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
-                      base[:id], ticket.wait_ms, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
-                      stats[:predicted_n], stats[:predicted_per_second])
-          [reason, usage, stats]
+          # Prefill progress is written by the requesting thread, like tokens.
+          report = timings.on_progress
+          # Timings are read where they change, on the GPU thread.
+          deliver = ->(field, value, now) { field.equal?(PROGRESS) ? report.call(value) : emit.call(field, value, now) }
+          work = lambda do |pause, out|
+            timings.on_progress = report && ->(fields) { out.call(PROGRESS, fields) }
+            reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key,
+                                           pause) { |field,value| out.call(field,value,timings.to_h) }
+            stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
+            warn format("citron %s: queued %.0f ms; prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
+                        base[:id], ticket.wait_ms, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
+                        stats[:predicted_n], stats[:predicted_per_second])
+            [reason, usage, stats]
+          end
+          @slot_scheduler.run(@cache.configuration(sampling, ids), work, prepare: -> { @cache.prepare(sampling, ids) }, &deliver)
         end
       end
       begin
@@ -329,7 +348,7 @@ module Citron
             socket.write(": queued #{ahead}\n\n")
           end
         end
-        reason, usage, stats = generate.call(on_position) { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
+        reason, usage, stats = generate.call(on_position) { |field,value,now| chunk.call(field, value, nil, live_timings && now) }
         chunk.call(nil,nil,reason,stats)
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
         socket.write("data: [DONE]\n\n")
@@ -368,14 +387,15 @@ module Citron
       ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
+    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil)
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
       reason = catch(:stop) do
-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings) do |id|
+        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
+                        pause: pause, quantum: @quantum) do |id|
           timings.record_token
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub
@@ -411,7 +431,7 @@ module Citron
           'stop'
         end
       end
-      [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: @cache.cached_tokens},
+      [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: timings.cache_n},
                 completion_tokens: timings.predicted_n, total_tokens: ids.size + timings.predicted_n}]
     end
   end

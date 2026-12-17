@@ -15,6 +15,8 @@ class ServerQueueTest < Minitest::Test
       @release = Queue.new
     end
     def release(n = 1) = n.times { @release << :go }
+    def configuration(*) = :shared
+    def prepare(*) = nil
     def generate(ids, limit, timings:, key: nil, **)
       timings.start_prompt(ids.size, 0)
       @started << key
@@ -28,7 +30,7 @@ class ServerQueueTest < Minitest::Test
     @stderr, $stderr = $stderr, StringIO.new # Request logs
     @server = Citron::Server.allocate
     {capacity: 128, name: 'test-model', reasoning: 'off', seed: 1, sampling_options: {}, specials: [],
-     scheduler: Citron::Scheduler.new(depth: 2, poll: 0.01)}.each { |k,v| @server.instance_variable_set(:"@#{k}", v) }
+     scheduler: Citron::Scheduler.new(depth: 2, poll: 0.01), slot_scheduler: Citron::SlotScheduler.new(1), quantum: 32}.each { |k,v| @server.instance_variable_set(:"@#{k}", v) }
     @cache = SlowCache.new
     @server.instance_variable_set(:@cache, @cache)
     @http = WEBrick::HTTPServer.new(BindAddress: '127.0.0.1', Port: 0, AccessLog: [], Logger: WEBrick::Log.new(File::NULL))
@@ -43,6 +45,7 @@ class ServerQueueTest < Minitest::Test
     @cache.release(10)
     @http.shutdown
     @thread.join
+    @server.instance_variable_get(:@slot_scheduler).close
     $stderr = @stderr
     @stubs.zip(@originals).each { |(mod,name,_),m| mod.define_singleton_method(name, m) }
   end

@@ -19,11 +19,19 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@reasoning, 'off')
     @server.instance_variable_set(:@seed, 1)
     @server.instance_variable_set(:@sampling_options, {})
+    @server.instance_variable_set(:@slot_scheduler, Citron::SlotScheduler.new(1))
+    @server.instance_variable_set(:@quantum, 32)
     @server.instance_variable_set(:@scheduler, Citron::Scheduler.new)
     @server.instance_variable_set(:@specials, [])
     @cache = Struct.new(:cached_tokens).new(0)
     @cache.define_singleton_method(:generate) { }
+    @cache.define_singleton_method(:configuration) { |*| :default }
+    @cache.define_singleton_method(:prepare) { |*| }
     @server.instance_variable_set(:@cache, @cache)
+  end
+
+  def teardown
+    @server.instance_variable_get(:@slot_scheduler).close
   end
 
   def request(data, path = '/v1/chat/completions', pieces: [])
