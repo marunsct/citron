@@ -6,9 +6,10 @@
 #   alone:   each conversation in turn, made live with swap_slot, with #step;
 #   batched: all N at once with #step_batch, rows in rotated region order.
 # Every row's candidate IDs and logits must match byte for byte. Also prints
-# the median step times.
+# the median step times. With --penalties each conversation has its own
+# presence and repetition penalties, which the batched rows carry.
 #
-#   diagnostics/check-batched-decode [--slots N] [--tokens K] [--context-size N] [--verifier] MODEL.gguf
+#   diagnostics/check-batched-decode [--slots N] [--tokens K] [--context-size N] [--verifier] [--penalties] MODEL.gguf
 require_relative '../lib/citron/qwen4_verifier'
 require 'optparse'
 
@@ -16,12 +17,14 @@ slots = 4
 tokens = 32
 capacity = 32_768
 ordinary = true
+penalties = false
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options] MODEL.gguf"
   opts.on('--slots N', Integer, 'Conversations and resident slots, 2-8 (default 4)') { |n| slots = n }
   opts.on('--tokens K', Integer, 'Greedy tokens per conversation (default 32)') { |n| tokens = n }
   opts.on('--context-size N', Integer, 'Context capacity per slot (default 32768)') { |n| capacity = n }
   opts.on('--verifier', 'Use the DFlash2 verifier groups instead of the ordinary ones') { ordinary = false }
+  opts.on('--penalties', 'Give each conversation its own presence and repetition penalties') { penalties = true }
 end
 parser.parse!
 abort parser.to_s unless ARGV.size == 1 && slots.between?(2,8) && tokens.positive?
@@ -48,7 +51,14 @@ median = ->(xs) { xs.sort[xs.size/2] }
 greedy = ->(row) { row.unpack1('L<') }
 batch = Citron::Qwen4.prefill_batch(prompts.map(&:size).max,model:model,capacity:capacity,verifier:!ordinary)
 batch = [batch,8].max
-open = ->(&work) { Citron::Qwen4Verifier.open(model,capacity,batch:batch,slots:slots,batched:true,ordinary:ordinary,&work) }
+open = lambda do |&work|
+  Citron::Qwen4Verifier.open(model,capacity,batch:batch,slots:slots,batched:true,ordinary:ordinary,
+                             candidates:penalties ? Citron::Sampling::MAX_TOP_K : 20,penalties:penalties,&work)
+end
+# Conversation i: presence 0.5*i, repetition 1.1 for odd i (0: none).
+samplings = Array.new(slots) do |i|
+  Citron::Sampling.new(temperature: 0, presence_penalty: 0.5*i, repetition_penalty: i.odd? ? 1.1 : 1.0) if penalties
+end
 
 # Region i holds conversation i, all but its last token prefilled.
 prepare = lambda do |v|
@@ -66,6 +76,7 @@ open.call do |v|
   prepare.call(v)
   slots.times do |i|
     v.swap_slot(i)
+    v.sampling = samplings[i]
     id = prompts[i].last
     alone << Array.new(tokens) do
       start = clock.call
@@ -86,7 +97,7 @@ open.call do |v|
   ids = prompts.map(&:last)
   tokens.times do
     start = clock.call
-    rows = v.step_batch(order.map { |r| [r,ids[r]] })
+    rows = v.step_batch(order.map { |r| [r,ids[r],samplings[r]] })
     batched_ms << 1000*(clock.call-start)
     order.each_with_index do |r,j|
       batched[r] << rows[j]

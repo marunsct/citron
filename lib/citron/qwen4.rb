@@ -92,6 +92,20 @@ module Citron
       history
     end
 
+    # One decode row for each of several sequences: every row extends its
+    # own history and carries its own [presence, repetition] strengths.
+    # Returns the extended histories.
+    def write_penalty_rows(arena, histories, ids, settings)
+      rows = histories.zip(ids,settings).map do |history,id,(presence,repetition)|
+        history = (history + [id]).last(Sampling::HISTORY)
+        unique = history.uniq
+        [history, unique.fill(0xffffffff, unique.size...Sampling::HISTORY).pack('L<*') + [repetition, presence].pack('e2')]
+      end
+      data = rows.map(&:last).join
+      arena[@penalty_input*4,data.bytesize] = data
+      rows.map(&:first)
+    end
+
     def write_langfix_phase(arena, phase, ids)
       rows = ids.map { |id| phase.consume(id) ? 1 : 0 }.pack('L<*')
       arena[@reasoning_input*4,rows.bytesize] = rows

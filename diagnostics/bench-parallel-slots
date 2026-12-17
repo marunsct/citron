@@ -9,7 +9,11 @@
 #   2. switch: two keyed conversations alternate turns. With one slot each
 #      turn parks the other conversation in host RAM and restores its own;
 #      with two, both stay on the GPU. Reports cached tokens and latency.
-#   3. concurrent decode: N requests at once. Reports aggregate tokens/s.
+#   3. concurrent decode: N requests at once. Reports aggregate tokens/s
+#      and a digest of the greedy outputs, which must not depend on whether
+#      decode steps were batched (compare --batch-decode with
+#      --no-batch-decode on fresh servers).
+require 'digest'
 require 'json'
 require 'net/http'
 require 'optparse'
@@ -19,6 +23,7 @@ long_tokens = 32_000
 shorts = 3
 concurrent = 4
 decode = 128
+decode_only = false
 OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options]"
   opts.on('--url URL', "Server (default #{url})") { |v| url = v }
@@ -26,6 +31,7 @@ OptionParser.new do |opts|
   opts.on('--shorts N', Integer, "Short requests behind the long one (default #{shorts})") { |v| shorts = v }
   opts.on('--concurrent N', Integer, "Concurrent decode requests (default #{concurrent})") { |v| concurrent = v }
   opts.on('--decode N', Integer, "Tokens per decode request (default #{decode})") { |v| decode = v }
+  opts.on('--decode-only', 'Run only the concurrent decode section') { decode_only = true }
 end.parse!
 
 URI_BASE = URI(url)
@@ -43,6 +49,7 @@ def chat(content, max_tokens:, key: nil, salt: rand(1 << 30))
   start = CLOCK.call
   first = nil
   pieces = 0
+  text = +''
   usage = timings = nil
   Net::HTTP.start(URI_BASE.host, URI_BASE.port, read_timeout: 3600) do |http|
     http.request(request) do |res|
@@ -56,6 +63,7 @@ def chat(content, max_tokens:, key: nil, salt: rand(1 << 30))
           if delta['content'] || delta['reasoning_content']
             first ||= CLOCK.call
             pieces += 1
+            text << delta['content'].to_s << delta['reasoning_content'].to_s
           end
           usage = event['usage'] if event['usage']
           timings = event['timings'] if event['timings']
@@ -63,7 +71,7 @@ def chat(content, max_tokens:, key: nil, salt: rand(1 << 30))
       end
     end
   end
-  {ttft: (first || CLOCK.call) - start, total: CLOCK.call - start, pieces: pieces, usage: usage, timings: timings}
+  {ttft: (first || CLOCK.call) - start, total: CLOCK.call - start, pieces: pieces, usage: usage, timings: timings, text: text}
 end
 
 def long_text(tokens)
@@ -75,6 +83,7 @@ props = JSON.parse(Net::HTTP.get(URI_BASE + '/props'))
 puts "server: #{props['model_alias']}, total_slots #{props['total_slots']}, n_ctx per slot #{props.dig('default_generation_settings','n_ctx')}"
 puts
 
+unless decode_only
 puts '## long+short'
 puts '| request | prompt tokens | time to first token (s) | total (s) |'
 puts '| --- | ---: | ---: | ---: |'
@@ -100,11 +109,17 @@ history = {'A' => long_text(long_tokens/2), 'B' => long_text(long_tokens/2).reve
 end
 puts
 
+end
+
 puts '## concurrent decode'
 start = CLOCK.call
-results = Array.new(concurrent) { Thread.new { chat('Count slowly from one upward, one number per line.', max_tokens: decode) } }.map(&:value)
+results = Array.new(concurrent) do |i|
+  Thread.new { chat("Request #{i}. Count slowly from one upward, one number per line.", max_tokens: decode, salt: i) }
+end.map(&:value)
 wall = CLOCK.call - start
 tokens = results.sum { |r| r.dig(:usage,'completion_tokens').to_i }
 puts "| requests | completion tokens | wall (s) | aggregate tok/s | slowest request (s) |"
 puts '| ---: | ---: | ---: | ---: | ---: |'
 puts format('| %d | %d | %.2f | %.2f | %.2f |', concurrent, tokens, wall, tokens / wall, results.map { |r| r[:total] }.max)
+puts
+puts "output digests: #{results.map { |r| Digest::SHA256.hexdigest(r[:text])[0,12] }.join(' ')}"

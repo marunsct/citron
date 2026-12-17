@@ -398,20 +398,23 @@ module Citron
     def batch_widths = @active.map { |g,_,_| g.batch_widths }.reduce(:&)
 
     # One decode step for each of 2-8 resident sequences at once. rows:
-    # [[region, id], ...] with distinct device regions (0 is the live
-    # sequence). Every weight is read once for all rows. Returns each row's
-    # candidates, as #step does for the live sequence alone.
+    # [[region, id], ...] or [[region, id, sampling], ...] with distinct
+    # device regions (0 is the live sequence). A row's sampling sets its
+    # penalty strengths (default: those of #sampling=). Every weight is read
+    # once for all rows. Returns each row's candidates, as #step does for the
+    # live sequence alone.
     def step_batch(rows)
       raise 'pending verification' if @pending
-      regions, ids = rows.transpose
+      regions, ids, samplings = rows.map { |r,id,s| [r,id,s] }.transpose
       raise ArgumentError, "no batch schedule for #{rows.size} rows" unless batch_widths.include?(rows.size)
       raise ArgumentError, 'batch rows need distinct regions' unless regions.uniq.size == regions.size
       raise ArgumentError, 'invalid region' unless regions.all? { |r| r.between?(0,slots-1) }
-      # Penalties, the language phase and images still use one history per graph.
-      raise ArgumentError, 'batched decode does not support penalties, langfix or images yet' if @penalty_history || @langfix_phase || ids.any?(&:negative?)
+      raise ArgumentError, 'batched decode takes token ids, not image tokens' if ids.any?(&:negative?)
       flush_deferred
       @slot_contexts ||= Array.new(slots) { empty_context }
       contexts = regions.map { |r| r.zero? ? live_context : @slot_contexts[r] }
+      # The language phase still has one state per graph.
+      raise ArgumentError, 'batched decode does not support langfix yet' if contexts.any?(&:langfix_phase)
       raise RangeError, 'input exceeds context' if contexts.any? { |c| c.position >= @capacity }
       unless @batch_regions == regions
         @active.each { |g,_,arena| g.write_batch_rows(arena,regions) }
@@ -423,13 +426,20 @@ module Citron
       @active.each { |g,_,arena| arena[g.position*4,positions.bytesize] = positions }
       contexts.each { |c| raise 'rotary positions out of step' unless c.rope.size == c.position }
       Qwen4Embedding.write_rope(@active,contexts.zip(ids).map { |c,id| c.rope.append([id]) }.join)
+      if @penalty_history
+        settings = samplings.map { |s| s ? [s.presence_penalty, s.repetition_penalty] : @penalty_settings }
+        graph,_,arena = @active.last
+        penalties = graph.write_penalty_rows(arena,contexts.map(&:penalty_history),ids,settings)
+      end
       run(Qwen4PromptGraph::BATCH_MODES.fetch(rows.size),true)
       contexts.each_with_index do |c,i|
         c.tokens&.push(ids[i])
         c.position += 1
         c.history = histories[i]
+        c.penalty_history = penalties[i] if penalties
         if regions[i].zero?
           @position = c.position
+          @penalty_history = c.penalty_history
           @embedding.restore(c.history)
         end
       end

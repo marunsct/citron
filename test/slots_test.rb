@@ -179,6 +179,102 @@ class SlotsTest < Minitest::Test
     scheduler&.close
   end
 
+  # A target whose next token depends on the whole sequence in a region, so
+  # that a step applied to the wrong region shows up in the output.
+  class BatchTarget < Target
+    attr_reader :batches
+    def initialize(slots)
+      super
+      @batches = []
+    end
+    def self.next_token(tokens) = tokens.each_with_index.sum { |t,i| t*(i+1) } % 97 + 1
+    def row(tokens) = [BatchTarget.next_token(tokens), 1.0, 0, 0.0].pack('L<eL<e')
+    def batch_widths = (2..8).to_a
+    def step(id)
+      tokens << id
+      row(tokens)
+    end
+    def step_batch(rows)
+      raise 'distinct regions' unless rows.map(&:first).uniq.size == rows.size
+      @batches << rows.map { |r,_,s| [r,s] }
+      rows.map do |region,id,_|
+        @regions[region][0] << id
+        row(@regions[region][0])
+      end
+    end
+  end
+
+  def test_decoding_requests_share_batched_steps_and_keep_their_own_sequences
+    slots = 3
+    cache = Citron::PromptCache.new(nil,nil,32768,slots:slots)
+    target = BatchTarget.new(slots)
+    open = ->(*, slots:, batched:, **, &ready) { assert batched; ready.call(target) }
+    scheduler = Citron::SlotScheduler.new(slots, quantum: 4)
+    prompts = Array.new(slots) { |i| Array.new(5+i) { |j| 10*i+j+1 } }
+    samplings = Array.new(slots) { |i| Citron::Sampling.new(temperature: 0, presence_penalty: i) }
+    limit = 12
+    outputs = Citron::Qwen4Verifier.stub(:open, open) do
+      Citron::Vocab.stub(:eog?, ->(_,_) { false }) do
+        prompts.each_with_index.map do |ids,i|
+          Thread.new do
+            out = []
+            work = ->(pause, emit) { cache.generate(ids,limit,sampling:samplings[i],seed:1,reuse:true,key:"c#{i}",pause:pause) { |id| emit.call(id) } }
+            scheduler.run(:shared, work, prepare: -> { cache.prepare(samplings[i],ids) }) { |id| out << id }
+            out
+          end
+        end.map(&:value)
+      end
+    end
+    prompts.each_with_index do |ids,i|
+      sequence = ids.dup
+      expected = Array.new(limit) { sequence << BatchTarget.next_token(sequence); sequence.last }
+      assert_equal expected, outputs[i], "conversation #{i}"
+    end
+    refute_empty target.batches
+    assert_includes target.batches.map(&:size), slots
+    # Every row carries its own request's sampling, matched through the slot's region.
+    target.batches.flatten(1).each { |_,s| assert_includes samplings, s }
+    refute cache.pending?
+  ensure
+    scheduler&.close
+    cache&.close
+  end
+
+  def test_scheduler_runs_one_step_for_all_waiting_requests_and_keeps_turns_fair
+    scheduler = Citron::SlotScheduler.new(3, quantum: 4)
+    step = Class.new do
+      attr_reader :calls, :pending
+      def initialize = (@calls, @pending = [], [])
+      def call = (sleep 0.01; @calls << @pending.sort; @pending = [])
+    end.new
+    log = Queue.new
+    stepper = lambda do |name|
+      lambda do |pause,_|
+        10.times { |i| step.pending << name; pause.call(step); log << [name,i] }
+      end
+    end
+    turner = lambda do |pause,_|
+      6.times { |i| log << [:turn,i]; pause.call }
+    end
+    threads = [stepper.call('a'), stepper.call('b'), turner].map do |work|
+      Thread.new { scheduler.run(:same, work) { } }.tap { sleep 0.02 }
+    end
+    threads.each(&:join)
+    # b starts within a quantum of arriving; from then on each step serves both.
+    calls = step.calls
+    joint = calls.index(%w[a b])
+    assert joint && joint <= 5, calls.inspect
+    assert_equal [%w[a b]], calls[joint..calls.rindex(%w[a b])].uniq, calls.inspect
+    assert_equal 20, step.calls.sum(&:size)
+    # The turn-taking request gets a turn after every quantum of steps.
+    order = Array.new(log.size) { log.pop }
+    turns = order.each_index.select { |i| order[i].first == :turn }
+    gaps = turns.each_cons(2).map { |x,y| order[x+1...y].count { |n,_| n == 'a' } }
+    assert gaps.all? { |g| g <= 4 }, "steps between turns: #{gaps.inspect}"
+  ensure
+    scheduler&.close
+  end
+
   def test_client_disconnect_cancels_at_the_next_pause
     scheduler = Citron::SlotScheduler.new(1)
     reached = Queue.new

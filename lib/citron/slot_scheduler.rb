@@ -9,13 +9,22 @@ module Citron
   # Requests are admitted in arrival order while a slot is free. A request
   # whose sampling configuration needs differently recorded graphs waits
   # until the running ones finish; later arrivals queue behind it.
+  #
+  # A request may also pause with a step: an object whose #call runs the
+  # work that every request paused with it is waiting for (one batched
+  # decode step for all of them). When such a request comes up, the step
+  # runs once and every request waiting on it resumes in turn. They keep
+  # the GPU for quantum steps in a row; then the other requests get a turn.
   class SlotScheduler
     Cancelled = PromptCache::Cancelled
-    Job = Struct.new(:work, :configuration, :events, :fiber, :cancelled, :prepare)
+    Job = Struct.new(:work, :configuration, :events, :fiber, :cancelled, :prepare, :step)
 
-    def initialize(slots)
+    def initialize(slots, quantum: 32)
       raise ArgumentError, 'slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
+      raise ArgumentError, 'quantum must be a positive integer' unless quantum.is_a?(Integer) && quantum.positive?
       @slots = slots
+      @quantum = quantum
+      @rounds = 0
       @mutex = Mutex.new
       @ready = ConditionVariable.new
       @waiting = []
@@ -31,7 +40,8 @@ module Citron
     def processing = @mutex.synchronize { @active.size }
     def queued = @mutex.synchronize { @waiting.size }
 
-    # Run work.call(pause, out) on the GPU thread. Every out.call(*args) is
+    # Run work.call(pause, out) on the GPU thread. pause.call gives up the
+    # GPU; pause.call(step) waits for step.call (see above). Every out.call(*args) is
     # delivered to the block on the calling thread, so a slow client never
     # stalls the GPU. If the block raises (the client went away), the request
     # is cancelled at its next pause point (or when it finishes) and the
@@ -82,6 +92,10 @@ module Citron
 
     def serve
       while (job = next_job)
+        if job.step
+          run_step(job)
+          next
+        end
         unless job.fiber
           begin
             job.prepare&.call
@@ -91,17 +105,48 @@ module Citron
           end
           job.fiber = start(job)
         end
-        started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) if PromptCache::TRACE
-        result = job.fiber.resume
-        if PromptCache::TRACE
-          warn format('citron turn %x: %.1f ms, %d waiting', job.object_id, Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)-started, queued)
-        end
-        if job.fiber.alive?
-          @mutex.synchronize { @active << job }
-        else
-          job.events << result
-        end
+        resume(job)
       end
+    end
+
+    # Resume a request for one turn, then queue it again (at the front when
+    # it waits for a step that shares the GPU) or report how it ended.
+    def resume(job, front: false)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) if PromptCache::TRACE
+      result = job.fiber.resume
+      if PromptCache::TRACE
+        warn format('citron turn %x: %.1f ms, %d waiting', job.object_id, Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)-started, queued)
+      end
+      if job.fiber.alive?
+        job.step = result
+        @mutex.synchronize { front && job.step ? @active.unshift(job) : @active << job }
+      else
+        job.events << result
+      end
+    end
+
+    # Run job's step once for every request that waits on it, then resume
+    # each of them. They stay ahead of the other requests for quantum
+    # rounds; the rounds count only while another request is waiting.
+    def run_step(job)
+      step = job.step
+      group = @mutex.synchronize do
+        others = @active.select { |other| other.step.equal?(step) }
+        @active -= others
+        [job, *others]
+      end
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) if PromptCache::TRACE
+      step.call
+      if PromptCache::TRACE
+        warn format('citron step: %d rows, %.1f ms', group.size, Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)-started)
+      end
+      group.each { |member| member.step = nil }
+      others = @mutex.synchronize { !@active.empty? || (!@waiting.empty? && @active.size + group.size < @slots) }
+      @rounds = others ? @rounds + 1 : 0
+      front = @rounds < @quantum
+      @rounds = 0 unless front
+      # Resume in reverse so that unshift keeps the group's order.
+      group.reverse_each { |member| resume(member, front: front) }
     end
 
     # Take the next request in turn, admitting waiting ones into free slots.
@@ -135,9 +180,9 @@ module Citron
         # Output never raises: a request stops only at a pause point, where
         # its slot's device state is whole.
         out = ->(*args) { job.events << [:emit, args] unless job.cancelled }
-        pause = lambda do
+        pause = lambda do |step = nil|
           raise Cancelled, 'request cancelled' if job.cancelled
-          Fiber.yield
+          Fiber.yield(step)
           raise Cancelled, 'request cancelled' if job.cancelled
         end
         [:done, job.work.call(pause, out)]
