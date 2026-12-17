@@ -104,22 +104,25 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  def test_cached_wide_tails_cover_aligned_remainders_without_changing_short_schedules
+  def test_cached_wide_tails_cover_aligned_remainders_and_short_tails_do_not_depend_on_the_first_prompt
     graph = Citron::Qwen4PromptGraph
     [16,511,1024,4095].each do |first|
       modes = graph.tail_modes(4096,first,cached:true)
       widths, slots = modes.transpose
       assert_equal widths.uniq.sort.reverse, widths
       assert_equal slots.uniq, slots
-      short = graph.tail_modes(4096,first).select { |w,_| w < 128 }
-      assert_equal short, modes.select { |w,_| w < 128 }
+      assert_equal [[32,14],[16,21],[8,38],[4,39]], modes.select { |w,_| w < 128 }
       (0...4096).step(128) do |n|
         assert_equal 0, widths.take_while { |w| w >= 128 }.reduce(n) { |left,w| left % w }
       end
       assert_empty [2048,1024,512,256,128] - widths
     end
     refute_includes graph.tail_modes(4096,511).map(&:first), 2048
-    assert_equal graph.tail_modes(512,511), graph.tail_modes(512,511,cached:true)
+    # One-shot generation keeps the remainder of its known prompt.
+    assert_equal [[384,20],[32,14],[31,21]], graph.tail_modes(512,511)
+    assert_equal [[384,20],[32,14],[16,21],[8,38],[4,39]], graph.tail_modes(512,511,cached:true)
+    # Every mode fits the native extra command slots (2..39).
+    assert graph.tail_modes(4096,4095,cached:true).all? { |_,mode| mode.between?(2,39) }
   end
 
   def with_cache(sessions: 4, ram_mib: 8192)
