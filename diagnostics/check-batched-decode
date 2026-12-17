@@ -13,8 +13,14 @@
 # applies LangFix: even conversations are answering (corrected) and odd ones
 # are inside reasoning (uncorrected), so a row that read another row's
 # phase shows up as a difference.
+# With --bystander N (needs --slots 4 or more) it also checks a
+# conversation that arrives after batched steps it took no part in: the
+# other slots decode batched, then a new N-token conversation is prefilled
+# and decoded alone in the slot left empty (once the live region, once a
+# parked one). Its rows and step time must match the same conversation
+# decoded on fresh graphs that never ran a batched step.
 #
-#   diagnostics/check-batched-decode [--slots N] [--tokens K] [--context-size N] [--verifier] [--penalties] [--langfix] [--draft FILE] MODEL.gguf
+#   diagnostics/check-batched-decode [--bystander N] [--slots N] [--tokens K] [--context-size N] [--verifier] [--penalties] [--langfix] [--draft FILE] MODEL.gguf
 require_relative '../lib/citron/qwen4_verifier'
 require_relative '../lib/citron/draft_graph'
 require 'optparse'
@@ -26,6 +32,7 @@ ordinary = true
 penalties = false
 draft = nil
 langfix = false
+bystander = nil
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options] MODEL.gguf"
   opts.on('--slots N', Integer, 'Conversations and resident slots, 2-8 (default 4)') { |n| slots = n }
@@ -34,6 +41,7 @@ parser = OptionParser.new do |opts|
   opts.on('--verifier', 'Use the DFlash2 verifier groups instead of the ordinary ones') { ordinary = false }
   opts.on('--penalties', 'Give each conversation its own presence and repetition penalties') { penalties = true }
   opts.on('--langfix', 'Apply LangFix in the head; odd conversations stay in reasoning') { langfix = true }
+  opts.on('--bystander N', Integer, 'Also decode a new N-token conversation alone after batched steps in the other slots') { |n| bystander = n }
   opts.on('--draft FILE', 'Tap the verifier groups for this DFlash2 drafter and compare features (implies --verifier)') do |file|
     draft = file
     ordinary = false
@@ -54,15 +62,17 @@ prompts = begin
     (head + base.drop(97*i)).first(300 + 37*[i-1,0].max)
   end
 ensure
+  late = (Citron::Vocab.tokens(vocab,"A late conversation.\n") + base*(bystander/base.size+1)).first(bystander) if bystander
   Citron::Vocab.close(vocab)
 end
+abort '--bystander needs --slots 4 or more and a length that fits the context' if bystander && (slots < 4 || !bystander.between?(2,capacity-tokens-1))
 lengths = Array.new(slots) { |i| 300 + 37*[i-1,0].max }
 raise 'example prompt too short' unless prompts.map(&:size) == lengths
 
 clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
 median = ->(xs) { xs.sort[xs.size/2] }
 greedy = ->(row) { row.unpack1('L<') }
-batch = Citron::Qwen4.prefill_batch(prompts.map(&:size).max,model:model,capacity:capacity,verifier:!ordinary)
+batch = Citron::Qwen4.prefill_batch([*prompts.map(&:size),bystander.to_i].max,model:model,capacity:capacity,verifier:!ordinary)
 batch = [batch,8].max
 taps = draft ? Citron::DraftGraph.new(draft,8,target:model).taps : []
 open = lambda do |&work|
@@ -150,6 +160,82 @@ slots.times do |i|
     puts "conversation #{i}: drafter features first differ at step #{step}"
   else
     puts "conversation #{i}: drafter features match at all #{tokens} steps"
+  end
+end
+if bystander
+  # Graphs as the server binds them: cached schedules with fixed tails,
+  # state transfers, penalties recorded, batch chosen from the capacity.
+  plain = Citron::Sampling.new(temperature: 0)
+  open_server = lambda do |&work|
+    lifetime = Citron::Compute::Lifetime.new
+    begin
+      Citron::Qwen4Verifier.open(model,capacity,candidates:Citron::Sampling::MAX_TOP_K,penalties:true,ordinary:true,device_features:true,
+                                 batch:Citron::Qwen4.prefill_batch(capacity,model:model,capacity:capacity),
+                                 lifetime:lifetime,slots:slots,batched:true) do |v|
+        v.sampling = plain
+        work.call(v)
+      end
+    ensure
+      lifetime.close
+    end
+  end
+  decode_late = lambda do |v|
+    v.prefill(late[0...-1])
+    id = late.last
+    ms = []
+    rows = Array.new(tokens) do
+      start = clock.call
+      row = v.step(id)
+      ms << 1000*(clock.call-start)
+      id = greedy.call(row)
+      row
+    end
+    [rows,median.call(ms)]
+  end
+  reference = reference_ms = nil
+  open_server.call { |v| reference, reference_ms = decode_late.call(v) }
+  puts format('late conversation (%d tokens) on fresh graphs: %.3f ms/step', bystander, reference_ms)
+  # Each case: [label, regions of the batch rows in row order, steps to take
+  # between the batched steps and the late conversation].
+  #   swap: bring the untouched region 3 live (conversation 0 moves there)
+  #   zero: clear the live state as the server does for a new conversation
+  #   identity: one more batched step whose row 0 is region 0, then zero
+  cases = [['rows 1,2,3; late in region 0', [1,2,3], [:zero]],
+           ['rows 1,2,3; then a step with rows 0,1,2', [1,2,3], [:identity]],
+           ['rows 1,2; late in region 0', [1,2], [:zero]],
+           ['rows 2,1,3; late in region 0', [2,1,3], [:zero]],
+           ['rows 0,1,2; swap', [0,1,2], [:swap]],
+           ['rows 1,0,2; swap', [1,0,2], [:swap]],
+           ['rows 1,0,2; swap; then a step with rows 0,1,2', [1,0,2], [:swap,:identity]]]
+  cases.each do |label,regions,after|
+    rows = ms = nil
+    open_server.call do |v|
+      # Conversation i goes to region i; regions outside the batch stay empty.
+      regions.sort.reverse_each do |i|
+        v.prefill(prompts[i][0...-1])
+        v.swap_slot(i) if i.positive?
+      end
+      ids = prompts.map(&:last)
+      step = lambda do |order|
+        out = v.step_batch(order.map { |r| [r,ids[r],plain] })
+        order.each_with_index { |r,j| ids[r] = greedy.call(out[j]) }
+      end
+      tokens.times { step.call(regions) }
+      after.each do |action|
+        case action
+        when :swap then v.swap_slot(3)
+        when :zero then v.rewind(0,nil)
+        when :identity
+          step.call([0,1,2])
+          v.rewind(0,nil)
+        end
+      end
+      rows, ms = decode_late.call(v)
+    end
+    first = (0...tokens).find { |t| rows[t] != reference[t] }
+    slow = ms > 1.08*reference_ms
+    failures += 1 if first || slow
+    puts format('%-48s %s; %.3f ms/step%s', label+':', first ? "first difference at step #{first}" : "all #{tokens} rows match", ms, slow ? ' (SLOWER)' : '')
   end
 end
 a, b = median.call(alone_ms), median.call(batched_ms)

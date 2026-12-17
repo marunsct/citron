@@ -828,8 +828,10 @@ module Citron
       cutoff_op = @dispatches[-3]
       score_stride = @strides.fetch(scores)
       row_unit(score_op, @dispatches.last) do |_stride, rows|
-        slots = [slot_table, slot_stride(pooled)] if @batching && rows > 1
-        select_dispatches(score_op[2], cutoff_op[2], scratch, tiles256, score_stride, slots)
+        # Not `slots`: that would assign this method's variable above, which
+        # every later call of this block (decode, tails, verification) sees.
+        table = [slot_table, slot_stride(pooled)] if @batching && rows > 1
+        select_dispatches(score_op[2], cutoff_op[2], scratch, tiles256, score_stride, table)
       end
       [selected,last,budget+pool-1]
     end
