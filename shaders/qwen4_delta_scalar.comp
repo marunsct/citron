@@ -3,8 +3,12 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
+// SLOT_ROWS (qwen4_delta_scalar_rows): batched decode across slots, one row
+// per sequence (gl_WorkGroupID.y). Row strides move the inputs and result,
+// and the slot table (one region per row) moves the state by whole slots.
 layout(push_constant) uniform Params {
-    uint op, input_at, alpha, beta, dt_bias, decay_weight, state, result, unused0, unused1, width, key_heads, eps;
+    uint op, input_at_base, alpha_base, beta_base, dt_bias, decay_weight, state_base, result_base, slots, state_slot,
+         width, key_heads, eps, input_stride, alpha_stride, result_stride;
 } p;
 
 float readf(uint i) { return uintBitsToFloat(w[i]); }
@@ -28,23 +32,31 @@ float inverse_norm(vec4 x) {
     return inversesqrt(s+uintBitsToFloat(p.eps));
 }
 void main() {
+#ifdef SLOT_ROWS
+    uint token=gl_WorkGroupID.y;
+    uint input_at=p.input_at_base+token*p.input_stride, result=p.result_base+token*p.result_stride;
+    uint alpha=p.alpha_base+token*p.alpha_stride, beta_at=p.beta_base+token*p.alpha_stride;
+    uint state_at=p.state_base+w[p.slots+token]*p.state_slot;
+#else
+    uint input_at=p.input_at_base, result=p.result_base, alpha=p.alpha_base, beta_at=p.beta_base, state_at=p.state_base;
+#endif
     uint lane=gl_LocalInvocationIndex%32;
     uint row=(gl_GlobalInvocationID.x/32)*4, head=row/128;
-    uint state=p.state+row*128+lane;
+    uint state=state_at+row*128+lane;
     vec4 s0=read_columns(state),s1=read_columns(state+32);
     vec4 s2=read_columns(state+64),s3=read_columns(state+96);
-    uint qi=p.input_at+(head%p.key_heads)*128+lane, ki=qi+p.key_heads*128;
+    uint qi=input_at+(head%p.key_heads)*128+lane, ki=qi+p.key_heads*128;
     vec4 q=vec4(readf(qi),readf(qi+32),readf(qi+64),readf(qi+96));
     vec4 k=vec4(readf(ki),readf(ki+32),readf(ki+64),readf(ki+96));
     precise float qs=inverse_norm(q)*inversesqrt(128.0), ks=inverse_norm(k);
-    float a=readf(p.alpha+head)+readf(p.dt_bias+head);
+    float a=readf(alpha+head)+readf(p.dt_bias+head);
     // Preserve the scalar kernel's FP32 softplus and decay rounding.
     const float LOG2E=1.4426950408889634, LN2=0.6931471805599453;
     // qwen4_delta_input (verification rows) spells these identically.
     precise float softplus=fma(log2(1.0+exp(-abs(a))),LN2,max(a,0.0));
     precise float decay=exp2((readf(p.decay_weight+head)*LOG2E)*softplus);
-    precise float beta=1.0/(1.0+exp(-readf(p.beta+head)));
-    uint vi=p.input_at+256*p.key_heads+row;
+    precise float beta=1.0/(1.0+exp(-readf(beta_at+head)));
+    uint vi=input_at+256*p.key_heads+row;
     vec4 v=vec4(readf(vi),readf(vi+1),readf(vi+2),readf(vi+3));
 
     precise vec4 d0=s0*decay,d1=s1*decay,d2=s2*decay,d3=s3*decay;
@@ -60,6 +72,6 @@ void main() {
         uint dest=state+128*i;
         w[dest]=floatBitsToUint(s0[i]); w[dest+32]=floatBitsToUint(s1[i]);
         w[dest+64]=floatBitsToUint(s2[i]); w[dest+96]=floatBitsToUint(s3[i]);
-        if(lane==0) w[p.result+row+i]=floatBitsToUint(outval[i]);
+        if(lane==0) w[result+row+i]=floatBitsToUint(outval[i]);
     }
 }

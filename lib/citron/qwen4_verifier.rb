@@ -64,13 +64,6 @@ module Citron
 
     def verify_widths = @verify.keys.select { |w| w.between?(2,8) }.sort
 
-    # Generic prompt shaders take one params record per row. Workspace
-    # variants keep their shader name in the key.
-    def generic_row_kernel
-      names = (0...KERNELS.size).map { |k| prompt_shader(k) }
-      ->(kernel) { kernel.is_a?(Integer) && names.include?(@prompt_kernels.key(kernel)&.first) }
-    end
-
     # DFlash2 consumes each tapped attention block's normalized, gated input.
     def mix(x, prefix, **kwargs)
       result = super
@@ -142,7 +135,7 @@ module Citron
     end
 
     def extra_transfer_ranges
-      ranges = []
+      ranges = super
       ranges << [@tap,@emb*@batch] if @tap && !@device_features
       ranges << [@raw_logits,@vocab_size] if @raw_logits
       ranges
@@ -190,6 +183,7 @@ module Citron
       @batch = max_batch
       @prompt_base,@prompt_params,@prompt_dispatches = main
       build_tail_schedules { super }
+      build_batch_schedules { super }
     end
 
     def upload_extra_parameters(arena)
@@ -260,17 +254,24 @@ module Citron
 
     # With penalties the graph always applies the penalty step, and each
     # request sets its strengths through #sampling= (neutral by default).
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, penalties: sampling&.penalties?, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, slots: 1, &work)
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, penalties: sampling&.penalties?, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, slots: 1, batched: false, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
+      # Batched decode across slots (#step_batch) records 2-8 row schedules
+      # in every group, including an eight-row head for ordinary decoding.
+      raise ArgumentError, 'batched decode needs several slots' if batched && slots < 2
+      raise ArgumentError, 'batched decode needs a prefill batch of at least 8' if batched && batch < 8
+      raise ArgumentError, 'batched decode uses the fused row kernels (unset CITRON_SPLIT_FFN)' if batched && split_ffn
       options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, cached: !!lifetime, prompt_cache_layer: layers-1, slots: slots}
+      options[:batch_rows] = true if batched
+      head = {logits:true,langfix:langfix,candidates:candidates,penalties:penalties}
       if ordinary
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
-        groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,penalties:penalties)
+        groups << (batched ? Qwen4VerifierGraph.new(model,[],capacity,batch:8,batch_rows:true,**head) : Qwen4.new(model,[],capacity,**head))
       else
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
-        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,penalties:penalties)
+        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,batch_rows:batched,**head)
       end
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }
@@ -299,6 +300,7 @@ module Citron
       @position = 0
       @rope = RotaryPositions.new
       @penalty_history = [] if penalties
+      @fresh_history = embedding.checkpoint
       self.sampling = sampling
     end
 
@@ -391,6 +393,50 @@ module Citron
     end
 
     def active_weight_bytes(gguf: false) = @active.sum { |g,_,_| g.active_weight_bytes(gguf:gguf) }
+
+    # Widths of #step_batch, empty unless opened with batched: true.
+    def batch_widths = @active.map { |g,_,_| g.batch_widths }.reduce(:&)
+
+    # One decode step for each of 2-8 resident sequences at once. rows:
+    # [[region, id], ...] with distinct device regions (0 is the live
+    # sequence). Every weight is read once for all rows. Returns each row's
+    # candidates, as #step does for the live sequence alone.
+    def step_batch(rows)
+      raise 'pending verification' if @pending
+      regions, ids = rows.transpose
+      raise ArgumentError, "no batch schedule for #{rows.size} rows" unless batch_widths.include?(rows.size)
+      raise ArgumentError, 'batch rows need distinct regions' unless regions.uniq.size == regions.size
+      raise ArgumentError, 'invalid region' unless regions.all? { |r| r.between?(0,slots-1) }
+      # Penalties, the language phase and images still use one history per graph.
+      raise ArgumentError, 'batched decode does not support penalties, langfix or images yet' if @penalty_history || @langfix_phase || ids.any?(&:negative?)
+      flush_deferred
+      @slot_contexts ||= Array.new(slots) { empty_context }
+      contexts = regions.map { |r| r.zero? ? live_context : @slot_contexts[r] }
+      raise RangeError, 'input exceeds context' if contexts.any? { |c| c.position >= @capacity }
+      unless @batch_regions == regions
+        @active.each { |g,_,arena| g.write_batch_rows(arena,regions) }
+        @batch_regions = regions
+      end
+      histories = contexts.map { |c| c.history || @fresh_history }
+      histories = @embedding.write_batch_inputs(@active,ids,histories)
+      positions = contexts.map(&:position).pack('L<*')
+      @active.each { |g,_,arena| arena[g.position*4,positions.bytesize] = positions }
+      contexts.each { |c| raise 'rotary positions out of step' unless c.rope.size == c.position }
+      Qwen4Embedding.write_rope(@active,contexts.zip(ids).map { |c,id| c.rope.append([id]) }.join)
+      run(Qwen4PromptGraph::BATCH_MODES.fetch(rows.size),true)
+      contexts.each_with_index do |c,i|
+        c.tokens&.push(ids[i])
+        c.position += 1
+        c.history = histories[i]
+        if regions[i].zero?
+          @position = c.position
+          @embedding.restore(c.history)
+        end
+      end
+      graph,_,arena = @active.last
+      bytes = @candidates*8
+      rows.size.times.map { |i| arena[graph.output*4+i*bytes,bytes] }
+    end
 
     def prefill(ids)
       raise 'pending verification' if @pending
@@ -487,14 +533,14 @@ module Citron
 
     private
 
-    def empty_context = SlotContext.new(@tokens && [], 0, RotaryPositions.new(@images), @initial_history,
+    def empty_context = SlotContext.new(@tokens && [], 0, RotaryPositions.new(@images), @initial_history || @fresh_history,
                                         @penalty_history && [], nil)
 
     def live_context = SlotContext.new(@tokens, @position, @rope, @embedding.checkpoint, @penalty_history, @langfix_phase)
 
     def load_context(c)
       @tokens, @position, @rope, @penalty_history, @langfix_phase = c.tokens, c.position, c.rope, c.penalty_history, c.langfix_phase
-      @embedding.restore(c.history || @initial_history)
+      @embedding.restore(c.history || @initial_history || @fresh_history)
       @pending_prompt_features = false
     end
 

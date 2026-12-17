@@ -170,7 +170,7 @@ void rope_norm() {
 }
 // Each cache block stores a half scale in one word followed by 32 signed bytes.
 void cache_write() {
-#ifdef PROMPT
+#if defined(PROMPT) && !defined(DISTINCT_ROWS)
     if(token>0 && w[p.c]==w[p.c-1]) return;
 #endif
     uint off=row*32, base=p.b+(w[p.c]*p.d+row)*9;

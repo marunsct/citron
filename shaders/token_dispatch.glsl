@@ -1,4 +1,6 @@
 // Stateful workgroups advance their own convolution or delta state in order.
+// DISTINCT_ROWS: rows belong to different sequences (batched decode across
+// slots), so equal positions on adjacent rows are not a repeated prompt row.
 // Independent operations use one dispatch dimension for prompt positions.
 void main() {
 #ifdef PROMPT
@@ -8,7 +10,7 @@ void main() {
 #ifdef STRIDED
             select_token();
 #endif
-#ifdef CHECK_PROMPT_POSITION
+#if defined(CHECK_PROMPT_POSITION) && !defined(DISTINCT_ROWS)
             if(token>0 && w[p.o]==w[p.o-1]) break;
 #endif
             execute_token();

@@ -17,8 +17,15 @@
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params {
-    uint query,pooled,scores,score_stride,position,keep,scratch,selected,last,tiles;
+    uint query,pooled,scores,score_stride,position,keep,scratch,selected,last,tiles,slots,pooled_slot;
 } p;
+// SLOT_ROWS (qwen4_select*_rows): batched decode across slots, where each
+// row's pooled keys are in its own slot region (slot table entry per row).
+#ifdef SLOT_ROWS
+uint pooled_keys(uint row) { return p.pooled+w[p.slots+row]*p.pooled_slot; }
+#else
+uint pooled_keys(uint row) { return p.pooled; }
+#endif
 
 // Per-row scratch, cleared by STAGE 2 after use (zero at upload).
 const uint HIST=0, CAND_COUNT=256, THRESHOLD=257, TILE_BASE=264;
@@ -61,14 +68,14 @@ void main() {
         q[k][h]=vec2(uintBitsToFloat(w[at]),uintBitsToFloat(w[at+1]));
     }
     barrier();
-    uint scores=p.scores+row*p.score_stride;
+    uint scores=p.scores+row*p.score_stride, pooled=pooled_keys(row);
     uint stride=16*gl_NumWorkGroups.x;
     // Every lane runs the same number of iterations for the shuffles.
     for(uint first=16*gl_WorkGroupID.x;first<n;first+=stride) {
         uint block=first+cluster;
         vec4 s=vec4(0);
         if(block<n) [[unroll]] for(uint k=0;k<4;k++) {
-            vec2 key=unpackHalf2x16(w[p.pooled+block*64+t+16*k]);
+            vec2 key=unpackHalf2x16(w[pooled+block*64+t+16*k]);
             [[unroll]] for(uint h=0;h<4;h++) s[h]+=dot(key,q[k][h]);
         }
         // op30's reduction tree within each 16-lane cluster.

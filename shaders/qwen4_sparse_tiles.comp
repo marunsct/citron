@@ -12,7 +12,7 @@ layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params {
     uint q,k,v,partial,last,dim,kvheads,repeat_heads,splits,selection,
-         q_stride,partial_stride,selection_stride,split;
+         q_stride,partial_stride,selection_stride,split,slots,kv_slot;
 } p;
 #include "qwen4_kv.glsl"
 // Query (prescaled) per channel: heads 0-3 and 4-7. Per step: the softmax
@@ -27,6 +27,13 @@ void main() {
     uint head=kvhead*p.repeat_heads;
     uint q=p.q+token*p.q_stride, partial=p.partial+token*p.partial_stride;
     uint selection=p.selection+token*p.selection_stride, last=w[p.last+token];
+#ifdef SLOT_ROWS
+    // qwen4_sparse_tiles_rows: batched decode across slots, where each row's
+    // K/V are in its own slot region (slot table entry per row).
+    uint kv_shift=w[p.slots+token]*p.kv_slot, kcache=p.k+kv_shift, vcache=p.v+kv_shift;
+#else
+    uint kcache=p.k, vcache=p.v;
+#endif
     uint lane=gl_LocalInvocationID.x;
     uint start=split*p.split;
     if(start>last) return;
@@ -47,14 +54,14 @@ void main() {
         float values[16];
         [[unroll]] for(uint i=0;i<16;i++) {
             uint at=first+i;
-            values[i]=i<count ? cached(p.v,((w[selection+at/4]*4+at%4)*p.kvheads+kvhead)*p.dim+lane) : 0;
+            values[i]=i<count ? cached(vcache,((w[selection+at/4]*4+at%4)*p.kvheads+kvhead)*p.dim+lane) : 0;
         }
         vec4 da=vec4(0),db=vec4(0);
         if(pos<stop) {
             uint base=((w[selection+pos/4]*4+pos%4)*p.kvheads+kvhead)*p.dim;
             [[unroll]] for(uint j=0;j<16;j++) {
                 uint i=lane%16+16*j;
-                float key=cached(p.k,base+i);
+                float key=cached(kcache,base+i);
                 da=fma(vec4(key),query[i][0],da);
                 db=fma(vec4(key),query[i][1],db);
             }

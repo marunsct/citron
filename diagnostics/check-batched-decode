@@ -1,0 +1,112 @@
+#!/usr/bin/env ruby
+# Batched decode across resident slots must reproduce each conversation's own
+# decode exactly. Prefills N conversations of different lengths (two of them
+# equal, so two rows share a position) into N slots, then decodes K greedy
+# tokens twice from fresh graphs:
+#   alone:   each conversation in turn, made live with swap_slot, with #step;
+#   batched: all N at once with #step_batch, rows in rotated region order.
+# Every row's candidate IDs and logits must match byte for byte. Also prints
+# the median step times.
+#
+#   diagnostics/check-batched-decode [--slots N] [--tokens K] [--context-size N] [--verifier] MODEL.gguf
+require_relative '../lib/citron/qwen4_verifier'
+require 'optparse'
+
+slots = 4
+tokens = 32
+capacity = 32_768
+ordinary = true
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf"
+  opts.on('--slots N', Integer, 'Conversations and resident slots, 2-8 (default 4)') { |n| slots = n }
+  opts.on('--tokens K', Integer, 'Greedy tokens per conversation (default 32)') { |n| tokens = n }
+  opts.on('--context-size N', Integer, 'Context capacity per slot (default 32768)') { |n| capacity = n }
+  opts.on('--verifier', 'Use the DFlash2 verifier groups instead of the ordinary ones') { ordinary = false }
+end
+parser.parse!
+abort parser.to_s unless ARGV.size == 1 && slots.between?(2,8) && tokens.positive?
+path = ARGV.first
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+# Long enough for eight conversations of up to 522 tokens, 97 tokens apart.
+text = File.read(File.expand_path('../benchmark.md', __dir__))
+prompts = begin
+  base = Citron::Vocab.tokens(vocab,text)
+  # Lengths 300, 300, 337, 374, ...: rows 0 and 1 sit at the same position.
+  Array.new(slots) do |i|
+    head = Citron::Vocab.tokens(vocab,"Conversation #{i}. Summarize the following in one paragraph.\n")
+    (head + base.drop(97*i)).first(300 + 37*[i-1,0].max)
+  end
+ensure
+  Citron::Vocab.close(vocab)
+end
+lengths = Array.new(slots) { |i| 300 + 37*[i-1,0].max }
+raise 'example prompt too short' unless prompts.map(&:size) == lengths
+
+clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+median = ->(xs) { xs.sort[xs.size/2] }
+greedy = ->(row) { row.unpack1('L<') }
+batch = Citron::Qwen4.prefill_batch(prompts.map(&:size).max,model:model,capacity:capacity,verifier:!ordinary)
+batch = [batch,8].max
+open = ->(&work) { Citron::Qwen4Verifier.open(model,capacity,batch:batch,slots:slots,batched:true,ordinary:ordinary,&work) }
+
+# Region i holds conversation i, all but its last token prefilled.
+prepare = lambda do |v|
+  (slots-1).downto(0) do |i|
+    v.prefill(prompts[i][0...-1])
+    v.swap_slot(i) if i.positive?
+  end
+end
+
+alone = []
+alone_ms = []
+open.call do |v|
+  puts v.device
+  puts "batch widths #{v.batch_widths.inspect}"
+  prepare.call(v)
+  slots.times do |i|
+    v.swap_slot(i)
+    id = prompts[i].last
+    alone << Array.new(tokens) do
+      start = clock.call
+      row = v.step(id)
+      alone_ms << 1000*(clock.call-start)
+      id = greedy.call(row)
+      row
+    end
+    v.swap_slot(i)
+  end
+end
+
+order = (0...slots).to_a.rotate(1)
+batched = Array.new(slots) { [] }
+batched_ms = []
+open.call do |v|
+  prepare.call(v)
+  ids = prompts.map(&:last)
+  tokens.times do
+    start = clock.call
+    rows = v.step_batch(order.map { |r| [r,ids[r]] })
+    batched_ms << 1000*(clock.call-start)
+    order.each_with_index do |r,j|
+      batched[r] << rows[j]
+      ids[r] = greedy.call(rows[j])
+    end
+  end
+end
+
+failures = 0
+slots.times do |i|
+  first = (0...tokens).find { |t| batched[i][t] != alone[i][t] }
+  if first
+    failures += 1
+    puts "conversation #{i} (#{prompts[i].size} tokens): first difference at step #{first}: " \
+         "alone #{greedy.call(alone[i][first])}, batched #{greedy.call(batched[i][first])}"
+  else
+    puts "conversation #{i} (#{prompts[i].size} tokens): all #{tokens} rows match"
+  end
+end
+a, b = median.call(alone_ms), median.call(batched_ms)
+puts format('alone: %.3f ms/step, %.1f tokens/s', a, 1000/a)
+puts format('batched %d rows: %.3f ms/step, %.1f tokens/s combined, %.1f per conversation', slots, b, slots*1000/b, 1000/b)
+exit(failures.zero? ? 0 : 1)
