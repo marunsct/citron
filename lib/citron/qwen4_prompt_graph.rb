@@ -81,11 +81,20 @@ module Citron
 
     # Record a full-size matrix schedule for the aligned part of a known
     # remainder. The final short schedule consumes real tokens only.
+    # A cached graph (the server's) serves prompts of every length, so its
+    # short tail takes fixed widths 16, 8 and 4 instead of the first
+    # prompt's remainder: a 48-token prompt runs as 32+16 rather than, say,
+    # 32+7+7+1+1, and how later prompts are split no longer depends on which
+    # prompt recorded the graphs.
+    CACHED_SHORT_TAILS = [[16,21],[8,38],[4,39]].freeze
+
     def self.tail_modes(batch, tokens=nil, cached:false)
       bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
-      short = tokens ? tokens%batch%32 : 0
-      modes = [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
-      return modes unless batch == 4096 && tokens
+      short = tokens && !cached ? tokens%batch%32 : 0
+      modes = [[bulk,20],[32,14],[short,21]]
+      modes.concat(CACHED_SHORT_TAILS) if cached
+      modes = modes.select { |width,_| width>1 && width<batch }
+      return cached ? modes.uniq(&:first).sort_by { |width,_| -width } : modes unless batch == 4096 && tokens
       # A cached graph outlives its first prompt. Keep the largest aligned
       # remainder and progressively smaller tiles to avoid repeated 32-row runs.
       modes.concat([[batch-128,25],[1024,26],[256,27]])
