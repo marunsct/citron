@@ -63,4 +63,16 @@ class SamplingTest < Minitest::Test
       assert_raises(ArgumentError) { Citron::Sampling.new(**args) }
     end
   end
+
+  # Graphs return up to 64 sorted candidates; each request samples from its top_k.
+  def test_target_uses_only_the_first_top_k_candidates
+    row = (0...64).map { |i| [100+i, 10.0-i*0.01] }.flatten.pack('L<e'*64)
+    three = Citron::Sampling.new(top_k: 3, top_p: 1.0, temperature: 1.0)
+    assert_equal [100,101,102], three.target(row).keys
+    greedy = Citron::Sampling.new(top_k: 20, temperature: 0)
+    assert_equal({100=>1.0}, greedy.target(row))
+    assert_equal 64, Citron::Sampling.new(top_k: 64, top_p: 1.0).target(row).size
+    # A shorter row (a graph recorded for fewer candidates) still works.
+    assert_equal 2, Citron::Sampling.new(top_k: 20, top_p: 1.0).target(row.byteslice(0,16)).size
+  end
 end

@@ -1,9 +1,11 @@
+require 'io/wait'
 require 'json'
 require 'securerandom'
 require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
+require_relative 'scheduler'
 
 module Citron
   class Server
@@ -87,6 +89,7 @@ module Citron
 
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
+    DEFAULT_QUEUE_DEPTH = 8
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
@@ -102,7 +105,8 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
+                   cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
+                   queue_depth: DEFAULT_QUEUE_DEPTH, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -119,7 +123,7 @@ module Citron
       @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
                                storage:cache_storage,images:@images)
-      @slot = Mutex.new
+      @scheduler = Scheduler.new(depth: queue_depth)
       @created = Time.now.to_i
     end
 
@@ -148,7 +152,7 @@ module Citron
                when '/health' then {status: 'ok'}
                when '/props' then properties
                when '/tools' then []
-               when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
+               when '/slots' then slots
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{@name}" then model
                when '/v1/chat/completions', '/v1/completions'
@@ -157,13 +161,19 @@ module Citron
                  data = JSON.parse(req.body.to_s)
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
-                 return completion(res, data, route == '/v1/chat/completions', req['x-conversation-id'])
+                 return completion(req, res, data, route == '/v1/chat/completions', req['x-conversation-id'])
                else return error(res, 404, 'Unknown endpoint')
                end
       return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
       res.body = JSON.generate(result)
     rescue JSON::ParserError
       error(res, 400, 'Invalid JSON')
+    rescue Scheduler::Full
+      res['Retry-After'] = '1'
+      error(res, 503, 'The server is busy; retry later', 'queue_full')
+    rescue Scheduler::Cancelled
+      # The client is gone, so nobody reads this response.
+      error(res, 499, 'Client closed the request')
     rescue ArgumentError => e
       error(res, 400, e.message)
     rescue StandardError => e
@@ -174,7 +184,8 @@ module Citron
     private
 
     def properties
-      {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
+      {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: @scheduler.slots,
+       queue: {depth: @scheduler.depth, queued: @scheduler.queued},
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
@@ -184,12 +195,28 @@ module Citron
          presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
     end
 
-    def error(res, status, message, code = nil)
-      res.status = status
-      res.body = JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})
+    def slots
+      busy = @scheduler.active
+      Array.new(@scheduler.slots) { |id| {id: id, is_processing: id < busy, n_ctx: @capacity, n_queued: @scheduler.queued} }
     end
 
-    def completion(res, data, chat, conversation_id)
+    def error(res, status, message, code = nil)
+      res.status = status
+      type = status >= 500 ? 'server_error' : 'invalid_request_error'
+      res.body = JSON.generate(error: {message: message, type: type, code: code})
+    end
+
+    # A queued client that closed its connection makes the socket readable at
+    # EOF. Peeking leaves any pipelined request bytes for WEBrick.
+    def self.disconnected?(socket)
+      return false unless socket && !socket.closed?
+      return false unless socket.wait_readable(0)
+      socket.recv_nonblock(1, Socket::MSG_PEEK, exception: false).then { |data| data == '' || data.nil? }
+    rescue IOError, SystemCallError
+      true
+    end
+
+    def completion(req, res, data, chat, conversation_id)
       raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
       if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
         raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
@@ -245,25 +272,33 @@ module Citron
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       timings = Timings.new
-      generate = proc do |&emit|
-        @slot.synchronize do
+      # Take a place in line before any response starts, so a full queue is a 503.
+      ticket = @scheduler.enqueue
+      socket = req.instance_variable_get(:@socket) if req.instance_variable_defined?(:@socket)
+      generate = proc do |on_position = nil, &emit|
+        ticket.run(cancelled: -> { Server.disconnected?(socket) }, on_position: on_position) do
           reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
-          stats = timings.to_h
-          warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
-                      base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
+          stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
+          warn format("citron %s: queued %.0f ms; prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
+                      base[:id], ticket.wait_ms, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])
           [reason, usage, stats]
         end
       end
-      if stream
-        stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate,
-                        progress && timings)
-      else
-        complete_response(res, base, chat, generate)
+      begin
+        if stream
+          stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate,
+                          progress && timings, ticket)
+        else
+          complete_response(res, base, chat, generate)
+        end
+      rescue Exception
+        ticket.cancel
+        raise
       end
     end
 
-    def stream_response(res, base, chat, include_usage, live_timings, generate, progress = nil)
+    def stream_response(res, base, chat, include_usage, live_timings, generate, progress = nil, ticket = nil)
       res['Content-Type'] = 'text/event-stream'
       res['Cache-Control'] = 'no-cache'
       res.chunked = true
@@ -283,16 +318,30 @@ module Citron
             send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], prompt_progress: fields))
           end
         end
-        reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
+        # Report the place in line while queued. With return_progress this is an
+        # event that clients can show; otherwise an SSE comment, which clients
+        # ignore and which also detects a closed connection early.
+        on_position = lambda do |ahead|
+          if progress
+            choice = chat ? {delta: {}} : {text: ''}
+            send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], queue_position: ahead))
+          else
+            socket.write(": queued #{ahead}\n\n")
+          end
+        end
+        reason, usage, stats = generate.call(on_position) { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
         chunk.call(nil,nil,reason,stats)
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
         socket.write("data: [DONE]\n\n")
-      rescue Errno::EPIPE, Errno::ECONNRESET, IOError
-        # Closing the browser stream unwinds the active GPU request.
+      rescue Errno::EPIPE, Errno::ECONNRESET, IOError, Scheduler::Cancelled
+        # Closing the browser stream unwinds the active GPU request or leaves the queue.
       rescue StandardError => e
         warn "citron: #{e.full_message}"
         send_event.call(error: {type: 'server_error', message: 'Inference failed'})
         socket.write("data: [DONE]\n\n")
+      ensure
+        # WEBrick may never call the body when the client is already gone.
+        ticket&.cancel
       end
     end
 

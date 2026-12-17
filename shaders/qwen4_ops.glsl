@@ -393,11 +393,13 @@ void qwen4_op() {
     }
     if(p.op==42) {
         // Each recent token occurs in exactly one lane. Apply penalties before
-        // the full-vocabulary argmax or top-k reduction.
+        // the full-vocabulary argmax or top-k reduction. The presence and
+        // repetition penalties follow the 64 ids in the same input row, so
+        // one recorded graph serves every request's settings.
         uint id=w[p.b+lane];
         if(id!=0xffffffffu) {
-            float v=readf(p.a+id), repeat=uintBitsToFloat(p.d);
-            put(p.a+id,(v<0.0 ? v*repeat : v/repeat)-uintBitsToFloat(p.c));
+            float v=readf(p.a+id), repeat=readf(p.b+64);
+            put(p.a+id,(v<0.0 ? v*repeat : v/repeat)-readf(p.b+65));
         }
         return;
     }
