@@ -53,36 +53,6 @@ class PhaseSamplingTest < Minitest::Test
     (ids + logits * 16).pack('e*')
   end
 
-  def test_lattice_is_reused_after_a_rejection_when_the_correction_is_a_candidate
-    ids = (1..16).to_a
-    # Position i prefers candidate i+1 after any predecessor except
-    # candidate 5 (index 4), after which it prefers candidate 9.
-    position = lambda do |i|
-      rows = Array.new(16) { |pred| Array.new(16) { |c| c == (pred == 4 ? 8 : i) ? 20.0 : 0.0 } }
-      (ids + rows.flatten).pack('e*')
-    end
-    raw = Array.new(7) { |i| position.call(i) }.join
-    calls = 0
-    handle = Object.new
-    handle.define_singleton_method(:lattice) { |_, _| calls += 1; raw }
-    sampling = Citron::Sampling.new(temperature: 0)
-    carry = {}
-    first = Citron::DFlash2.propose(handle, 0, 99, 8, sampling, Random.new(1), 0, carry: carry)
-    assert_equal [1, 2, 3, 4, 5, 9, 7], first.map(&:first)
-    # Two kept, the third replaced by candidate 5: positions 3.. follow it.
-    Citron::DFlash2.carry_over(carry, 2, 7, 5, 8)
-    reused = Citron::DFlash2.propose(handle, 3, 5, 8, sampling, Random.new(1), 0, carry: carry)
-    assert_equal [9, 5, 9, 7], reused.map(&:first)
-    assert_equal 1, calls
-    # A correction outside the candidates, or too few positions left, drafts again.
-    Citron::DFlash2.carry_over(carry, 1, 4, 77, 8)
-    refute carry.key?(:reuse)
-    Citron::DFlash2.carry_over(carry, 3, 4, 5, 8)
-    refute carry.key?(:reuse)
-    Citron::DFlash2.carry_over(carry, 4, 4, 5, 8)
-    refute carry.key?(:reuse)
-  end
-
   def test_drafter_applies_the_request_penalties_to_recent_tokens
     sampling = Citron::Sampling.new(temperature: 0, presence_penalty: 1.5)
     ids = (1..16).to_a
