@@ -52,6 +52,8 @@ module Citron
     # CITRON_SLOT_TRACE=1 logs the cost of every slot switch.
     TRACE = ENV['CITRON_SLOT_TRACE'] == '1'
     attr_reader :cached_tokens, :slots
+    # How the last request's prompt was served (CacheStats::Outcome).
+    attr_reader :outcome
 
     # batched: decoding requests in different slots share one step of the
     # GPU (Qwen4Verifier#step_batch) when they run under a SlotScheduler.
@@ -275,7 +277,11 @@ module Citron
 
     # pause, when given, is called where this request may give the GPU to
     # another one: between prefill chunks and every few decoded tokens.
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, &emit)
+    # header: a fingerprint of what leads the prompt (reasoning effort and
+    # tools), only used to explain misses (CacheStats).
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, header: nil, &emit)
+      stats = @store.stats
+      busy_key = stats.begin_key(key)
       sampling = sampling.for_generation(@vocab, ids)
       bind(ids.size-1)
       graphs = @lifetime
@@ -297,7 +303,7 @@ module Citron
       boundary = ids.size - 1
       @prompt_ids = ids
       @rewritten = false
-      position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse) }
+      position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse,busy:busy_key,header:header) }
       mark_dirty(slot, @rewritten ? 0 : position)
       Profile.time('turn/rewind') do
         unless position == @target.position
@@ -311,6 +317,8 @@ module Citron
       @key = key
       @cached_tokens = @target.position
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
+      stats.request(@outcome, cached: @cached_tokens, computed: fresh)
+      timings.cache_outcome = @outcome if timings.respond_to?(:cache_outcome=)
       timings&.start_prompt(fresh, @cached_tokens)
       @drafter&.flush_injection
       while @target.position < boundary
@@ -390,6 +398,7 @@ module Citron
         @busy[slot] = false
         @decoding[slot] = false
       end
+      stats&.end_key(key)
       publish
     end
 
@@ -429,6 +438,7 @@ module Citron
       self.checkpoints = {}
       @key = nil
       @dirty[slot] = nil
+      @store.stats.count(:moves)
       # For the log: how many tokens' rows were already in the store.
       @copied
     rescue Cancelled, Stale
@@ -632,17 +642,25 @@ module Citron
       end
     end
 
-    def reusable(tokens, checkpoints, ids, boundary)
+    # The prefix tokens shares with ids (up to boundary), and the position
+    # the cache can resume from: all of tokens if they match whole, or else
+    # the last checkpoint within the shared prefix.
+    def match(tokens, checkpoints, ids, boundary)
       n = 0
       max = [tokens.size,boundary].min
       n += 1 while n < max && ids[n] == tokens[n]
-      return n if n == tokens.size
-      checkpoints.keys.select { |pos| pos <= n }.max || 0
+      return [n,n] if n == tokens.size
+      [n, checkpoints.keys.select { |pos| pos <= n }.max || 0]
     end
 
-    def select_session(key, ids, boundary, reuse)
+    def select_session(key, ids, boundary, reuse, busy: false, header: nil)
       live = @target.tokens
-      active = reuse && key == @key ? reusable(live,@checkpoints,ids,boundary) : 0
+      same = reuse && key == @key
+      common, active = same ? match(live,@checkpoints,ids,boundary) : [0,0]
+      # The history this request continues, as [its size, the prefix it
+      # shares with the prompt]; only to explain the outcome.
+      history = [live.size, common] if same && !live.empty? && (key || common.positive?)
+      shared = {}.compare_by_identity
       best = nil
       position = active
       pin = @store.pin_for(ids, active, boundary, layout) if reuse && @pin_limit.positive?
@@ -650,11 +668,19 @@ module Citron
         # A parked session must beat the pin to be taken out of the store.
         floor = pin ? pin.tokens.size : active
         best, position = @store.claim(key, floor, layout) do |entry|
-          n = reusable(entry.tokens,entry.checkpoints,ids,boundary)
+          c, n = match(entry.tokens,entry.checkpoints,ids,boundary)
+          shared[entry] = [entry.tokens.size, c]
           n unless key.nil? && n*4 < entry.tokens.size
         end
         position ||= active
       end
+      if best
+        history = shared[best]
+      elsif key && !history
+        history = shared.values.max_by(&:last)
+      end
+      path = best ? 'parked' : pin ? 'pin' : position.positive? ? 'live' : 'none'
+      @outcome = explain(reuse, key, history, pin && !best ? pin.tokens.size : position, path, busy, header)
       if best
         # Every row is uploaded again, even those the slot already held.
         @rewritten = true
@@ -672,6 +698,25 @@ module Citron
       position
     end
 
+    # Why the prompt was or was not served whole (CacheStats::REASONS).
+    def explain(reuse, key, history, position, path, busy, header)
+      stats = @store.stats
+      previous = stats.swap_header(key, header)
+      return CacheStats::Outcome.new('none', 'cache_prompt_false', nil, nil, 0, nil) unless reuse
+      if history
+        size, common = history
+        return CacheStats::Outcome.new(path, 'hit', nil, nil, 0, nil) if common == size
+        reason = previous && previous != header ? 'tools_or_effort_changed' : 'diverged'
+        return CacheStats::Outcome.new(path, reason, common, position, [common-position,0].max, key && size-common)
+      end
+      reason = if busy then 'key_busy'
+               elsif !key then 'no_key'
+               elsif stats.take_evicted(key) then 'evicted'
+               else 'key_not_found'
+               end
+      CacheStats::Outcome.new(path, reason, nil, nil, 0, nil)
+    end
+
     # Start this request from a pinned opening (SessionStore#pin_for). The
     # pin stays in the store for the next conversation.
     def restore_pin(pin, key, active)
@@ -684,6 +729,7 @@ module Citron
         @target.rewind(size,pin.target)
         @drafter&.rewind(pin.draft)
       end
+      @store.stats.count(:pin_restores)
       # The conversation's own rollback points up to what it shared still hold.
       self.checkpoints = same ? @checkpoints.select { |n,_| n <= active } : {}
       @checkpoints[size] = [pin.target,pin.draft]
@@ -724,6 +770,7 @@ module Citron
       self.checkpoints = {}
       @checkpoints = entry.checkpoints.select { |n,_| n <= position }
       @checkpoints.each_value { |t,_| @spill.retain(t.first) } if @file_backed
+      @store.stats.count(:restores)
     ensure
       discard(entry)
     end
@@ -779,6 +826,8 @@ module Citron
         raise
       end
       @dirty[@live] = nil
+      @store.stats.parked(@key)
+      # Truthy: #move_out checks that the conversation was parked.
       @store.add(Parked.new(@key,tokens.dup,kv,target,draft,points,bytes,owned,layout))
     end
 

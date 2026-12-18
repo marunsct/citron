@@ -1,5 +1,6 @@
 require 'monitor'
 require 'tmpdir'
+require_relative 'cache_stats'
 
 module Citron
   # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
@@ -88,6 +89,8 @@ module Citron
     SIGHTINGS = 256
 
     attr_reader :entries, :file_backed
+    # CacheStats for every replica sharing this store.
+    attr_reader :stats
 
     def initialize(ram_mib: 8192, max_mib: ram_mib, storage: :ram, meminfo: MEMINFO)
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
@@ -101,6 +104,7 @@ module Citron
       @pins = []
       @sightings = {}
       @lock = Monitor.new
+      @stats = CacheStats.new
     end
 
     # Caches whose checkpoints share the budget with the parked entries.
@@ -159,7 +163,10 @@ module Citron
         @pins.delete_if { |pin| pin.tokens == entry.tokens }
         @pins << entry
         @sightings.delete([entry.tokens.size, entry.tokens.hash])
-        @pins.shift while @pins.size > limit
+        while @pins.size > limit
+          @pins.shift
+          @stats.evicted('pin')
+        end
         trim(Float::INFINITY, 0, cache)
         @pins.include?(entry)
       end
@@ -230,6 +237,7 @@ module Citron
         if key && (old = @entries.find { |entry| entry.key == key })
           @entries.delete(old)
           discard(old, cache)
+          @stats.evicted('replaced')
         end
         trim(count, bytes, cache)
       end
@@ -244,11 +252,20 @@ module Citron
         limit = budget
         others = checkpoint_bytes(except: cache)
         held = -> { @entries.sum(&:bytes) + @shadows.each_key.sum(&:bytes) + @pins.sum(&:bytes) + reserved + others }
-        drop_shadow(@shadows.first.first, cache) while !@shadows.empty? && held.call > limit
-        while !@entries.empty? && (@entries.size > count || held.call > limit)
-          discard(@entries.shift, cache)
+        while !@shadows.empty? && held.call > limit
+          drop_shadow(@shadows.first.first, cache)
+          @stats.evicted('shadow')
         end
-        @pins.shift while !@pins.empty? && held.call > limit
+        while !@entries.empty? && (@entries.size > count || held.call > limit)
+          cause = @entries.size > count ? 'count' : 'bytes'
+          entry = @entries.shift
+          discard(entry, cache)
+          @stats.evicted(cause, entry.key)
+        end
+        while !@pins.empty? && held.call > limit
+          @pins.shift
+          @stats.evicted('pin')
+        end
       end
     end
 
@@ -259,6 +276,16 @@ module Citron
       entry.kv.close
       @spill.release(entry.target.first)
       entry.checkpoints.each_value { |target,_| @spill.release(target.first) }
+    end
+
+    # What the store holds now, for metrics.
+    def occupancy
+      @lock.synchronize do
+        {parked_bytes: @entries.sum(&:bytes), parked_entries: @entries.size,
+         shadow_bytes: @shadows.each_key.sum(&:bytes), shadow_entries: @shadows.size,
+         pin_bytes: @pins.sum(&:bytes), pin_entries: @pins.size,
+         checkpoint_bytes: checkpoint_bytes, budget_bytes: budget, limit_bytes: @hard}
+      end
     end
 
     def close

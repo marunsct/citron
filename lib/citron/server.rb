@@ -15,6 +15,8 @@ module Citron
       attr_reader :predicted_n, :cache_n
       # Called with llama.cpp's prompt_progress fields during prefill.
       attr_accessor :on_progress
+      # How the prompt cache served this request (CacheStats::Outcome).
+      attr_accessor :cache_outcome
 
       def start_prompt(fresh, cached)
         @prompt_n, @cache_n = fresh, cached
@@ -65,7 +67,7 @@ module Citron
          predicted_n: @predicted_n, predicted_ms: decode_ms,
          predicted_per_token_ms: steps.positive? ? decode_ms / steps : 0.0,
          predicted_per_second: decode_ms.positive? ? 1000 * steps / decode_ms : 0.0,
-         **draft_fields}
+         **draft_fields, **(@cache_outcome&.to_h || {})}
       end
 
       private def draft_fields
@@ -214,7 +216,7 @@ module Citron
       server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
           'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
-      %w[/v1 /props /slots /health /tools].each do |prefix|
+      %w[/v1 /props /slots /health /tools /metrics].each do |prefix|
         server.mount_proc(prefix) { |req,res| handle(req,res) }
       end
       server
@@ -228,6 +230,12 @@ module Citron
       result = case route
                when '/health' then {status: 'ok'}
                when '/props' then properties
+               when '/metrics'
+                 return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
+                 res['Content-Type'] = 'text/plain; version=0.0.4; charset=utf-8'
+                 store = cache_store
+                 res.body = store ? store.stats.prometheus(store.occupancy) : ''
+                 return
                when '/tools' then []
                when '/slots' then slots
                when '/v1/models' then {object: 'list', data: [model]}
@@ -262,7 +270,15 @@ module Citron
 
     private
 
+    # The store (and CacheStats) shared by every replica, if there is one.
+    def cache_store
+      return @store if @store
+      cache = replicas.first&.cache
+      cache.store if cache.respond_to?(:store)
+    end
+
     def properties
+      store = cache_store
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: @scheduler.slots,
        queue: {depth: @scheduler.depth, queued: @scheduler.queued},
        replicas: replicas.map { |r| r.to_h.merge(processing: @scheduler.active(r.index)) },
@@ -272,7 +288,8 @@ module Citron
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed || -1,
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
-         presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
+         presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}},
+       **(store ? {prompt_cache: store.stats.to_h(store.occupancy)} : {})}
     end
 
     def slots
@@ -357,6 +374,9 @@ module Citron
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
+      # What leads a chat prompt: a request that changes it shares no prefix
+      # with the previous one. Only used to explain cache misses.
+      header = [effort, conversation.tools].hash if chat
       timings = Timings.new
       # Take a place in line before any response starts, so a full queue is a 503.
       ticket = @scheduler.enqueue
@@ -378,12 +398,13 @@ module Citron
           work = lambda do |pause, out|
             timings.on_progress = report && ->(fields) { out.call(PROGRESS, fields) }
             reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key,
-                                           pause, cache: replica.cache) { |field,value| out.call(field,value,timings.to_h) }
+                                           pause, cache: replica.cache, header: header) { |field,value| out.call(field,value,timings.to_h) }
             stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
             stats[:gpu] = replica.gpu_index if replicas.size > 1
-            warn format("citron %s%s: queued %.0f ms; prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
+            cache_note = timings.cache_outcome ? " (#{timings.cache_outcome.describe})" : ''
+            warn format("citron %s%s: queued %.0f ms; prefill %d tokens (%.2f tok/s), %d cached%s; decode %d tokens (%.2f tok/s)",
                         base[:id], replicas.size > 1 ? " on #{replica.label}" : '', ticket.wait_ms, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
-                        stats[:predicted_n], stats[:predicted_per_second])
+                        cache_note, stats[:predicted_n], stats[:predicted_per_second])
             [reason, usage, stats]
           end
           replica.run(sampling, ids, work, &deliver)
@@ -472,7 +493,7 @@ module Citron
       ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil, cache: @cache)
+    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil, cache: @cache, header: nil)
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
@@ -480,7 +501,7 @@ module Citron
       calls = 0
       reason = catch(:stop) do
         cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
-                        pause: pause, quantum: @quantum) do |id|
+                        pause: pause, quantum: @quantum, header: header) do |id|
           timings.record_token
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub

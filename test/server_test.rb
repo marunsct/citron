@@ -111,6 +111,38 @@ class ServerTest < Minitest::Test
     assert_equal 3,usage['total_tokens']
   end
 
+  def test_cache_outcome_in_timings_log_and_metrics
+    store = Citron::SessionStore.new
+    @cache.define_singleton_method(:store) { store }
+    outcome = Citron::CacheStats::Outcome.new('live', 'diverged', 9, 4, 5, 3)
+    store.stats.request(outcome, cached: 4, computed: 2)
+    _, log = capture_io do
+      generate = lambda do |ids, limit, timings:, **, &emit|
+        timings.cache_outcome = outcome
+        timings.start_prompt(2, 4)
+        timings.finish_prompt
+        emit.call(0)
+      end
+      @cache.stub(:generate, generate) do
+        Citron::Vocab.stub(:tokens,[11,12]) do
+          Citron::Vocab.stub(:piece, ->(*) { 'a' }) do
+            res = Response.new(200)
+            @server.handle(Request.new('/v1/completions', 'POST', JSON.generate(prompt: 'Hi', max_tokens: 1)), res)
+            timings = JSON.parse(res.body).fetch('timings')
+            assert_equal ['live', 'diverged', 9, 4], timings.values_at('cache_path', 'cache_reason', 'cache_diverged_at', 'cache_restored_at')
+          end
+        end
+      end
+    end
+    assert_match(/4 cached \(live, diverged at 9, restored 4\); decode/, log)
+    res = Response.new(200)
+    @server.handle(Request.new('/metrics', 'GET', ''), res)
+    assert_includes res.body, %(citron_prompt_tokens_total{source="cached"} 4\n)
+    assert_includes res.body, %(citron_prompt_cache_store_entries{kind="parked"} 0\n)
+  ensure
+    store&.close
+  end
+
   def test_live_timings_and_request_log
     @cache.cached_tokens = 1
     _, log = capture_io do

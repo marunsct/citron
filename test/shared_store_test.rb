@@ -97,6 +97,7 @@ class SharedStoreTest < Minitest::Test
       refute a.move_out(resident.slot, 'K', 298) # Not the conversation the router saw.
       assert a.move_out(resident.slot, 'K', 299)
       assert_equal ['K'], store.entries.map(&:key)
+      assert_equal [1, 1], store.stats.to_h.values_at(:moves, :parks)
       assert_empty ta.tokens
       assert_nil a.residents.find { |r| r.key == 'K' }
       assert_equal convo.size-1, warm(b, convo+[7], 'K')
