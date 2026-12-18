@@ -381,7 +381,7 @@ module Citron
       # Take a place in line before any response starts, so a full queue is a 503.
       ticket = @scheduler.enqueue
       socket = req.instance_variable_get(:@socket) if req.instance_variable_defined?(:@socket)
-      routing = Router::Request.new(cache_key, replicas.size > 1 && reuse && !cache_key ? PromptCache.chain(ids) : nil, reuse)
+      routing = Router::Request.new(cache_key, replicas.size > 1 && reuse ? PromptCache.chain(ids) : nil, reuse)
       plan = nil
       generate = proc do |on_position = nil, &emit|
         ticket.run(cancelled: -> { Server.disconnected?(socket) }, on_position: on_position,

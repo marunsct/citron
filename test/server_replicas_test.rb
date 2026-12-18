@@ -155,7 +155,9 @@ class ServerReplicasTest < Minitest::Test
     @caches[1].release
     assert_equal '200', a.value.code
     request = router.instance_variable_get(:@requests).last
-    assert_equal ['K', nil, true], request.to_a # Keyed: no prefix chain needed.
+    # Keyed requests carry the prefix chain too: agents sharing a key keep a branch each.
+    assert_equal ['K', true], request.to_a.values_at(0, 2)
+    assert_kind_of Array, request.chain
     assert_match(/GPU 0: parked 100-token conversation for another GPU/, $stderr.string)
   end
 end

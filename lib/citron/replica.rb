@@ -113,13 +113,17 @@ module Citron
 
     # The replica and slot that hold the request's conversation idle.
     def home(request)
-      best = nil
+      best = keyed = nil
       @replicas.each_with_index do |replica, index|
         next unless replica.ready?
         replica.residents.each do |r|
           next if r.busy || r.size.zero?
           if request.key
-            return [index, r] if r.key == request.key
+            next unless r.key == request.key
+            # Agents sharing a key keep a branch each: the longest match wins.
+            n = 0
+            n += 1 while request.chain && n < r.chain.size && n < request.chain.size && r.chain[n] == request.chain[n]
+            keyed = [n, index, r] if !keyed || n > keyed[0]
           elsif r.key.nil? && request.chain
             n = 0
             n += 1 while n < r.chain.size && n < request.chain.size && r.chain[n] == request.chain[n]
@@ -129,6 +133,7 @@ module Citron
           end
         end
       end
+      return keyed.drop(1) if keyed
       best && best.drop(1)
     end
   end
