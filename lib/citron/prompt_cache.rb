@@ -1,5 +1,6 @@
 require_relative 'generation'
 require_relative 'session_store'
+require_relative 'disk_tier'
 require_relative 'profile'
 
 module Citron
@@ -14,6 +15,13 @@ module Citron
   # Sessions that lose their slot are parked in host RAM as before.
   class PromptCache
     SPACING = 8192
+    # Within FINE_WINDOW tokens of the end of a prompt, prefill also stops
+    # for a checkpoint every FINE_SPACING tokens, and those (with the ends of
+    # earlier prompts) stay while they are that close to the end. Harnesses
+    # mostly rewrite the recent part of a conversation, so a later turn that
+    # departs there rolls back at most FINE_SPACING tokens, not SPACING.
+    FINE_SPACING = 2048
+    FINE_WINDOW = 16_384
     MAX_CHECKPOINTS = 32
     # A checkpoint at the end of a prompt costs about as much as prefilling
     # a few dozen tokens (it reads every recurrent state back to the host).
@@ -341,6 +349,8 @@ module Citron
       while @target.position < boundary
         pos = @target.position
         stop = [boundary, (pos / SPACING + 1) * SPACING].min
+        fine = (pos / FINE_SPACING + 1) * FINE_SPACING
+        stop = fine if fine < stop && fine >= boundary - FINE_WINDOW
         if @drafter && stop-pos > 2048
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
@@ -356,7 +366,7 @@ module Citron
             end
           end
         end
-        if limit.zero? || stop % SPACING == 0 || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
+        if limit.zero? || stop % FINE_SPACING == 0 || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
           Profile.time('turn/checkpoint') { checkpoint(stop) }
         end
         yield_gpu.call if @target.position < boundary
@@ -686,7 +696,9 @@ module Citron
       shared = {}.compare_by_identity
       best = nil
       position = active
+      @store.restore_pins(layout, @pin_limit) if @store.disk && @pin_limit.positive?
       pin = @store.pin_for(ids, active, boundary, layout) if reuse && @pin_limit.positive?
+      from_disk = false
       if reuse
         # A parked session must beat the pin to be taken out of the store.
         floor = pin ? pin.tokens.size : active
@@ -696,18 +708,36 @@ module Citron
           n unless key.nil? && n*4 < entry.tokens.size
         end
         position ||= active
+        if !best && @store.disk
+          # Not in RAM: an entry the last run left on disk (--cache-disk).
+          floor = pin ? pin.tokens.size : active
+          found = Profile.time('turn/disk claim') do
+            @store.disk.claim(key, floor, layout) do |meta|
+              next if meta.tokens.size >= @capacity
+              c, n = match(meta.tokens,meta.checkpoints,ids,boundary)
+              shared[meta] = [meta.tokens.size, c]
+              n unless key.nil? && n*4 < meta.tokens.size
+            end
+          end
+          if found
+            best, position, meta = found
+            shared[best] = shared[meta]
+            from_disk = true
+          end
+        end
       end
       if best
         history = shared[best]
       elsif key && !history
         history = shared.values.max_by(&:last)
       end
-      path = best ? 'parked' : pin ? 'pin' : position.positive? ? 'live' : 'none'
+      path = from_disk ? 'disk' : best ? 'parked' : pin ? 'pin' : position.positive? ? 'live' : 'none'
       @outcome = explain(reuse, key, history, pin && !best ? pin.tokens.size : position, path, busy, header)
       if best
         # Every row is uploaded again, even those the slot already held.
         @rewritten = true
         resume(best,position,keep_live:fork)
+        @store.stats.count(:disk_restores) if from_disk
       elsif pin
         @rewritten = true
         return restore_pin(pin, key, active, keep_live:fork)
@@ -862,6 +892,30 @@ module Citron
       @store.add(Parked.new(@key,tokens.dup,kv,target,draft,points,bytes,owned,layout))
     end
 
+    # Write every resident conversation to disk (DiskTier#save), most
+    # recently used first, until the monotonic deadline; on the GPU thread
+    # while the server shuts down. Leaves the slots as they are. Returns how
+    # many were written.
+    def persist_residents(disk, deadline)
+      return 0 unless @target && !@file_backed
+      written = 0
+      (0...@slots).sort_by { |s| -@used[s] }.each do |s|
+        break if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        next if @busy[s] || slot_tokens(s).empty?
+        activate(s)
+        tokens = @target.tokens
+        points = @checkpoints.dup
+        tip = points.delete(tokens.size)
+        kv = []
+        @target.transfer_kv(tokens.size, kv)
+        target, draft = tip || snapshot
+        points[tokens.size] = tip if tip
+        bytes = @target.kv_bytes(tokens.size) + (points.size+1)*state_bytes + tokens.size*8
+        written += 1 if disk.save(Parked.new(@key, tokens.dup, kv, target, draft, points, bytes, true, layout))
+      end
+      written
+    end
+
     # Copy part of an idle resident conversation's KV rows to the store, on
     # the GPU thread while no request runs (SlotScheduler's idle work): at
     # most SYNC_TOKENS tokens. True if it did anything, false once every
@@ -953,10 +1007,10 @@ module Citron
       @target.append_kv(from, upto, shadow.kv)
       shadow.tokens.concat(tokens[from...upto])
     end
-    public :sync_step, :synced?
+    public :sync_step, :synced?, :persist_residents
 
     def checkpoint(position)
-      kept = @checkpoints.select { |n,_| n % SPACING == 0 }
+      kept = @checkpoints.select { |n,_| n % SPACING == 0 || n >= position - FINE_WINDOW }
       bytes = state_bytes
       budget = @store.budget
       if bytes > budget

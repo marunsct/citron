@@ -66,18 +66,18 @@ class CacheStatsTest < Minitest::Test
       edit = ids+[5,6]
       edit[12000] = -1
       n, o = warm(c, edit, 'A')
-      assert_equal [8192, ['live', 'diverged', 12000, 8192]], [n, summary(o)]
-      assert_equal 12000-8192, o.recomputed
+      assert_equal [10240, ['live', 'diverged', 12000, 10240]], [n, summary(o)]
+      assert_equal 12000-10240, o.recomputed
       # The cached history was ids+[5] (the last prompt token is not prefilled).
       assert_equal ids.size+1-12000, o.discarded
-      assert_equal 'live, diverged at 12000, restored 8192', o.describe
+      assert_equal 'live, diverged at 12000, restored 10240', o.describe
 
       h = stats.to_h
       assert_equal 3, h[:requests]
-      assert_equal({cached: ids.size-1+8192, computed: (ids.size-1)+2+(edit.size-1-8192)}, h[:prompt_tokens])
-      assert_equal 12000-8192, h[:recomputed_tokens]
+      assert_equal({cached: ids.size-1+10240, computed: (ids.size-1)+2+(edit.size-1-10240)}, h[:prompt_tokens])
+      assert_equal 12000-10240, h[:recomputed_tokens]
       assert_equal [1, ids.size+1-12000], h.values_at(:divergences, :divergence_discarded_tokens)
-      assert_equal({'live'=>2, 'parked'=>0, 'pin'=>0, 'none'=>1}, h[:paths])
+      assert_equal({'live'=>2, 'parked'=>0, 'pin'=>0, 'disk'=>0, 'none'=>1}, h[:paths])
     end
   end
 
@@ -115,6 +115,28 @@ class CacheStatsTest < Minitest::Test
 
   # One key, two agents (a stage and its subagent) with their own system
   # prompt and tools: each returns to its own history.
+  # Checkpoints every FINE_SPACING tokens near the end of each prompt stay
+  # while they are within FINE_WINDOW of the end: an edit to the previous
+  # turn rolls back to just before it.
+  def test_an_edit_near_the_end_rolls_back_at_most_the_fine_spacing
+    with_cache do |c, stats|
+      turn1 = (0...30000).to_a
+      warm(c, turn1, 'A')
+      turn2 = turn1 + (50_000...53_000).to_a
+      warm(c, turn2, 'A')
+      # The harness rewrites the first turn's end (a reminder it dropped).
+      edit = turn2.dup
+      edit[29_500] = -1
+      n, o = warm(c, edit, 'A')
+      assert_equal [28_672, ['live', 'diverged', 29_500, 28_672]], [n, summary(o)]
+      # Far from the end, only the 8192 grid is left.
+      edit2 = edit + (60_000...80_000).to_a
+      warm(c, edit2, 'A')
+      edit2[20_000] = -2
+      assert_equal 16_384, warm(c, edit2, 'A')[0]
+    end
+  end
+
   def test_agents_sharing_a_key_keep_their_own_history
     with_cache do |c, stats|
       main = (0...17000).to_a
@@ -130,7 +152,7 @@ class CacheStatsTest < Minitest::Test
       edit = main+[5,6]
       edit[12000] = -1
       n, o = warm(c, edit, 'S', header: 1)
-      assert_equal [8192, ['parked', 'diverged', 12000, 8192]], [n, summary(o)]
+      assert_equal [10240, ['parked', 'diverged', 12000, 10240]], [n, summary(o)]
       h = stats.to_h
       assert_equal 4, h[:branches]
       assert_equal 0, h[:evictions]['replaced']
