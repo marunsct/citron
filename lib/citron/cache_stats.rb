@@ -1,0 +1,186 @@
+module Citron
+  # Prompt cache counters for a whole server, kept by its PromptCache. They
+  # only observe; nothing here changes what the cache keeps or reuses.
+  # (Pins, background copies and moves between GPUs exist only with
+  # several GPUs; their counters stay 0 here.)
+  #
+  # Each request records how its prompt was served (Outcome): the path the
+  # cached tokens came from, and why it was not a full hit.
+  class CacheStats
+    # path: where the reused tokens came from.
+    #   live:   the conversation resident in the request's GPU slot
+    #   parked: an entry of the shared store (host RAM or spill file)
+    #   pin:    a pinned shared opening
+    #   none:   nothing reused
+    PATHS = %w[live parked pin none].freeze
+    # reason: why the prompt was or was not served whole.
+    #   hit:                     the whole cached history was reused
+    #   diverged:                the prompt differs from the history at
+    #                            diverged_at; restored_at is the checkpoint
+    #                            the recurrent state went back to
+    #   tools_or_effort_changed: as diverged, but the key's last request had
+    #                            another reasoning effort or tool list
+    #   key_busy:                another request was using this key
+    #   evicted:                 this key's parked entry was evicted
+    #   key_not_found:           nothing held for this key
+    #   no_key:                  no key and no cached history shares the prompt
+    #   cache_prompt_false:      the request turned reuse off
+    REASONS = %w[hit diverged tools_or_effort_changed key_busy evicted key_not_found no_key cache_prompt_false].freeze
+    # count:    more parked entries than the session limit
+    # bytes:    the byte budget
+    # replaced: a newer park of the same key
+    # shadow:   a background copy dropped for room
+    # pin:      a pin dropped for room or beyond the pin limit
+    EVICTIONS = %w[count bytes replaced shadow pin].freeze
+
+    Outcome = Struct.new(:path, :reason, :diverged_at, :restored_at, :recomputed, :discarded) do
+      def to_h
+        h = {cache_path: path, cache_reason: reason}
+        h.merge!(cache_diverged_at: diverged_at, cache_restored_at: restored_at) if diverged_at
+        h
+      end
+
+      def describe
+        text = "#{path}, #{reason.tr('_', ' ')}"
+        text << format(' at %d, restored %d', diverged_at, restored_at) if diverged_at
+        text
+      end
+    end
+
+    # Keys remembered for miss reasons (last header, evictions).
+    KEYS = 4096
+
+    def initialize
+      @lock = Mutex.new
+      @paths = PATHS.to_h { |p| [p, 0] }
+      @reasons = REASONS.to_h { |r| [r, 0] }
+      @evictions = EVICTIONS.to_h { |e| [e, 0] }
+      @counts = Hash.new(0)
+      @headers = {}
+      @evicted = {}
+      @in_flight = Hash.new(0)
+    end
+
+    # A request with key starts using the cache; true if another request
+    # with the same key is still running (on any replica).
+    def begin_key(key)
+      return false unless key
+      @lock.synchronize { (@in_flight[key] += 1) > 1 }
+    end
+
+    def end_key(key)
+      return unless key
+      @lock.synchronize { @in_flight.delete(key) if (@in_flight[key] -= 1) <= 0 }
+    end
+
+    # Record header (a fingerprint of the reasoning effort and tools) for
+    # key; returns the one its previous request had, if remembered.
+    def swap_header(key, header)
+      return unless key && header
+      @lock.synchronize do
+        previous = @headers.delete(key)
+        @headers[key] = header
+        @headers.shift while @headers.size > KEYS
+        previous
+      end
+    end
+
+    # The cause key's parked entry was evicted for, forgetting it.
+    def take_evicted(key) = key && @lock.synchronize { @evicted.delete(key) }
+
+    def evicted(cause, key = nil)
+      @lock.synchronize do
+        @evictions[cause] += 1
+        if key
+          @evicted.delete(key)
+          @evicted[key] = cause
+          @evicted.shift while @evicted.size > KEYS
+        end
+      end
+    end
+
+    def parked(key = nil)
+      @lock.synchronize do
+        @counts[:parks] += 1
+        @evicted.delete(key) if key
+      end
+    end
+
+    def count(name, n = 1) = @lock.synchronize { @counts[name] += n }
+
+    def request(outcome, cached:, computed:)
+      @lock.synchronize do
+        @counts[:requests] += 1
+        @counts[:cached_tokens] += cached
+        @counts[:computed_tokens] += computed
+        @counts[:recomputed_tokens] += outcome.recomputed.to_i
+        @paths[outcome.path] += 1
+        @reasons[outcome.reason] += 1
+        if outcome.discarded
+          @counts[:divergences] += 1
+          @counts[:discarded_tokens] += outcome.discarded
+        end
+        @counts[:key_busy] += 1 if outcome.reason == 'key_busy'
+      end
+    end
+
+    # Totals as a plain hash; store: PromptCache#occupancy, if any.
+    def to_h(store = nil)
+      @lock.synchronize do
+        c = @counts
+        {requests: c[:requests],
+         prompt_tokens: {cached: c[:cached_tokens], computed: c[:computed_tokens]},
+         recomputed_tokens: c[:recomputed_tokens],
+         paths: @paths.dup, reasons: @reasons.dup,
+         parks: c[:parks], restores: c[:restores], pin_restores: c[:pin_restores], moves: c[:moves],
+         evictions: @evictions.dup,
+         divergences: c[:divergences], divergence_discarded_tokens: c[:discarded_tokens],
+         key_busy: c[:key_busy],
+         **(store ? {store: store} : {})}
+      end
+    end
+
+    # Prometheus text exposition (format 0.0.4).
+    def prometheus(store = nil)
+      h = to_h(store)
+      out = +''
+      metric = lambda do |name, type, help, samples|
+        out << "# HELP citron_#{name} #{help}\n# TYPE citron_#{name} #{type}\n"
+        samples.each do |labels, value|
+          label = labels.empty? ? '' : "{#{labels.map { |k, v| %(#{k}="#{v}") }.join(',')}}"
+          out << "citron_#{name}#{label} #{value}\n"
+        end
+      end
+      metric.('prompt_cache_requests_total', 'counter', 'Requests that went through the prompt cache.', [[{}, h[:requests]]])
+      metric.('prompt_tokens_total', 'counter', 'Prompt tokens, by whether they came from the cache or were computed.',
+              h[:prompt_tokens].map { |source, n| [{source: source}, n] })
+      metric.('prompt_cache_recomputed_tokens_total', 'counter',
+              'Tokens recomputed because the restored checkpoint lies before the divergence position.', [[{}, h[:recomputed_tokens]]])
+      metric.('prompt_cache_path_total', 'counter', 'Requests by where their cached tokens came from.',
+              h[:paths].map { |path, n| [{path: path}, n] })
+      metric.('prompt_cache_reason_total', 'counter', 'Requests by why the prompt was or was not served whole.',
+              h[:reasons].map { |reason, n| [{reason: reason}, n] })
+      metric.('prompt_cache_parks_total', 'counter', 'Conversations parked in the store.', [[{}, h[:parks]]])
+      metric.('prompt_cache_restores_total', 'counter', 'Parked conversations restored to a GPU.', [[{}, h[:restores]]])
+      metric.('prompt_cache_pin_restores_total', 'counter', 'Pinned openings restored to a GPU.', [[{}, h[:pin_restores]]])
+      metric.('prompt_cache_moves_total', 'counter', 'Idle conversations parked to move to another GPU.', [[{}, h[:moves]]])
+      metric.('prompt_cache_evictions_total', 'counter', 'Store entries dropped, by cause.',
+              h[:evictions].map { |cause, n| [{cause: cause}, n] })
+      metric.('prompt_cache_divergences_total', 'counter', 'Requests whose prompt departs from their key\'s cached history.',
+              [[{}, h[:divergences]]])
+      metric.('prompt_cache_divergence_discarded_tokens_total', 'counter',
+              'Cached tokens past the divergence position of those requests.', [[{}, h[:divergence_discarded_tokens]]])
+      metric.('prompt_cache_key_busy_total', 'counter', 'Requests that arrived while another request used their key.',
+              [[{}, h[:key_busy]]])
+      if (s = h[:store])
+        metric.('prompt_cache_store_bytes', 'gauge', 'Host bytes held by the prompt cache, by kind.',
+                %i[parked shadow pin checkpoint].map { |kind| [{kind: kind}, s[:"#{kind}_bytes"]] })
+        metric.('prompt_cache_store_entries', 'gauge', 'Entries held by the store, by kind.',
+                %i[parked shadow pin].map { |kind| [{kind: kind}, s[:"#{kind}_entries"]] })
+        metric.('prompt_cache_store_budget_bytes', 'gauge', 'Bytes the store may hold now.', [[{}, s[:budget_bytes]]])
+        metric.('prompt_cache_store_limit_bytes', 'gauge', 'Most bytes the store may grow to.', [[{}, s[:limit_bytes]]])
+      end
+      out
+    end
+  end
+end
