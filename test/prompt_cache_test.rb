@@ -243,7 +243,8 @@ class PromptCacheTest < Minitest::Test
       assert_equal 0,warm(cache,ids)
       edit = ids.dup
       edit[12000] = -1
-      assert_equal 8192,warm(cache,edit)
+      # The last checkpoint before 12000: every 2048 tokens near the end of the prompt.
+      assert_equal 10240,warm(cache,edit)
       assert_equal edit.size-1,warm(cache,edit)
       assert_equal 0,warm(cache,edit,reuse:false)
     end

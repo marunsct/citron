@@ -2,6 +2,7 @@ require 'tmpdir'
 require_relative 'generation'
 require_relative 'cache_stats'
 require_relative 'profile'
+require_relative 'disk_tier'
 
 module Citron
   # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
@@ -67,6 +68,16 @@ module Citron
   # Sessions that lose their slot are parked in host RAM as before.
   class PromptCache
     SPACING = 8192
+    # Within FINE_WINDOW tokens of the end of a prompt, prefill also stops
+    # for a checkpoint every FINE_SPACING tokens, and those (with the ends of
+    # earlier prompts) stay while they are that close to the end. Harnesses
+    # mostly rewrite the recent part of a conversation, so a later turn that
+    # departs there rolls back at most FINE_SPACING tokens, not SPACING.
+    FINE_SPACING = 2048
+    FINE_WINDOW = 16_384
+    # Histories kept per key among the parked sessions: one per agent that
+    # shares the key (a harness stage and the subagents it runs).
+    BRANCHES = 4
     MAX_CHECKPOINTS = 32
     # A checkpoint at the end of a prompt costs about as much as prefilling
     # a few dozen tokens (it reads every recurrent state back to the host).
@@ -74,7 +85,20 @@ module Citron
     MIN_TAIL = 64
     # owned: the target state belongs to this entry alone (no checkpoint
     # shares it), so its strings can be reused once the entry goes.
-    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned)
+    # layout: sizes that tie the bytes to the graphs that wrote them (for
+    # entries the disk tier keeps across restarts).
+    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned, :layout)
+
+    # Tokens a and b share from the start.
+    def self.common_prefix(a, b)
+      n = 0
+      max = [a.size, b.size].min
+      n += 1 while n < max && a[n] == b[n]
+      n
+    end
+
+    # Whether newer continues old's conversation: it keeps at least half of old.
+    def self.same_branch?(old, newer) = !old.empty? && common_prefix(old, newer)*2 >= old.size
     # Spare sets of recurrent-state strings kept for the next snapshot.
     # Filling fresh 60 MB allocations costs several times the copy itself.
     STATE_POOL = 2
@@ -86,6 +110,8 @@ module Citron
     attr_reader :outcome
     # Counters for every request this cache served (CacheStats).
     attr_reader :stats
+    # DiskTier that keeps sessions across restarts (--cache-disk), or nil.
+    attr_accessor :disk
 
     # batched: decoding requests in different slots share one step of the
     # GPU (Qwen4Verifier#step_batch) when they run under a SlotScheduler.
@@ -184,10 +210,27 @@ module Citron
 
     # Prefer the slot that holds this conversation, then the longest shared
     # prefix, then an empty slot, then the least recently used one.
+    #
+    # Several slots may hold the same key: agents that share one (a stage
+    # and the subagents it runs) each keep their own branch. A keyed request
+    # takes the branch it shares most with, or an empty slot when even that
+    # branch would lose more than half of itself (#branch?), so the other
+    # agent's history stays resident.
     private def acquire(key, ids, reuse)
       free = (0...@slots).reject { |s| @busy[s] }
       raise 'no free slot' if free.empty?
-      slot = free.find { |s| key && slot_key(s) == key }
+      slot = nil
+      if key
+        mine = free.select { |s| slot_key(s) == key }.map { |s| [PromptCache.common_prefix(slot_tokens(s), ids), s] }
+        common, slot = mine.max_by { |n, s| [n, -s] }
+        if slot && reuse && branch?(slot_tokens(slot), common)
+          empty = free.find { |s| slot_tokens(s).empty? }
+          if empty
+            slot = empty
+            @stats.count(:branches)
+          end
+        end
+      end
       if !slot && reuse && !key
         best = free.filter_map do |s|
           next unless slot_key(s).nil?
@@ -309,6 +352,8 @@ module Citron
       while @target.position < boundary
         pos = @target.position
         stop = [boundary, (pos / SPACING + 1) * SPACING].min
+        fine = (pos / FINE_SPACING + 1) * FINE_SPACING
+        stop = fine if fine < stop && fine >= boundary - FINE_WINDOW
         if @drafter && stop-pos > 2048
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
@@ -324,7 +369,7 @@ module Citron
             end
           end
         end
-        if limit.zero? || stop % SPACING == 0 || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
+        if limit.zero? || stop % FINE_SPACING == 0 || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
           Profile.time('turn/checkpoint') { checkpoint(stop) }
         end
         yield_gpu.call if @target.position < boundary
@@ -588,15 +633,22 @@ module Citron
       [n, checkpoints.keys.select { |pos| pos <= n }.max || 0]
     end
 
+    # Whether a request that shares common tokens with history starts
+    # another branch: it would discard more than half of the history.
+    def branch?(history, common) = !history.empty? && common*2 < history.size
+
     def select_session(key, ids, boundary, reuse, busy: false, header: nil)
       live = @target.tokens
       same = reuse && key == @key
       common, active = same ? match(live,@checkpoints,ids,boundary) : [0,0]
+      # Another agent's branch of the same key: park it rather than overwrite it.
+      fork = same && key && branch?(live, common)
       # The history this request continues, as [its size, the prefix it
       # shares with the prompt]; only to explain the outcome.
       history = [live.size, common] if same && !live.empty? && (key || common.positive?)
       shared = {}.compare_by_identity
       best = nil
+      from_disk = false
       position = active
       if reuse
         @parked.each do |entry|
@@ -606,19 +658,38 @@ module Citron
           next if key.nil? && n*4 < entry.tokens.size
           best, position = entry, n if n > position
         end
+        if !best && @disk
+          # Not in RAM: a session the last run left on disk (--cache-disk).
+          found = Profile.time('turn/disk claim') do
+            @disk.claim(key, position, layout) do |meta|
+              next if meta.tokens.size >= @capacity
+              c, n = match(meta.tokens,meta.checkpoints,ids,boundary)
+              shared[meta] = [meta.tokens.size, c]
+              n unless key.nil? && n*4 < meta.tokens.size
+            end
+          end
+          if found
+            best, position, meta = found
+            shared[best] = shared[meta]
+            from_disk = true
+          end
+        end
       end
       if best
         history = shared[best]
       elsif key && !history
         history = shared.values.max_by(&:last)
       end
-      @outcome = explain(reuse, key, history, position, best ? 'parked' : position.positive? ? 'live' : 'none', busy, header)
+      path = from_disk ? 'disk' : best ? 'parked' : position.positive? ? 'live' : 'none'
+      @outcome = explain(reuse, key, history, position, path, busy, header)
       if best
         @parked.delete_if { |entry| entry.equal?(best) }
-        resume(best,position)
-      elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size))
+        resume(best,position,keep_live:fork)
+        @stats.count(:disk_restores) if from_disk
+      elsif !live.empty? && (key != @key || fork || (reuse && !key && active*2 < live.size))
         park
       end
+      @stats.count(:branches) if fork
       if !best && key != @key
         # Different explicit identities have independent rollback histories.
         self.checkpoints = {}
@@ -628,24 +699,31 @@ module Citron
 
     # Why the prompt was or was not served whole (CacheStats::REASONS).
     def explain(reuse, key, history, position, path, busy, header)
+      # The headers this key's recent requests had (one per branch, roughly).
       previous = @stats.swap_header(key, header)
+      changed = previous && !previous.include?(header)
       return CacheStats::Outcome.new('none', 'cache_prompt_false', nil, nil, 0, nil) unless reuse
       if history
         size, common = history
         return CacheStats::Outcome.new(path, 'hit', nil, nil, 0, nil) if common == size
-        reason = previous && previous != header ? 'tools_or_effort_changed' : 'diverged'
+        reason = changed ? 'tools_or_effort_changed' : 'diverged'
         return CacheStats::Outcome.new(path, reason, common, position, [common-position,0].max, key && size-common)
       end
       reason = if busy then 'key_busy'
                elsif !key then 'no_key'
                elsif @stats.take_evicted(key) then 'evicted'
+               elsif previous then changed ? 'tools_or_effort_changed' : 'diverged'
                else 'key_not_found'
                end
+      # A new branch of a known key (its other branches are elsewhere).
+      return CacheStats::Outcome.new(path, reason, 0, position, 0, nil) if previous && reason != 'evicted' && reason != 'key_busy'
       CacheStats::Outcome.new(path, reason, nil, nil, 0, nil)
     end
 
-    def resume(entry,position)
-      park unless entry.key && entry.key == @key
+    # keep_live: park the live conversation even if it has entry's key
+    # (another branch of it).
+    def resume(entry,position,keep_live: false)
+      park unless entry.key && entry.key == @key && !keep_live
       @target.transfer_kv(position,entry.kv,entry.tokens.size)
       @target.tokens.replace(entry.tokens.first(position))
       state = position == entry.tokens.size ? [entry.target,entry.draft] : entry.checkpoints.fetch(position)
@@ -661,6 +739,43 @@ module Citron
     end
 
     def state_bytes = @target.state_bytes + (@drafter&.state_bytes || 0)
+
+    # Sizes a parked entry's bytes depend on; nil for stand-in targets.
+    def layout
+      [state_bytes, @target.kv_bytes(4096)] if @target.respond_to?(:kv_bytes)
+    end
+
+    # Write every resident conversation (most recently used first), then the
+    # parked ones (newest first), to disk until the monotonic deadline; on
+    # the GPU thread while the server shuts down. Returns how many were
+    # written.
+    def persist(disk, deadline)
+      return 0 if @file_backed
+      written = 0
+      expired = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline }
+      if @target
+        (0...@slots).sort_by { |s| -@used[s] }.each do |s|
+          break if expired.call
+          next if @busy[s] || slot_tokens(s).empty?
+          activate(s)
+          tokens = @target.tokens
+          points = @checkpoints.dup
+          tip = points.delete(tokens.size)
+          kv = []
+          @target.transfer_kv(tokens.size, kv)
+          target, draft = tip || snapshot
+          points[tokens.size] = tip if tip
+          bytes = @target.kv_bytes(tokens.size) + (points.size+1)*state_bytes + tokens.size*8
+          written += 1 if disk.save(Parked.new(@key, tokens.dup, kv, target, draft, points, bytes, true, layout))
+        end
+      end
+      @parked.reverse_each do |entry|
+        break if expired.call
+        written += 1 if entry.layout && disk.save(entry)
+      end
+      written
+    end
+    public :persist
     def parked_bytes = @parked.sum(&:bytes)
 
     def discard(entry)
@@ -687,7 +802,7 @@ module Citron
       parked = @parked.dup
       checkpoints = @target ? (@checkpoints.size + @idle.sum { |entry| entry ? entry.checkpoints.size : 0 }) * state_bytes : 0
       {parked_bytes: parked.sum(&:bytes), parked_entries: parked.size, shadow_bytes: 0, shadow_entries: 0, pin_bytes: 0, pin_entries: 0,
-       checkpoint_bytes: checkpoints, budget_bytes: @budget, limit_bytes: @budget}
+       checkpoint_bytes: checkpoints, budget_bytes: @budget, limit_bytes: @budget, **(@disk ? @disk.occupancy : {})}
     end
     public :occupancy
 
@@ -696,10 +811,17 @@ module Citron
       return if tokens.empty? || max_entries.zero?
       bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
       return if bytes > @budget
-      if @key && (old = @parked.find { |entry| entry.key == @key })
-        @parked.delete(old)
-        discard(old)
-        @stats.evicted('replaced')
+      if @key
+        # Older states of this branch go; other branches of the key stay,
+        # up to BRANCHES in all.
+        mine = @parked.select { |entry| entry.key == @key }
+        stale = mine.select { |entry| PromptCache.same_branch?(entry.tokens, tokens) }
+        stale += (mine - stale).first([mine.size - stale.size - (BRANCHES-1), 0].max)
+        stale.each do |old|
+          @parked.delete(old)
+          discard(old)
+          @stats.evicted('replaced')
+        end
       end
       points = @checkpoints.dup
       # A prefill-only request already saved the live end of the sequence.
@@ -724,11 +846,11 @@ module Citron
         raise
       end
       @stats.parked(@key)
-      @parked << Parked.new(@key,tokens.dup,kv,target,draft,points,bytes,owned)
+      @parked << Parked.new(@key,tokens.dup,kv,target,draft,points,bytes,owned,layout)
     end
 
     def checkpoint(position)
-      kept = @checkpoints.select { |n,_| n % SPACING == 0 }
+      kept = @checkpoints.select { |n,_| n % SPACING == 0 || n >= position - FINE_WINDOW }
       bytes = state_bytes
       if bytes > @budget
         self.checkpoints = kept

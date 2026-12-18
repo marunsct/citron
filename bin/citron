@@ -81,6 +81,17 @@ parser = OptionParser.new do |opts|
   opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
     server_options[:cache_storage] = v.to_sym
   end
+  opts.on('--cache-disk DIR', 'Keep the prompt cache in DIR across restarts: written when the server stops, loaded on demand after it starts (default off)') do |v|
+    server_options[:cache_disk] = v
+  end
+  opts.on('--cache-disk-size MIB', Integer, 'Most MiB the disk tier holds; the oldest entries go first (default 65536)') do |v|
+    raise OptionParser::InvalidArgument, 'cache-disk-size must be positive' unless v.positive?
+    server_options[:cache_disk_mib] = v
+  end
+  opts.on('--cache-disk-ttl HOURS', Float, 'Hours a disk entry stays usable (default 24)') do |v|
+    raise OptionParser::InvalidArgument, 'cache-disk-ttl must be positive' unless v.positive?
+    server_options[:cache_disk_ttl] = v
+  end
   opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB (default 8192)') do |v|
     raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
