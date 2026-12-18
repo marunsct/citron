@@ -62,6 +62,16 @@ module Citron
       false
     end
 
+    # Write the resident conversations to disk on this replica's GPU thread
+    # (PromptCache#persist_residents). Returns how many were written.
+    def persist(disk, deadline)
+      return 0 unless @cache.respond_to?(:persist_residents)
+      @slot_scheduler.run(@cache.configuration(nil, nil), ->(_pause, _out) { @cache.persist_residents(disk, deadline) }).to_i
+    rescue StandardError => e
+      warn "citron #{label}: could not write its conversations to disk: #{e.message}"
+      0
+    end
+
     def to_h = {gpu: @gpu_index, state: @state, slots: slots}
 
     def close

@@ -89,6 +89,8 @@ module Citron
     SIGHTINGS = 256
 
     attr_reader :entries, :file_backed
+    # DiskTier that keeps entries across restarts (--cache-disk), or nil.
+    attr_accessor :disk
     # CacheStats for every replica sharing this store.
     attr_reader :stats
 
@@ -307,8 +309,39 @@ module Citron
         {parked_bytes: @entries.sum(&:bytes), parked_entries: @entries.size,
          shadow_bytes: @shadows.each_key.sum(&:bytes), shadow_entries: @shadows.size,
          pin_bytes: @pins.sum(&:bytes), pin_entries: @pins.size,
-         checkpoint_bytes: checkpoint_bytes, budget_bytes: budget, limit_bytes: @hard}
+         checkpoint_bytes: checkpoint_bytes, budget_bytes: budget, limit_bytes: @hard, **(@disk ? @disk.occupancy : {})}
       end
+    end
+
+    # Pins written to disk by the last run, made for layout: added once.
+    def restore_pins(layout, limit)
+      return unless @disk && layout && limit.positive?
+      @lock.synchronize do
+        @pins_restored ||= {}
+        return if @pins_restored[layout]
+        @pins_restored[layout] = true
+        @disk.take_pins(layout).each do |pin|
+          @pins.delete_if { |old| old.tokens == pin.tokens }
+          @pins << pin
+          @pins.shift while @pins.size > limit
+        end
+        trim(Float::INFINITY, 0, nil)
+      end
+    end
+
+    # Write the parked entries (newest first) and the pins to disk, until
+    # the monotonic deadline. Returns how many were written.
+    def persist(deadline)
+      return 0 unless @disk
+      entries, pins = @lock.synchronize { [@entries.reverse, @pins.dup] }
+      written = 0
+      (entries.map { |e| [e, 'parked'] } + pins.map { |p| [p, 'pin'] }).each do |entry, kind|
+        break if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        # Spilled entries hold file offsets, not bytes.
+        next unless entry.kv.is_a?(Array)
+        written += 1 if @disk.save(entry, kind)
+      end
+      written
     end
 
     def close

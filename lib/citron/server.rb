@@ -1,5 +1,6 @@
 require 'io/wait'
 require 'json'
+require 'digest'
 require 'securerandom'
 require 'webrick'
 require_relative '../citron'
@@ -141,7 +142,8 @@ module Citron
                    cache_limit: nil,
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
                    queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2, draft_batch_adapt: false,
-                   cache_sync: nil, pin_prefixes: 0, **sampling_options)
+                   cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
+                   **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -170,6 +172,12 @@ module Citron
       # Background copies make moves cheap for the GPU a conversation leaves.
       cache_sync = multi if cache_sync.nil?
       @store = SessionStore.new(ram_mib: cache_ram, max_mib: cache_limit, storage: cache_storage)
+      if cache_disk
+        raise ArgumentError, 'cache-disk needs --cache-storage ram' if cache_storage == :file
+        @store.disk = DiskTier.new(cache_disk, max_mib: cache_disk_mib, ttl_hours: cache_disk_ttl,
+                                   fingerprint: Server.disk_fingerprint(path, draft, looped, langfix))
+        warn format('citron: prompt cache disk tier at %s, %d entries from earlier runs', cache_disk, @store.disk.size)
+      end
       @replicas = gpus.each_with_index.map do |gpu, i|
         # --cache-sessions counts per GPU: the store is shared.
         cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:cache_sessions*gpus.size,
@@ -205,11 +213,39 @@ module Citron
 
     def close
       @closing = true
+      persist_cache
       replicas.each(&:close)
       @loader&.join
       @store&.close
       @images&.close
       Vocab.close(@vocab)
+    end
+
+    # Seconds a shutdown may spend writing the prompt cache to disk; process
+    # managers usually kill a server some 15 s after asking it to stop.
+    DISK_SHUTDOWN_SECONDS = 10
+    DEFAULT_DISK_MIB = 65_536
+    DEFAULT_DISK_TTL_HOURS = 24
+
+    # What a disk entry is only valid for: the model and drafter files and
+    # the options that change the cached states.
+    def self.disk_fingerprint(path, draft, looped, langfix)
+      files = [path, draft, looped].compact.map { |f| [File.expand_path(f), File.size(f), File.mtime(f).to_i] }
+      # Not Array#hash: it is seeded per process.
+      Digest::SHA256.hexdigest(Marshal.dump([DiskTier::FORMAT, files, !!langfix]))
+    end
+
+    # Write the resident conversations, then the parked ones and pins, to
+    # the disk tier before the replicas close (--cache-disk).
+    def persist_cache
+      disk = @store&.disk or return
+      started = Profile.clock
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + DISK_SHUTDOWN_SECONDS
+      written = replicas.select(&:ready?).sum { |replica| replica.persist(disk, deadline) }
+      written += @store.persist(deadline)
+      warn format('citron: wrote %d prompt cache entries to %s in %.1f s', written, disk.dir, (Profile.clock-started)/1000)
+    rescue StandardError => e
+      warn "citron: could not write the prompt cache to disk: #{e.message}"
     end
 
     def http(host, port, ui)
