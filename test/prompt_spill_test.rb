@@ -145,21 +145,20 @@ class PromptSpillTest < Minitest::Test
       c.send(:checkpoint, pos)
     end
     table = c.instance_variable_get(:@checkpoints)
-    # Only the newest position survives among non-multiples of the spacing.
     assert_equal [8192, 16384, 20000], table.keys
     table.each do |pos, entry|
       state, draft = c.send(:saved_state, entry)
       assert_equal [[format('%032d', pos)], "history #{pos}"], state
       assert_nil draft
     end
-    # A newer non-multiple replaces 20000 and reuses its slot.
+    # A newer non-multiple more than FINE_WINDOW past 20000 replaces it and reuses its slot.
     slot = table[20000].first.first
-    target.position = 24000
-    c.send(:checkpoint, 24000)
+    target.position = 40000
+    c.send(:checkpoint, 40000)
     table = c.instance_variable_get(:@checkpoints)
-    assert_equal [8192, 16384, 24000], table.keys
-    assert_equal slot, table[24000].first.first
-    assert_equal [format('%032d', 24000)], c.send(:saved_state, table[24000]).first.first
+    assert_equal [8192, 16384, 40000], table.keys
+    assert_equal slot, table[40000].first.first
+    assert_equal [format('%032d', 40000)], c.send(:saved_state, table[40000]).first.first
     # Rewinding to the start finds no checkpoint and resets the target.
     assert_equal [nil, nil], c.send(:saved_state, table[0])
   ensure

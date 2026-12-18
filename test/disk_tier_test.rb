@@ -1,0 +1,158 @@
+require 'minitest/autorun'
+require 'tmpdir'
+require 'stringio'
+require_relative '../lib/citron/prompt_cache'
+
+# The disk tier (--cache-disk): the prompt cache written when a server
+# stops and loaded on demand by the next one.
+class DiskTierTest < Minitest::Test
+  # Attention rows by position; recurrent state rewinds only to a checkpoint.
+  class Target
+    attr_reader :tokens
+    attr_accessor :sampling
+    def initialize = (@tokens, @rows = [], [])
+    def position = @tokens.size
+    def state_bytes = 16
+    def kv_bytes(n) = 8*n
+    def snapshot(into: nil) = position
+    def rewind(n,state)
+      raise 'wrong checkpoint' unless (state || 0) == n
+      raise 'wrong rows' unless @rows.first(n) == @tokens.first(n)
+      @tokens.slice!(n..)
+    end
+    def prefill(ids)
+      n = position
+      @rows[n,ids.size] = ids
+      @tokens.concat(ids)
+      yield n,ids.size
+    end
+    def transfer_kv(n, data, stored_tokens=nil)
+      stored_tokens ? @rows = data.first(n) : data.concat(@rows.first(n))
+    end
+  end
+
+  class Timings
+    attr_accessor :cache_outcome
+    def start_prompt(*) = nil
+    def advance_prompt(*) = nil
+    def finish_prompt = nil
+  end
+
+  def setup = @dir = Dir.mktmpdir('citron-disk')
+  def teardown = FileUtils.rm_rf(@dir)
+
+  def disk(fingerprint: 'm1', max_mib: 64, ttl_hours: 24, clock: -> { Time.now.to_f })
+    Citron::DiskTier.new(@dir, max_mib: max_mib, ttl_hours: ttl_hours, fingerprint: fingerprint, clock: clock)
+  end
+
+  # A server's cache with its own store, using disk.
+  def with_cache(disk)
+    cache = Citron::PromptCache.new(nil,nil,65536,sessions:4)
+    cache.disk = disk
+    open = ->(*, **, &ready) { ready.call(Target.new) }
+    Citron::Qwen4Verifier.stub(:open, open) { yield cache }
+  ensure
+    cache.close
+  end
+
+  def warm(cache, ids, key = nil)
+    timings = Timings.new
+    cache.generate(ids,0,sampling:Citron::Sampling.new,seed:1,reuse:true,key:key,timings:timings)
+    [cache.cached_tokens, timings.cache_outcome]
+  end
+
+  def deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30
+
+  def test_parked_and_resident_conversations_survive_a_restart
+    a = (0...20000).to_a
+    b = (100_000...103_000).to_a
+    with_cache(disk) do |c|
+      warm(c, a, 'A')
+      warm(c, b, 'B') # parks A; B stays resident
+      # B is resident, A parked.
+      assert_equal 2, c.persist(c.disk, deadline)
+    end
+    restarted = disk
+    assert_equal 2, restarted.size
+    with_cache(restarted) do |c|
+      n, o = warm(c, a+[1], 'A')
+      assert_equal [a.size-1, 'disk', 'hit'], [n, o.path, o.reason]
+      n, o = warm(c, b+[1,2], 'B')
+      assert_equal [b.size-1, 'disk', 'hit'], [n, o.path, o.reason]
+      # Each was claimed once: a third run would find them only if written again.
+      assert_equal 0, c.disk.size
+      assert_equal 2, c.stats.to_h[:disk_restores]
+      # A divergence restores the checkpoint written with the entry.
+      edit = a+[1,2]
+      edit[19_000] = -1
+      warm(c, (200_000...200_100).to_a, 'C')
+      assert_equal 18_432, warm(c, edit, 'A')[0]
+    end
+  end
+
+  def test_entries_expire_and_other_models_do_not_load_them
+    now = 1_000_000.0
+    d = disk(clock: -> { now })
+    with_cache(d) do |c|
+      warm(c, (0...5000).to_a, 'A')
+      c.persist(d, deadline)
+    end
+    assert_equal 1, disk(fingerprint: 'm1', clock: -> { now + 3600 }).size
+    now += 25*3600
+    assert_equal 0, disk(clock: -> { now }).size
+    assert_empty Dir.children(@dir)
+
+    with_cache(disk) do |c|
+      warm(c, (0...5000).to_a, 'A')
+      c.persist(c.disk, deadline)
+    end
+    assert_equal 0, disk(fingerprint: 'other').size
+    assert_empty Dir.children(@dir)
+  end
+
+  def test_size_cap_drops_the_oldest_and_a_branch_replaces_its_older_state
+    t = 0.0
+    d = disk(max_mib: 0.15, clock: -> { t += 1 })
+    # One server run per conversation, so each run writes only its own.
+    %w[A B C].each_with_index do |key, i|
+      with_cache(d) do |c|
+        warm(c, Array.new(12_000) { |j| i*100_000+j }, key)
+        c.persist(d, deadline)
+      end
+    end
+    # About 60 KB each, 150 KB in all: the oldest (A) went.
+    assert_equal 2, d.size
+    with_cache(d) do |c|
+      warm(c, Array.new(12_000) { |j| 200_000+j } + [5], 'C')
+      c.persist(d, deadline)
+    end
+    assert_equal 2, d.size
+    with_cache(disk(max_mib: 0.15, clock: -> { 10.0 })) do |c|
+      assert_equal 'key_not_found', warm(c, Array.new(12_000) { |j| j } + [1], 'A')[1].reason
+      assert_equal 12_000, warm(c, Array.new(12_000) { |j| 200_000+j } + [5, 6], 'C')[0]
+    end
+  end
+
+  def test_large_strings_are_written_beside_the_header_and_read_back
+    big = Random.new(1).bytes(100_000)
+    value = [[big, 'small'], [[big.reverse, 'h'], nil], nil, {8192 => [[big[0, 5000]], nil]}]
+    blobs = []
+    header = Citron::DiskTier::Blobs.cut(value, blobs)
+    assert_equal [100_000, 100_000, 5000], blobs.map(&:bytesize)
+    assert_operator Marshal.dump(header).bytesize, :<, 1000
+    io = StringIO.new(blobs.join)
+    assert_equal value, Citron::DiskTier::Blobs.paste(Marshal.load(Marshal.dump(header)), io)
+  end
+
+  # The next run must compute the same fingerprint (Array#hash would not).
+  def test_the_fingerprint_is_the_same_in_another_process
+    require_relative '../lib/citron/server'
+    file = File.join(@dir, 'model.gguf')
+    File.write(file, 'weights')
+    mine = Citron::Server.disk_fingerprint(file, nil, nil, false)
+    lib = File.expand_path('../lib/citron/server', __dir__)
+    other = IO.popen([RbConfig.ruby, '-e', "require #{lib.dump}; print Citron::Server.disk_fingerprint(#{file.dump}, nil, nil, false)"], &:read)
+    assert_equal mine, other
+    refute_equal mine, Citron::Server.disk_fingerprint(file, nil, nil, true)
+  end
+end
