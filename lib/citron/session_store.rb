@@ -78,13 +78,25 @@ module Citron
   # toward the byte budget but not toward the session count, and are the
   # first to go when room is needed.
   #
-  # The byte budget is ram_mib, and may grow up to max_mib while the host
-  # keeps more than a floor of memory available (MemAvailable); when it
-  # does not, the store trims back toward ram_mib, oldest entries first.
+  # The byte budget is at most max_mib (ram_mib when no larger limit is
+  # given), and never more than the host can spare: what the store holds
+  # plus the memory the host has available (MemAvailable) above a floor.
+  # Everything else the process and the host use counts against it, so the
+  # store gives way when they grow, below ram_mib too: a smaller cache beats
+  # a server the kernel kills for want of memory. #watch keeps the store
+  # within the budget between requests and hands memory freed by
+  # evictions back to the system.
   class SessionStore
     MEMINFO = '/proc/meminfo'
-    # Grow past ram_mib only while this much host memory stays available.
+    STATUS = '/proc/self/status'
+    # Leave at least this much host memory available, and FLOOR_SHARE of it.
     FLOOR_BYTES = 4*1024**3
+    FLOOR_SHARE = 0.1
+    # Once evictions have freed this many bytes, the watcher collects them
+    # and returns the pages to the system.
+    RELEASE_BYTES = 512*1024**2
+    # Seconds between the watcher's checks.
+    WATCH_SECONDS = 1.0
     # Openings remembered while waiting for a second conversation to share one.
     SIGHTINGS = 256
 
@@ -94,12 +106,14 @@ module Citron
     # CacheStats for every replica sharing this store.
     attr_reader :stats
 
-    def initialize(ram_mib: 8192, max_mib: ram_mib, storage: :ram, meminfo: MEMINFO)
+    def initialize(ram_mib: 8192, max_mib: ram_mib, storage: :ram, meminfo: MEMINFO, status: STATUS)
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       raise ArgumentError, 'cache size limit must not be below the cache size' if max_mib < ram_mib
       @soft, @hard = ram_mib*1024**2, max_mib*1024**2
       @file_backed = storage == :file
-      @meminfo = meminfo
+      @meminfo, @status = meminfo, status
+      # Bytes that evictions freed, and those already handed back.
+      @released = @returned = 0
       @entries = []
       @members = []
       @shadows = {}.compare_by_identity
@@ -123,9 +137,13 @@ module Citron
 
     # Bytes the store may hold right now, checkpoints included.
     def budget
-      return @soft if @hard == @soft
-      available = memory_available
-      available.nil? || available > FLOOR_BYTES ? @hard : @soft
+      ceiling = memory_ceiling
+      ceiling ? ceiling.clamp(0, @hard) : @hard
+    end
+
+    # Bytes held: parked entries, shadows, pins and every cache's checkpoints.
+    def held_bytes
+      @lock.synchronize { @entries.sum(&:bytes) + @shadows.each_key.sum(&:bytes) + @pins.sum(&:bytes) + checkpoint_bytes }
     end
 
     def limit = @hard
@@ -166,7 +184,7 @@ module Citron
         @pins << entry
         @sightings.delete([entry.tokens.size, entry.tokens.hash])
         while @pins.size > limit
-          @pins.shift
+          @released += @pins.shift.bytes
           @stats.evicted('pin')
         end
         trim(Float::INFINITY, 0, cache)
@@ -206,7 +224,11 @@ module Citron
 
     # Drop shadow (or every shadow of cache) and let its strings be reused.
     def drop_shadow(shadow, cache)
-      @lock.synchronize { discard(shadow, cache) if @shadows.delete(shadow) }
+      @lock.synchronize do
+        next unless @shadows.delete(shadow)
+        discard(shadow, cache)
+        @released += shadow.bytes
+      end
     end
 
     def drop_shadows(cache)
@@ -288,14 +310,17 @@ module Citron
           @stats.evicted(cause, entry.key)
         end
         while !@pins.empty? && held.call > limit
-          @pins.shift
+          @released += @pins.shift.bytes
           @stats.evicted('pin')
         end
       end
     end
 
+    # Its strings are garbage once the caller lets go of entry: the watcher
+    # counts them toward RELEASE_BYTES.
     def discard(entry, cache)
       return if entry.is_a?(PromptCache::Shadow)
+      @lock.synchronize { @released += entry.bytes.to_i }
       cache&.recycle_parked(entry)
       return unless @file_backed
       entry.kv.close
@@ -309,8 +334,62 @@ module Citron
         {parked_bytes: @entries.sum(&:bytes), parked_entries: @entries.size,
          shadow_bytes: @shadows.each_key.sum(&:bytes), shadow_entries: @shadows.size,
          pin_bytes: @pins.sum(&:bytes), pin_entries: @pins.size,
-         checkpoint_bytes: checkpoint_bytes, budget_bytes: budget, limit_bytes: @hard, **(@disk ? @disk.occupancy : {})}
+         checkpoint_bytes: checkpoint_bytes, budget_bytes: budget, limit_bytes: @hard,
+         **memory, **(@disk ? @disk.occupancy : {})}
       end
+    end
+
+    # Check the budget every interval seconds on a thread of its own: the
+    # store shrinks when the host runs short of memory even while no request
+    # parks anything, and memory that evictions freed goes back to the system.
+    def watch(interval = WATCH_SECONDS)
+      @lock.synchronize do
+        return if @watcher || @closed
+        @wake = Queue.new
+        @watcher = Thread.new do
+          Thread.current.name = 'citron-cache' if Thread.current.respond_to?(:name=)
+          until @wake.pop(timeout: interval)
+            begin
+              relieve
+            rescue StandardError => e
+              warn "citron: prompt cache memory check failed: #{e.message}"
+            end
+          end
+        end
+      end
+    end
+
+    # Trim to the budget if the store holds more, then release freed memory.
+    # Returns the bytes trimmed away.
+    def relieve
+      trimmed = @lock.synchronize do
+        before = held_bytes
+        limit = budget
+        next 0 if before <= limit
+        trim(Float::INFINITY, 0, nil)
+        after = held_bytes
+        report_pressure(before, after, limit)
+        before - after
+      end
+      # Right away after a trim, so that the next reading of MemAvailable
+      # sees the memory back and the store does not shrink again for it.
+      release_memory(force: trimmed.positive?)
+      trimmed
+    end
+
+    # Collect garbage and return free heap pages to the system once enough
+    # was freed (or when forced). True if it did.
+    def release_memory(force: false)
+      freed = @lock.synchronize do
+        n = @released - @returned
+        next 0 unless force || n >= RELEASE_BYTES
+        @returned = @released
+        n
+      end
+      return false unless force || freed.positive?
+      GC.start
+      Citron::Memory.trim if defined?(Citron::Memory)
+      true
     end
 
     # Pins written to disk by the last run, made for layout: added once.
@@ -345,6 +424,12 @@ module Citron
     end
 
     def close
+      watcher = @lock.synchronize do
+        @closed = true
+        @wake&.push(:close)
+        @watcher
+      end
+      watcher&.join
       @lock.synchronize do
         discard(@entries.shift, nil) until @entries.empty?
         @shadows.clear
@@ -356,14 +441,47 @@ module Citron
 
     private
 
-    # MemAvailable in bytes, read at most once a second.
-    def memory_available
+    # Most bytes the store could hold without taking the host below its
+    # floor, from what it held when MemAvailable was read (at most once a
+    # second); nil when the host does not say.
+    def memory_ceiling
       now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      return @available if @read_at && now - @read_at < 1
+      return @ceiling if @read_at && now - @read_at < 1
       @read_at = now
-      @available = File.foreach(@meminfo).find { |line| line.start_with?('MemAvailable:') }&.split&.at(1)&.to_i&.*(1024)
+      info = meminfo
+      @floor = info[:total] && [FLOOR_BYTES, (info[:total]*FLOOR_SHARE).to_i].max
+      @ceiling = info[:available] && held_bytes + info[:available] - (@floor || FLOOR_BYTES)
+    end
+
+    # MemTotal and MemAvailable in bytes (nil where missing).
+    def meminfo
+      fields = {}
+      File.foreach(@meminfo) do |line|
+        name, value = line.split
+        fields[:total] = value.to_i*1024 if name == 'MemTotal:'
+        fields[:available] = value.to_i*1024 if name == 'MemAvailable:'
+      end
+      fields
     rescue SystemCallError
-      @available = nil
+      {}
+    end
+
+    # The process's anonymous memory (RssAnon) and the host's, for metrics.
+    def memory
+      anon = File.foreach(@status).find { |line| line.start_with?('RssAnon:') }&.split&.at(1)&.to_i&.*(1024)
+      info = meminfo
+      {process_anon_bytes: anon, host_available_bytes: info[:available], host_floor_bytes: @floor}.compact
+    rescue SystemCallError
+      {}
+    end
+
+    # Say why the store shrank, at most once a minute.
+    def report_pressure(before, after, limit)
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      return if @reported_at && now - @reported_at < 60
+      @reported_at = now
+      warn format('citron: host memory is low; prompt cache trimmed from %.1f to %.1f GiB (budget now %.1f GiB, limit %.1f GiB)',
+                  before/1024.0**3, after/1024.0**3, limit/1024.0**3, @hard/1024.0**3)
     end
   end
 end

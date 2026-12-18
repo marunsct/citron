@@ -191,6 +191,15 @@ module Citron
         end
         metric.('prompt_cache_store_budget_bytes', 'gauge', 'Bytes the store may hold now.', [[{}, s[:budget_bytes]]])
         metric.('prompt_cache_store_limit_bytes', 'gauge', 'Most bytes the store may grow to.', [[{}, s[:limit_bytes]]])
+        if s[:process_anon_bytes]
+          metric.('process_anon_bytes', 'gauge', 'Anonymous memory of the server process (RssAnon).', [[{}, s[:process_anon_bytes]]])
+        end
+        if s[:host_available_bytes]
+          metric.('host_memory_available_bytes', 'gauge', 'Memory the host has available (MemAvailable).', [[{}, s[:host_available_bytes]]])
+        end
+        if s[:host_floor_bytes]
+          metric.('host_memory_floor_bytes', 'gauge', 'Available host memory the prompt cache leaves alone.', [[{}, s[:host_floor_bytes]]])
+        end
       end
       out
     end

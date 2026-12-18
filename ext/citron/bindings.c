@@ -1,8 +1,13 @@
 #include "bindings.h"
+#include <ruby/thread.h>
 #include "weights.h"
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
+#include <stdlib.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 typedef struct {
     VALUE owner;
@@ -134,8 +139,45 @@ void citron_transfer_file(int fd, int64_t pos, char *p, size_t left, int restore
     }
 }
 
+#ifdef __GLIBC__
+static void *trim_without_gvl(void *unused) {
+    (void)unused;
+    return (void *)(intptr_t)malloc_trim(0);
+}
+#endif
+
+// Give the heap pages that free() kept back to the system. True if any were.
+static VALUE memory_trim(VALUE self) {
+#ifdef __GLIBC__
+    return rb_thread_call_without_gvl(trim_without_gvl, NULL, NULL, NULL) ? Qtrue : Qfalse;
+#else
+    return Qfalse;
+#endif
+}
+
+// The prompt cache holds many strings of 1 to 100 MB (KV rows, recurrent
+// states) that come and go on several threads. With glibc's defaults each
+// thread grows arenas of its own, and pieces under the dynamic mmap
+// threshold (up to 32 MB) are carved from them; freeing them leaves holes
+// the process keeps, so its memory grew far past what the cache held.
+// A fixed 8 MB threshold gives the large strings (KV rows) mappings of
+// their own, returned to the system on free, while the many ~1 MB state
+// pieces stay in the heap: a mapping each could reach vm.max_map_count.
+// Memory.trim returns the heap's free pages. A few arenas are enough for
+// the threads that allocate. The MALLOC_ARENA_MAX and
+// MALLOC_MMAP_THRESHOLD_ environment variables still win.
+static void tune_malloc(void) {
+#ifdef __GLIBC__
+    if (!getenv("MALLOC_MMAP_THRESHOLD_")) mallopt(M_MMAP_THRESHOLD, 8 << 20);
+    if (!getenv("MALLOC_ARENA_MAX")) mallopt(M_ARENA_MAX, 4);
+#endif
+}
+
 void Init_citron_native(void) {
     VALUE citron = rb_define_module("Citron");
+    tune_malloc();
+    VALUE memory = rb_define_module_under(citron, "Memory");
+    rb_define_singleton_method(memory, "trim", memory_trim, 0);
     buffer_class = rb_define_class_under(citron, "Buffer", rb_cObject);
     rb_undef_alloc_func(buffer_class);
     rb_define_method(buffer_class, "+", buffer_add, 1);

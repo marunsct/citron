@@ -74,6 +74,9 @@ module Citron
 
     def to_h = {gpu: @gpu_index, state: @state, slots: slots}
 
+    # Stop every request on this GPU at its next pause point (shutdown).
+    def cancel_all = @slot_scheduler.cancel_all
+
     def close
       @slot_scheduler.close
       @cache.close
