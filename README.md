@@ -93,6 +93,10 @@ All GPUs park conversations in one shared store in host RAM. `--cache-size` rese
 
 With `--pin-prefixes N`, Citron keeps up to N prompt openings that several conversations share, such as a long system prompt and tool list. Once two conversations that go on differently have prefilled the same opening, it is saved at its last 8192-token boundary, and every later conversation that starts with it, on any GPU and with or without a key, starts from the saved copy instead of prefilling it. The result is the same as prefilling. Pins share the cache's memory and are off by default (0). `/props` reports each GPU's state under `replicas`, and `/slots` gives each slot's `gpu`. With `CITRON_PROFILE=1`, each GPU thread reports its own totals.
 
+### Prompt cache metrics
+
+Each request's `timings` include `cache_path`, where its cached tokens came from (`live`: the conversation resident in its slot, `parked`: the host-RAM store, `pin`: a pinned opening, `none`), and `cache_reason`, why its prompt was or was not served whole: `hit`; `diverged`, with `cache_diverged_at` (the first token that differs from the cached history) and `cache_restored_at` (the checkpoint it resumed from; the tokens in between are prefilled again); `tools_or_effort_changed` (as diverged, but the key's previous request had another reasoning effort or tool list); `key_busy` (another request was using the same key); `evicted`; `key_not_found`; `no_key`; or `cache_prompt_false`. The server's log line for each request shows the same. `GET /metrics` gives totals in Prometheus text format, and `/props` the same under `prompt_cache`: prompt tokens cached and computed, requests by path and reason, tokens recomputed between divergence and checkpoint, parks, restores, pin restores and moves between GPUs, evictions by cause (`count`, `bytes`, `replaced`, `shadow`, `pin`), divergences of a key's history and the cached tokens they discard, and the store's bytes and entries.
+
 ### Command-line Mode
 
 Without `--listen`, Citron reads a prompt from stdin and writes its response to stdout.

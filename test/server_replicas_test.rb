@@ -72,6 +72,21 @@ class ServerReplicasTest < Minitest::Test
     end
   end
 
+  def test_props_and_metrics_report_the_shared_prompt_cache
+    store = Citron::SessionStore.new(ram_mib: 1)
+    @server.instance_variable_set(:@store, store)
+    store.stats.request(Citron::CacheStats::Outcome.new('parked', 'hit', nil, nil, 0, nil), cached: 7, computed: 3)
+    cache = get('/props').fetch('prompt_cache')
+    assert_equal({'cached' => 7, 'computed' => 3}, cache['prompt_tokens'])
+    assert_equal 1, cache.dig('paths', 'parked')
+    assert_equal [0, 1024**2], cache['store'].values_at('parked_entries', 'budget_bytes')
+    res = Net::HTTP.get_response(URI("http://127.0.0.1:#{@port}/metrics"))
+    assert_equal 'text/plain; version=0.0.4; charset=utf-8', res['Content-Type']
+    assert_includes res.body, %(citron_prompt_cache_reason_total{reason="hit"} 1\n)
+  ensure
+    store&.close
+  end
+
   def test_requests_spread_over_both_gpus_and_run_at_the_same_time
     a = Thread.new { post(prompt_cache_key: 'a') }
     assert_equal 'a', @caches[0].started.pop # First listed GPU wins the tie.
