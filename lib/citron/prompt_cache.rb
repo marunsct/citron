@@ -195,10 +195,27 @@ module Citron
 
     # Prefer the slot that holds this conversation, then the longest shared
     # prefix, then an empty slot, then the least recently used one.
+    #
+    # Several slots may hold the same key: agents that share one (a stage
+    # and the subagents it runs) each keep their own branch. A keyed request
+    # takes the branch it shares most with, or an empty slot when even that
+    # branch would lose more than half of itself (#branch?), so the other
+    # agent's history stays resident.
     private def acquire(key, ids, reuse)
       free = (0...@slots).reject { |s| @busy[s] }
       raise 'no free slot' if free.empty?
-      slot = free.find { |s| key && slot_key(s) == key }
+      slot = nil
+      if key
+        mine = free.select { |s| slot_key(s) == key }.map { |s| [SessionStore.common_prefix(slot_tokens(s), ids), s] }
+        common, slot = mine.max_by { |n, s| [n, -s] }
+        if slot && reuse && branch?(slot_tokens(slot), common)
+          empty = free.find { |s| slot_tokens(s).empty? }
+          if empty
+            slot = empty
+            @store.stats.count(:branches)
+          end
+        end
+      end
       if !slot && reuse && !key
         best = free.filter_map do |s|
           next unless slot_key(s).nil?
@@ -653,10 +670,16 @@ module Citron
       [n, checkpoints.keys.select { |pos| pos <= n }.max || 0]
     end
 
+    # Whether a request that shares common tokens with history starts
+    # another branch: it would discard more than half of the history.
+    def branch?(history, common) = !history.empty? && common*2 < history.size
+
     def select_session(key, ids, boundary, reuse, busy: false, header: nil)
       live = @target.tokens
       same = reuse && key == @key
       common, active = same ? match(live,@checkpoints,ids,boundary) : [0,0]
+      # Another agent's branch of the same key: park it rather than overwrite it.
+      fork = same && key && branch?(live, common)
       # The history this request continues, as [its size, the prefix it
       # shares with the prompt]; only to explain the outcome.
       history = [live.size, common] if same && !live.empty? && (key || common.positive?)
@@ -684,13 +707,14 @@ module Citron
       if best
         # Every row is uploaded again, even those the slot already held.
         @rewritten = true
-        resume(best,position)
+        resume(best,position,keep_live:fork)
       elsif pin
         @rewritten = true
-        return restore_pin(pin, key, active)
-      elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size))
+        return restore_pin(pin, key, active, keep_live:fork)
+      elsif !live.empty? && (key != @key || fork || (reuse && !key && active*2 < live.size))
         park
       end
+      @store.stats.count(:branches) if fork
       if !best && key != @key
         # Different explicit identities have independent rollback histories.
         self.checkpoints = {}
@@ -701,27 +725,32 @@ module Citron
     # Why the prompt was or was not served whole (CacheStats::REASONS).
     def explain(reuse, key, history, position, path, busy, header)
       stats = @store.stats
+      # The headers this key's recent requests had (one per branch, roughly).
       previous = stats.swap_header(key, header)
+      changed = previous && !previous.include?(header)
       return CacheStats::Outcome.new('none', 'cache_prompt_false', nil, nil, 0, nil) unless reuse
       if history
         size, common = history
         return CacheStats::Outcome.new(path, 'hit', nil, nil, 0, nil) if common == size
-        reason = previous && previous != header ? 'tools_or_effort_changed' : 'diverged'
+        reason = changed ? 'tools_or_effort_changed' : 'diverged'
         return CacheStats::Outcome.new(path, reason, common, position, [common-position,0].max, key && size-common)
       end
       reason = if busy then 'key_busy'
                elsif !key then 'no_key'
                elsif stats.take_evicted(key) then 'evicted'
+               elsif previous then changed ? 'tools_or_effort_changed' : 'diverged'
                else 'key_not_found'
                end
+      # A new branch of a known key (its other branches are elsewhere).
+      return CacheStats::Outcome.new(path, reason, 0, position, 0, nil) if previous && reason != 'evicted' && reason != 'key_busy'
       CacheStats::Outcome.new(path, reason, nil, nil, 0, nil)
     end
 
     # Start this request from a pinned opening (SessionStore#pin_for). The
     # pin stays in the store for the next conversation.
-    def restore_pin(pin, key, active)
+    def restore_pin(pin, key, active, keep_live: false)
       same = key && key == @key
-      park unless @target.tokens.empty? || same
+      park unless @target.tokens.empty? || (same && !keep_live)
       size = pin.tokens.size
       Profile.time('turn/pin restore') do
         @target.transfer_kv(size,pin.kv,size)
@@ -759,8 +788,10 @@ module Citron
       @store.pin(Parked.new(nil,prefix,kv,target,draft,{},bytes,false,layout), @pin_limit, self)
     end
 
-    def resume(entry,position)
-      park unless entry.key && entry.key == @key
+    # keep_live: park the live conversation even if it has entry's key
+    # (another branch of it).
+    def resume(entry,position,keep_live: false)
+      park unless entry.key && entry.key == @key && !keep_live
       @target.transfer_kv(position,entry.kv,entry.tokens.size)
       @target.tokens.replace(entry.tokens.first(position))
       state = position == entry.tokens.size ? [entry.target,entry.draft] : entry.checkpoints.fetch(position)
@@ -801,7 +832,7 @@ module Citron
       shadow = take_shadow(@live)
       # A copy of the conversation the slot held before is no use.
       shadow = nil if shadow && shadow.key != @key
-      @store.make_room(@key, max_entries-1, bytes, self)
+      @store.make_room(@key, max_entries-1, bytes, self, tokens)
       kv = @file_backed ? SpillFile.open : []
       begin
         @copied = shadow ? [shadow.tokens.size, @dirty[@live] || shadow.tokens.size].min : 0

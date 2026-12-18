@@ -17,8 +17,9 @@ module Citron
     #   diverged:                the prompt differs from the history at
     #                            diverged_at; restored_at is the checkpoint
     #                            the recurrent state went back to
-    #   tools_or_effort_changed: as diverged, but the key's last request had
-    #                            another reasoning effort or tool list
+    #   tools_or_effort_changed: as diverged, but none of the key's recent
+    #                            requests had this reasoning effort and tool
+    #                            list (agents sharing a key each have theirs)
     #   key_busy:                another request was using this key
     #   evicted:                 this key's parked entry was evicted
     #   key_not_found:           nothing held for this key
@@ -72,13 +73,17 @@ module Citron
       @lock.synchronize { @in_flight.delete(key) if (@in_flight[key] -= 1) <= 0 }
     end
 
-    # Record header (a fingerprint of the reasoning effort and tools) for
-    # key; returns the one its previous request had, if remembered.
+    # Headers remembered per key: one for each agent that shares it, mostly.
+    HEADERS = 4
+
+    # Record header (a fingerprint of the reasoning effort and tools, nil
+    # if unknown) for key; returns the distinct headers of its recent
+    # requests, most recent first, or nil for a key not seen before.
     def swap_header(key, header)
-      return unless key && header
+      return unless key
       @lock.synchronize do
         previous = @headers.delete(key)
-        @headers[key] = header
+        @headers[key] = ([header] + (previous || []).reject { |h| h == header }).first(HEADERS)
         @headers.shift while @headers.size > KEYS
         previous
       end
@@ -131,7 +136,7 @@ module Citron
          prompt_tokens: {cached: c[:cached_tokens], computed: c[:computed_tokens]},
          recomputed_tokens: c[:recomputed_tokens],
          paths: @paths.dup, reasons: @reasons.dup,
-         parks: c[:parks], restores: c[:restores], pin_restores: c[:pin_restores], moves: c[:moves],
+         parks: c[:parks], restores: c[:restores], branches: c[:branches], pin_restores: c[:pin_restores], moves: c[:moves],
          evictions: @evictions.dup,
          divergences: c[:divergences], divergence_discarded_tokens: c[:discarded_tokens],
          key_busy: c[:key_busy],
@@ -161,6 +166,8 @@ module Citron
               h[:reasons].map { |reason, n| [{reason: reason}, n] })
       metric.('prompt_cache_parks_total', 'counter', 'Conversations parked in the store.', [[{}, h[:parks]]])
       metric.('prompt_cache_restores_total', 'counter', 'Parked conversations restored to a GPU.', [[{}, h[:restores]]])
+      metric.('prompt_cache_branches_total', 'counter',
+              'Requests that started another branch of their key and kept the existing one.', [[{}, h[:branches]]])
       metric.('prompt_cache_pin_restores_total', 'counter', 'Pinned openings restored to a GPU.', [[{}, h[:pin_restores]]])
       metric.('prompt_cache_moves_total', 'counter', 'Idle conversations parked to move to another GPU.', [[{}, h[:moves]]])
       metric.('prompt_cache_evictions_total', 'counter', 'Store entries dropped, by cause.',

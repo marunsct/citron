@@ -230,18 +230,41 @@ module Citron
       end
     end
 
-    # Make room for an entry of bytes from cache (the one discarding), and
-    # drop any older entry with the same key.
-    def make_room(key, count, bytes, cache)
+    # Make room for an entry of bytes from cache (the one discarding) that
+    # holds tokens for key. An older entry of the same key goes if it is an
+    # earlier state of the same branch (it shares at least half of itself
+    # with tokens); other branches of the key stay, up to BRANCHES in all.
+    # Agents that share one key (a stage and the subagents it runs) each
+    # keep their own history that way.
+    def make_room(key, count, bytes, cache, tokens = nil)
       @lock.synchronize do
-        if key && (old = @entries.find { |entry| entry.key == key })
-          @entries.delete(old)
-          discard(old, cache)
-          @stats.evicted('replaced')
+        if key
+          mine = @entries.select { |entry| entry.key == key }
+          stale = mine.select { |entry| tokens.nil? || SessionStore.same_branch?(entry.tokens, tokens) }
+          stale += (mine - stale).first([mine.size - stale.size - (BRANCHES-1), 0].max)
+          stale.each do |old|
+            @entries.delete(old)
+            discard(old, cache)
+            @stats.evicted('replaced')
+          end
         end
         trim(count, bytes, cache)
       end
     end
+
+    # Histories kept per key in the store: one per agent sharing the key.
+    BRANCHES = 4
+
+    # Tokens a and b share from the start.
+    def self.common_prefix(a, b)
+      n = 0
+      max = [a.size, b.size].min
+      n += 1 while n < max && a[n] == b[n]
+      n
+    end
+
+    # Whether newer continues old's conversation: it keeps at least half of old.
+    def self.same_branch?(old, newer) = !old.empty? && common_prefix(old, newer)*2 >= old.size
 
     def add(entry) = @lock.synchronize { @entries << entry }
 

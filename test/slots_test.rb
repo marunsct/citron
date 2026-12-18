@@ -72,6 +72,37 @@ class SlotsTest < Minitest::Test
     end
   end
 
+  # A stage and a subagent it runs send the same key with different
+  # prompts: each keeps its own slot, and neither overwrites the other.
+  def test_agents_sharing_a_key_keep_a_slot_each
+    with_cache(3) do |cache, _|
+      main = (1..40).to_a
+      sub = [1,2,3] + (500..540).to_a
+      assert_equal 0, warm(cache,main,'S')
+      assert_equal 0, warm(cache,sub,'S')
+      assert_equal main.size-1, warm(cache,main+[0],'S')
+      assert_equal sub.size-1, warm(cache,sub+[0],'S')
+      assert_empty cache.instance_variable_get(:@parked)
+      assert_equal 1, cache.store.stats.to_h[:branches]
+      assert_equal %w[S S], cache.residents.map(&:key).compact
+    end
+  end
+
+  # Without an empty slot, the other branch is parked, not overwritten.
+  def test_a_branch_of_a_key_parks_the_other_when_no_slot_is_empty
+    with_cache(1) do |cache, _|
+      main = (1..40).to_a
+      sub = [1,2,3] + (500..540).to_a
+      warm(cache,main,'S')
+      assert_equal 0, warm(cache,sub,'S')
+      assert_equal [main.size-1], cache.instance_variable_get(:@parked).map { |e| e.tokens.size }
+      assert_equal main.size-1, warm(cache,main+[0],'S')
+      # Resuming main parked the subagent's branch in turn.
+      assert_equal sub.size-1, warm(cache,sub+[0],'S')
+      assert_equal main.size, warm(cache,main+[0,7],'S')
+    end
+  end
+
   def test_unkeyed_requests_find_their_prefix_in_any_slot
     with_cache(3) do |cache, _|
       a = (1..40).to_a

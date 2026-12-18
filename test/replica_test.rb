@@ -31,6 +31,23 @@ class ReplicaTest < Minitest::Test
     replicas&.each { |r| r.slot_scheduler.close }
   end
 
+  # Agents sharing a key keep a branch each, maybe on different GPUs: the
+  # request goes to the branch its prompt continues.
+  def test_router_sends_a_keyed_request_to_the_branch_it_continues
+    replicas = [replica(0), replica(1)]
+    main = (1..640).to_a
+    sub = (1000..1640).to_a
+    resident = ->(slot, tokens) { Citron::PromptCache::Resident.new(slot, 'S', tokens.size, Citron::PromptCache.chain(tokens), false) }
+    replicas[0].define_singleton_method(:residents) { [resident.(0, main)] }
+    replicas[1].define_singleton_method(:residents) { [resident.(0, sub)] }
+    router = Citron::Router.new(replicas)
+    ask = ->(ids) { router.choose([[0, 0], [1, 0]], Citron::Router::Request.new('S', Citron::PromptCache.chain(ids), true)) }
+    assert_equal 0, ask.(main + [1])
+    assert_equal 1, ask.(sub + [1])
+  ensure
+    replicas&.each { |r| r.slot_scheduler.close }
+  end
+
   def test_load_records_graphs_on_the_gpu_thread
     cache = LoadingCache.new
     r = Citron::Replica.new(0, cache, Citron::SlotScheduler.new(1, name: 'citron-gpu3'), gpu_index: 3, state: :loading)

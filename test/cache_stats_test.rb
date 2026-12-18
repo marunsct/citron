@@ -113,6 +113,47 @@ class CacheStatsTest < Minitest::Test
     end
   end
 
+  # One key, two agents (a stage and its subagent) with their own system
+  # prompt and tools: each returns to its own history.
+  def test_agents_sharing_a_key_keep_their_own_history
+    with_cache do |c, stats|
+      main = (0...17000).to_a
+      sub = main.first(9) + (100_000...112_000).to_a
+      warm(c, main, 'S', header: 1)
+      n, o = warm(c, sub, 'S', header: 2)
+      assert_equal [0, ['none', 'tools_or_effort_changed', 9, 0]], [n, summary(o)]
+      n, o = warm(c, main+[5], 'S', header: 1)
+      assert_equal [main.size-1, ['parked', 'hit', nil, nil]], [n, summary(o)]
+      n, o = warm(c, sub+[5], 'S', header: 2)
+      assert_equal [sub.size-1, ['parked', 'hit', nil, nil]], [n, summary(o)]
+      # A late edit in the main branch is a divergence, not a header change.
+      edit = main+[5,6]
+      edit[12000] = -1
+      n, o = warm(c, edit, 'S', header: 1)
+      assert_equal [8192, ['parked', 'diverged', 12000, 8192]], [n, summary(o)]
+      h = stats.to_h
+      assert_equal 4, h[:branches]
+      assert_equal 0, h[:evictions]['replaced']
+    end
+  end
+
+  def test_a_key_keeps_at_most_four_branches_and_replaces_older_states_of_one
+    with_cache(sessions: 8) do |c, stats|
+      branches = (0...5).map { |b| [7, b] + Array.new(30) { |i| b*100+i } }
+      branches.each { |ids| warm(c, ids, 'S') }
+      warm(c, [9,9,9], 'T') # parks the last branch
+      parked = c.store.entries.select { |e| e.key == 'S' }
+      assert_equal 4, parked.size
+      assert_equal 1, stats.to_h[:evictions]['replaced']
+      # The oldest branch went.
+      refute parked.any? { |e| e.tokens.first(2) == [7,0] }
+      # The same branch parked again replaces its older state.
+      warm(c, branches[4]+[1], 'S')
+      warm(c, [9,9,9,9], 'T')
+      assert_equal 4, c.store.entries.count { |e| e.key == 'S' }
+    end
+  end
+
   def test_evicted_key_is_reported_once
     with_cache(sessions: 2) do |c, stats|
       %w[A B C].each { |k| warm(c, [1,k.ord,3], k) }
