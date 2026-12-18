@@ -1,5 +1,6 @@
 require 'tmpdir'
 require_relative 'generation'
+require_relative 'cache_stats'
 require_relative 'profile'
 
 module Citron
@@ -81,6 +82,10 @@ module Citron
     # CITRON_SLOT_TRACE=1 logs the cost of every slot switch.
     TRACE = ENV['CITRON_SLOT_TRACE'] == '1'
     attr_reader :cached_tokens, :slots
+    # How the last request's prompt was served (CacheStats::Outcome).
+    attr_reader :outcome
+    # Counters for every request this cache served (CacheStats).
+    attr_reader :stats
 
     # batched: decoding requests in different slots share one step of the
     # GPU (Qwen4Verifier#step_batch) when they run under a SlotScheduler.
@@ -108,11 +113,13 @@ module Citron
       @session_limit, @budget = sessions, ram_mib*1024**2
       @parked = []
       @checkpoints = {}
+      @stats = CacheStats.new
       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
     end
 
     def close
-      trim_parked(0,0)
+      # Not evictions: nothing is counted.
+      discard(@parked.shift) until @parked.empty?
       release_graph
       @spill&.close
     end
@@ -258,7 +265,11 @@ module Citron
 
     # pause, when given, is called where this request may give the GPU to
     # another one: between prefill chunks and every few decoded tokens.
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, &emit)
+    # header: a fingerprint of what leads the prompt (reasoning effort and
+    # tools), only used to explain misses (CacheStats).
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, header: nil, &emit)
+      stats = @stats
+      busy_key = stats.begin_key(key)
       sampling = sampling.for_generation(@vocab, ids)
       bind(ids.size-1)
       graphs = @lifetime
@@ -278,7 +289,7 @@ module Citron
         @target.sampling = sampling
       end
       boundary = ids.size - 1
-      position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse) }
+      position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse,busy:busy_key,header:header) }
       Profile.time('turn/rewind') do
         unless position == @target.position
           target_state, draft_state = saved_state(@checkpoints[position])
@@ -291,6 +302,8 @@ module Citron
       @key = key
       @cached_tokens = @target.position
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
+      stats.request(@outcome, cached: @cached_tokens, computed: fresh)
+      timings.cache_outcome = @outcome if timings.respond_to?(:cache_outcome=)
       timings&.start_prompt(fresh, @cached_tokens)
       @drafter&.flush_injection
       while @target.position < boundary
@@ -370,6 +383,7 @@ module Citron
         @busy[slot] = false
         @decoding[slot] = false
       end
+      stats&.end_key(key)
     end
 
     # Run every waiting decode step: up to 8 rows share one batched step;
@@ -563,27 +577,42 @@ module Citron
       end
     end
 
-    def reusable(tokens, checkpoints, ids, boundary)
+    # The prefix tokens shares with ids (up to boundary), and the position
+    # the cache can resume from: all of tokens if they match whole, or else
+    # the last checkpoint within the shared prefix.
+    def match(tokens, checkpoints, ids, boundary)
       n = 0
       max = [tokens.size,boundary].min
       n += 1 while n < max && ids[n] == tokens[n]
-      return n if n == tokens.size
-      checkpoints.keys.select { |pos| pos <= n }.max || 0
+      return [n,n] if n == tokens.size
+      [n, checkpoints.keys.select { |pos| pos <= n }.max || 0]
     end
 
-    def select_session(key, ids, boundary, reuse)
+    def select_session(key, ids, boundary, reuse, busy: false, header: nil)
       live = @target.tokens
-      active = reuse && key == @key ? reusable(live,@checkpoints,ids,boundary) : 0
+      same = reuse && key == @key
+      common, active = same ? match(live,@checkpoints,ids,boundary) : [0,0]
+      # The history this request continues, as [its size, the prefix it
+      # shares with the prompt]; only to explain the outcome.
+      history = [live.size, common] if same && !live.empty? && (key || common.positive?)
+      shared = {}.compare_by_identity
       best = nil
       position = active
       if reuse
         @parked.each do |entry|
           next unless entry.key == key
-          n = reusable(entry.tokens,entry.checkpoints,ids,boundary)
+          c, n = match(entry.tokens,entry.checkpoints,ids,boundary)
+          shared[entry] = [entry.tokens.size, c]
           next if key.nil? && n*4 < entry.tokens.size
           best, position = entry, n if n > position
         end
       end
+      if best
+        history = shared[best]
+      elsif key && !history
+        history = shared.values.max_by(&:last)
+      end
+      @outcome = explain(reuse, key, history, position, best ? 'parked' : position.positive? ? 'live' : 'none', busy, header)
       if best
         @parked.delete_if { |entry| entry.equal?(best) }
         resume(best,position)
@@ -597,6 +626,24 @@ module Citron
       position
     end
 
+    # Why the prompt was or was not served whole (CacheStats::REASONS).
+    def explain(reuse, key, history, position, path, busy, header)
+      previous = @stats.swap_header(key, header)
+      return CacheStats::Outcome.new('none', 'cache_prompt_false', nil, nil, 0, nil) unless reuse
+      if history
+        size, common = history
+        return CacheStats::Outcome.new(path, 'hit', nil, nil, 0, nil) if common == size
+        reason = previous && previous != header ? 'tools_or_effort_changed' : 'diverged'
+        return CacheStats::Outcome.new(path, reason, common, position, [common-position,0].max, key && size-common)
+      end
+      reason = if busy then 'key_busy'
+               elsif !key then 'no_key'
+               elsif @stats.take_evicted(key) then 'evicted'
+               else 'key_not_found'
+               end
+      CacheStats::Outcome.new(path, reason, nil, nil, 0, nil)
+    end
+
     def resume(entry,position)
       park unless entry.key && entry.key == @key
       @target.transfer_kv(position,entry.kv,entry.tokens.size)
@@ -608,6 +655,7 @@ module Citron
       self.checkpoints = {}
       @checkpoints = entry.checkpoints.select { |n,_| n <= position }
       @checkpoints.each_value { |t,_| @spill.retain(t.first) } if @file_backed
+      @stats.count(:restores)
     ensure
       discard(entry)
     end
@@ -624,8 +672,24 @@ module Citron
     end
 
     def trim_parked(count, reserved_bytes)
-      discard(@parked.shift) while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
+      while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
+        cause = @parked.size > count ? 'count' : 'bytes'
+        entry = @parked.shift
+        discard(entry)
+        @stats.evicted(cause, entry.key)
+      end
     end
+
+    # What the cache holds in host memory now, for metrics; read from
+    # other threads, so only approximate while a request runs. There are
+    # no background copies or pins on this branch.
+    def occupancy
+      parked = @parked.dup
+      checkpoints = @target ? (@checkpoints.size + @idle.sum { |entry| entry ? entry.checkpoints.size : 0 }) * state_bytes : 0
+      {parked_bytes: parked.sum(&:bytes), parked_entries: parked.size, shadow_bytes: 0, shadow_entries: 0, pin_bytes: 0, pin_entries: 0,
+       checkpoint_bytes: checkpoints, budget_bytes: @budget, limit_bytes: @budget}
+    end
+    public :occupancy
 
     def park(max_entries = @session_limit-1)
       tokens = @target.tokens
@@ -635,6 +699,7 @@ module Citron
       if @key && (old = @parked.find { |entry| entry.key == @key })
         @parked.delete(old)
         discard(old)
+        @stats.evicted('replaced')
       end
       points = @checkpoints.dup
       # A prefill-only request already saved the live end of the sequence.
@@ -658,6 +723,7 @@ module Citron
         kv.close if @file_backed
         raise
       end
+      @stats.parked(@key)
       @parked << Parked.new(@key,tokens.dup,kv,target,draft,points,bytes,owned)
     end
 
