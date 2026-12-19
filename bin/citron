@@ -88,11 +88,19 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-disk-size must be positive' unless v.positive?
     server_options[:cache_disk_mib] = v
   end
+  opts.on('--cache-disk-save-seconds N', Float, 'Seconds a shutdown may spend writing the prompt cache to disk (default 30)') do |v|
+    raise OptionParser::InvalidArgument, 'cache-disk-save-seconds must be nonnegative' if v.negative?
+    server_options[:cache_disk_save] = v
+  end
+  opts.on('--shutdown-grace N', Float, 'Seconds running requests may take to finish when the server is asked to stop, before they are cancelled (default 5)') do |v|
+    raise OptionParser::InvalidArgument, 'shutdown-grace must be nonnegative' if v.negative?
+    server_options[:shutdown_grace] = v
+  end
   opts.on('--cache-disk-ttl HOURS', Float, 'Hours a disk entry stays usable (default 24)') do |v|
     raise OptionParser::InvalidArgument, 'cache-disk-ttl must be positive' unless v.positive?
     server_options[:cache_disk_ttl] = v
   end
-  opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB (default 8192)') do |v|
+  opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB, less while the host keeps under a tenth of its memory (at least 4 GiB) available (default 8192)') do |v|
     raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
@@ -129,8 +137,9 @@ begin
     abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
     abort 'draft file not found' if draft && !File.file?(draft)
     require_relative '../lib/citron/server'
-    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server|
-      %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
+    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server, app|
+      # The first signal stops the server cleanly; a second one exits at once.
+      %w[INT TERM].each { |signal| trap(signal) { app.stop(server) } }
     end
   else
     abort 'Server options require --listen' unless server_options.empty?

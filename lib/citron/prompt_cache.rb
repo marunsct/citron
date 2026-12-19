@@ -3,6 +3,7 @@ require_relative 'generation'
 require_relative 'cache_stats'
 require_relative 'profile'
 require_relative 'disk_tier'
+require_relative 'host_memory'
 
 module Citron
   # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
@@ -136,7 +137,8 @@ module Citron
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
-      @session_limit, @budget = sessions, ram_mib*1024**2
+      @session_limit = sessions
+      @memory = HostMemory.new(ram_mib*1024**2)
       @parked = []
       @checkpoints = {}
       @stats = CacheStats.new
@@ -779,6 +781,7 @@ module Citron
     def parked_bytes = @parked.sum(&:bytes)
 
     def discard(entry)
+      @memory.released(entry.bytes)
       recycle(entry.target.first) if entry.owned && entry.target.is_a?(Array)
       return unless @file_backed
       entry.kv.close
@@ -787,13 +790,45 @@ module Citron
     end
 
     def trim_parked(count, reserved_bytes)
-      while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
+      while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > budget)
         cause = @parked.size > count ? 'count' : 'bytes'
         entry = @parked.shift
         discard(entry)
         @stats.evicted(cause, entry.key)
       end
     end
+
+    attr_reader :memory
+
+    # Host bytes held: parked entries and the checkpoints of every slot.
+    # Read from other threads too, so only approximate while a request runs.
+    def held_bytes
+      parked = @parked.dup.sum(&:bytes)
+      parked + (@target ? (@checkpoints.size + @idle.sum { |entry| entry ? entry.checkpoints.size : 0 }) * state_bytes : 0)
+    rescue StandardError
+      parked || 0
+    end
+
+    # Bytes the cache may hold now (HostMemory#budget).
+    def budget = @memory.budget(held_bytes)
+
+    # Whether the cache holds more than the host can spare now.
+    def pressure? = held_bytes > budget
+
+    # Trim parked entries to the budget, on the GPU thread (the server's
+    # watcher asks for it between requests), and hand the memory back.
+    # Returns the bytes trimmed away.
+    def relieve
+      before = held_bytes
+      limit = budget
+      return 0 if before <= limit
+      trim_parked(Float::INFINITY, before - parked_bytes)
+      after = held_bytes
+      @memory.report(before, after, limit)
+      @memory.release(force: after < before)
+      before - after
+    end
+    public :held_bytes, :budget, :pressure?, :relieve
 
     # What the cache holds in host memory now, for metrics; read from
     # other threads, so only approximate while a request runs. There are
@@ -802,7 +837,8 @@ module Citron
       parked = @parked.dup
       checkpoints = @target ? (@checkpoints.size + @idle.sum { |entry| entry ? entry.checkpoints.size : 0 }) * state_bytes : 0
       {parked_bytes: parked.sum(&:bytes), parked_entries: parked.size, shadow_bytes: 0, shadow_entries: 0, pin_bytes: 0, pin_entries: 0,
-       checkpoint_bytes: checkpoints, budget_bytes: @budget, limit_bytes: @budget, **(@disk ? @disk.occupancy : {})}
+       checkpoint_bytes: checkpoints, budget_bytes: budget, limit_bytes: @memory.limit, **@memory.to_h,
+       **(@disk ? @disk.occupancy : {})}
     end
     public :occupancy
 
@@ -810,7 +846,7 @@ module Citron
       tokens = @target.tokens
       return if tokens.empty? || max_entries.zero?
       bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
-      return if bytes > @budget
+      return if bytes > budget
       if @key
         # Older states of this branch go; other branches of the key stay,
         # up to BRANCHES in all.
@@ -826,7 +862,7 @@ module Citron
       points = @checkpoints.dup
       # A prefill-only request already saved the live end of the sequence.
       tip = points.delete(tokens.size)
-      points.shift until points.empty? || bytes + points.size*state_bytes <= @budget
+      points.shift until points.empty? || bytes + points.size*state_bytes <= budget
       bytes += points.size*state_bytes
       trim_parked(max_entries-1, bytes)
       kv = @file_backed ? SpillFile.open : []
@@ -852,11 +888,11 @@ module Citron
     def checkpoint(position)
       kept = @checkpoints.select { |n,_| n % SPACING == 0 || n >= position - FINE_WINDOW }
       bytes = state_bytes
-      if bytes > @budget
+      if bytes > budget
         self.checkpoints = kept
         return
       end
-      kept.shift while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + parked_bytes + idle_checkpoint_bytes > @budget)
+      kept.shift while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + parked_bytes + idle_checkpoint_bytes > budget)
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = snapshot
