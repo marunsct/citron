@@ -5,6 +5,7 @@ require_relative '../lib/citron/server'
 class ServerTest < Minitest::Test
   Request = Struct.new(:path,:request_method,:body) do
     def [](name) = (name == 'content-type' ? 'application/json' : nil)
+    def query = {}
   end
   Response = Struct.new(:status,:body,:chunked) do
     def []=(key,value)
@@ -143,6 +144,52 @@ class ServerTest < Minitest::Test
     @server.handle(Request.new('/metrics', 'GET', ''), res)
     assert_includes res.body, %(citron_prompt_tokens_total{source="cached"} 4\n)
     assert_includes res.body, %(citron_prompt_cache_store_entries{kind="parked"} 0\n)
+  end
+
+  def test_requests_are_logged_for_stats_and_the_dashboard
+    capture_io do
+      request({prompt: 'Hi', stream: true}, '/v1/completions', pieces: %w[a b c])
+      request({messages: [{role: 'user', content: 'Hi'}], prompt_cache_key: 'agent-1'}, pieces: %w[x y])
+    end
+    records = @server.request_log.records
+    assert_equal 2, records.size
+    first, second = records
+    assert_equal ['ok', 'stop', 3, 2], first.values_at('status', 'finish_reason', 'generated_tokens', 'prompt_tokens')
+    assert_equal Digest::SHA256.hexdigest('agent-1')[0, 8], second['key']
+    assert_empty @server.live_requests
+
+    res = Response.new(200)
+    @server.handle(Request.new('/stats', 'GET', ''), res)
+    stats = JSON.parse(res.body)
+    assert_equal 2, stats.dig('summary', 'requests')
+    assert_equal 5, stats.dig('summary', 'generated_tokens')
+    assert_equal [second['id'], first['id']], stats['recent'].map { |r| r['id'] }
+    assert_equal({'slots' => 1, 'busy' => 0, 'queued' => 0}, stats['current'].slice('slots', 'busy', 'queued'))
+    assert_equal 60, stats.dig('series', 'requests').size
+
+    res = Response.new(200)
+    @server.handle(Request.new('/stats/requests', 'GET', ''), res)
+    assert_equal 2, JSON.parse(res.body).size
+
+    res = Response.new(200)
+    @server.handle(Request.new('/dashboard', 'GET', ''), res)
+    assert_match(/<title>Citron dashboard/, res.body)
+  end
+
+  def test_live_requests_show_their_phase
+    timings = Citron::Server::Timings.new
+    @server.send(:track, {id: 'r1', key: nil, timings: timings})
+    assert_equal 'queued', @server.live_requests.first[:phase]
+    timings.start_prompt(100, 20)
+    timings.advance_prompt(30)
+    live = @server.live_requests.first
+    assert_equal ['prefill', 120, 50], live.values_at(:phase, :prompt_tokens, :processed)
+    timings.finish_prompt
+    timings.record_token
+    assert_equal 'decode', @server.live_requests.first[:phase]
+    @server.send(:untrack, @server.instance_variable_get(:@live)['r1'], Citron::Scheduler::Cancelled.new)
+    assert_empty @server.live_requests
+    assert_equal 'cancelled', @server.request_log.records.last['status']
   end
 
   def test_live_timings_and_request_log
