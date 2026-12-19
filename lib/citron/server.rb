@@ -7,6 +7,8 @@ require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
 require_relative 'replica'
+require_relative 'request_log'
+require_relative 'dashboard'
 require_relative 'scheduler'
 require_relative 'slot_scheduler'
 
@@ -77,6 +79,28 @@ module Citron
         {draft_rounds: rounds, draft_n: proposed, draft_n_accepted: accepted, draft_batched_n: batched}
       end
 
+      # Where a running request is now, for the dashboard: queued (nil
+      # until its prefill starts), prefilling, or decoding, with its rates
+      # so far. Read from another thread; each field is written whole.
+      def live
+        return {phase: 'queued'} unless @start
+        now = clock
+        total = @cache_n + @prompt_n
+        unless @decode_start
+          done = @processed - @cache_n
+          ms = now - @start
+          return {phase: 'prefill', prompt_tokens: total, cached_tokens: @cache_n, processed: @processed,
+                  prefill_ms: ms.round, prefill_per_second: ms.positive? ? (1000.0 * done / ms).round(1) : 0.0}
+        end
+        prompt_ms = @decode_start - @start
+        steps = [@predicted_n - 1, 0].max
+        decode_ms = steps.positive? ? @last_token - @decode_start : 0.0
+        {phase: 'decode', prompt_tokens: total, cached_tokens: @cache_n, processed: total, prefill_ms: prompt_ms.round,
+         prefill_per_second: prompt_ms.positive? && @prompt_n.positive? ? (1000.0 * @prompt_n / prompt_ms).round(1) : 0.0,
+         generated: @predicted_n, decode_ms: (now - @decode_start).round,
+         decode_per_second: decode_ms.positive? ? (1000.0 * steps / decode_ms).round(1) : 0.0}
+      end
+
       private def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
     end
 
@@ -122,14 +146,21 @@ module Citron
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
       raise ArgumentError, 'Build the llama.cpp chat UI with rake chat_ui' unless ui
-      app = new(path, **options)
+      log = RequestLog.new(options.delete(:request_log), hours: options.delete(:request_log_hours) || RequestLog::DEFAULT_HOURS)
+      # The server's own log goes to hourly files beside the request log too.
+      $stderr = log.tee($stderr)
+      app = new(path, request_log: log, **options)
       server = app.http(host, port, ui)
       yield server, app if block_given?
       url_host = host.include?(':') ? "[#{host}]" : host
-      warn "Citron chat UI at http://#{url_host}:#{port}/"
+      app.start_snapshots
+      warn "Citron chat UI at http://#{url_host}:#{port}/, dashboard at http://#{url_host}:#{port}/dashboard"
+      warn format('citron: request log in %s, kept %g hours (%d records loaded)', log.dir, log.hours, log.size) if log.dir
       server.start
     ensure
       app&.close
+      log&.close
+      $stderr = $stderr.instance_variable_get(:@io) if $stderr.is_a?(RequestLog::Tee)
     end
 
     # gpu_index: one Vulkan GPU index (or nil for the default GPU), or an
@@ -144,7 +175,10 @@ module Citron
                    queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2, draft_batch_adapt: false,
                    cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
                    cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true,
-                   share_prefixes: true, **sampling_options)
+                   share_prefixes: true, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS, **sampling_options)
+      # A directory, or a RequestLog that Server.listen made.
+      @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
+      @started_at = Time.now
       @cache_disk_save, @shutdown_grace = cache_disk_save, shutdown_grace
       @stable_header = stable_header
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
@@ -222,6 +256,7 @@ module Citron
       @loader&.join
       @store&.close
       @images&.close
+      @request_log&.close
       Vocab.close(@vocab)
       warn format('citron: stopped in %.1f s', Profile.clock/1000 - @stop_started) if @stop_started
     end
@@ -285,6 +320,40 @@ module Citron
     end
 
     def closing? = !!@closing
+
+    # Finished requests and minute snapshots of the last 24 hours (see
+    # RequestLog), and the requests running now.
+    def request_log = @request_log ||= RequestLog.new
+    def started_at = @started_at ||= Time.now
+    def model_name = @name
+
+    def live_requests
+      list = (@live_lock ||= Mutex.new).synchronize { (@live ||= {}).values.map(&:dup) }
+      now = Time.now.to_f
+      list.map do |entry|
+        timings = entry.delete(:timings)
+        {**entry, age_ms: ((now - entry[:started]) * 1000).round, **timings.live}
+      end.sort_by { |e| e[:started] }
+    end
+
+    # What GET /stats reports about the server now, also each minute's
+    # snapshot in the request log.
+    def snapshot
+      busy = @scheduler.active
+      store = cache_store
+      occupancy = store&.occupancy || {}
+      totals = store&.stats&.to_h || {}
+      {slots: @scheduler.slots, busy: busy, queued: @scheduler.queued,
+       gpus: replicas.map { |r| {gpu: r.gpu_index, label: r.label, state: r.state, slots: r.slots, busy: @scheduler.active(r.index)} },
+       store_bytes: %i[parked_bytes shadow_bytes pin_bytes checkpoint_bytes].sum { |k| occupancy[k].to_i },
+       store_budget_bytes: occupancy[:budget_bytes], store_limit_bytes: occupancy[:limit_bytes],
+       store_entries: occupancy[:parked_entries], host_available_bytes: occupancy[:host_available_bytes],
+       process_anon_bytes: occupancy[:process_anon_bytes],
+       cache_requests: totals[:requests], cached_tokens: totals.dig(:prompt_tokens, :cached),
+       computed_tokens: totals.dig(:prompt_tokens, :computed)}
+    end
+
+    def start_snapshots = request_log.snapshots { snapshot }
     DEFAULT_DISK_MIB = 65_536
     DEFAULT_DISK_TTL_HOURS = 24
 
@@ -313,7 +382,7 @@ module Citron
       server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
           'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
-      %w[/v1 /props /slots /health /tools /metrics].each do |prefix|
+      %w[/v1 /props /slots /health /tools /metrics /stats /dashboard].each do |prefix|
         server.mount_proc(prefix) { |req,res| handle(req,res) }
       end
       server
@@ -334,6 +403,16 @@ module Citron
                  res.body = (store ? store.stats.prometheus(store.occupancy) : +'') + slot_metrics
                  return
                when '/tools' then []
+               when '/dashboard', '/dashboard/'
+                 return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
+                 res['Content-Type'] = 'text/html; charset=utf-8'
+                 res['Cache-Control'] = 'no-cache'
+                 res.body = Dashboard.html
+                 return
+               when '/stats' then Dashboard.stats(self, req.query)
+               when '/stats/requests'
+                 return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
+                 return export_requests(req, res)
                when '/slots' then slots
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{@name}" then model
@@ -487,13 +566,19 @@ module Citron
       timings = Timings.new
       # Take a place in line before any response starts, so a full queue is a 503.
       ticket = @scheduler.enqueue
+      entry = {id: base[:id], started: Time.now.to_f, key: cache_key && Digest::SHA256.hexdigest(cache_key)[0, 8],
+                    effort: effort, stream: stream, prompt_tokens: ids.size, limit: limit, timings: timings}
       socket = req.instance_variable_get(:@socket) if req.instance_variable_defined?(:@socket)
       routing = Router::Request.new(cache_key, replicas.size > 1 && reuse ? PromptCache.chain(ids) : nil, reuse)
       plan = nil
       generate = proc do |on_position = nil, &emit|
+        # Shown on the dashboard while it runs; logged when it ends.
+        track(entry)
+        failure = nil
         ticket.run(cancelled: -> { Server.disconnected?(socket) }, on_position: on_position,
                    choose: ->(free) { (plan = router.plan(free, routing))&.replica }) do |group|
           replica = replicas.fetch(group)
+          entry[:gpu] = replica.label if replicas.size > 1
           # The conversation sits idle on a busier GPU: park it in the shared
           # store there, so that this one resumes it instead of prefilling.
           replicas.fetch(plan.move_from).release(plan.slot, plan.key, plan.size) if plan&.move_from
@@ -510,12 +595,18 @@ module Citron
             stats[:gpu] = replica.gpu_index if replicas.size > 1
             ended = Server.budget_ended?(budget, usage)
             record_generation(stats, usage, ended)
+            entry[:logged] = log_request(entry, reason, usage, stats, ended)
             warn request_line(base[:id], replicas.size > 1 ? replica.label : nil, ticket.wait_ms, stats, timings, cache_key, effort,
                               usage, ids, ended)
             [reason, usage, stats]
           end
           replica.run(sampling, ids, work, &deliver)
         end
+      rescue Exception => e
+        failure = e
+        raise
+      ensure
+        untrack(entry, failure)
       end
       begin
         if stream
@@ -660,6 +751,68 @@ module Citron
     def self.budget_ended?(budget, usage)
       reasoning = usage.dig(:completion_tokens_details, :reasoning_tokens) || 0
       !!budget && reasoning > budget
+    end
+
+    def track(entry)
+      entry[:started] = Time.now.to_f
+      (@live_lock ||= Mutex.new).synchronize { (@live ||= {})[entry[:id]] = entry }
+    end
+
+    # A request that ended without a reply is logged too, with its status.
+    def untrack(entry, error)
+      @live_lock.synchronize { @live.delete(entry[:id]) }
+      return if entry[:logged]
+      status = case error
+               when nil then 'ok'
+               when Scheduler::Full then 'rejected'
+               when Scheduler::Cancelled, PromptCache::Cancelled, Errno::EPIPE, Errno::ECONNRESET, IOError
+                 @closing ? 'shutdown' : 'cancelled'
+               when Scheduler::Closed then 'shutdown'
+               else 'error'
+               end
+      stats = entry[:timings].to_h rescue {}
+      log_request(entry, nil, nil, stats, false, status: status)
+    rescue StandardError
+      nil
+    end
+
+    # One record per request for the dashboard and the 24 h log.
+    def log_request(entry, reason, usage, stats, ended, status: 'ok')
+      reasoning = usage&.dig(:completion_tokens_details, :reasoning_tokens)
+      prompt = stats[:cache_n].to_i + stats[:prompt_n].to_i
+      record = {id: entry[:id], status: status, finish_reason: reason, gpu: entry[:gpu], key: entry[:key], effort: entry[:effort],
+                stream: entry[:stream], duration_ms: ((Time.now.to_f - entry[:started]) * 1000).round,
+                queue_ms: stats[:queue_ms]&.round, prompt_tokens: prompt.positive? ? prompt : entry[:prompt_tokens],
+                cached_tokens: stats[:cache_n].to_i, prefill_tokens: stats[:prompt_n].to_i,
+                prefill_ms: stats[:prompt_ms].to_f.round, prefill_per_second: stats[:prompt_per_second].to_f.round(1),
+                generated_tokens: stats[:predicted_n].to_i, reasoning_tokens: reasoning, budget_ended: ended || nil,
+                decode_ms: stats[:predicted_ms].to_f.round, decode_per_second: stats[:predicted_per_second].to_f.round(1),
+                cache_path: stats[:cache_path], cache_reason: stats[:cache_reason], cache_diverged_at: stats[:cache_diverged_at],
+                cache_restored_at: stats[:cache_restored_at], draft_n: stats[:draft_n], draft_accepted: stats[:draft_n_accepted],
+                draft_batched_n: stats[:draft_batched_n]}
+      request_log.add(record.compact)
+      true
+    rescue StandardError
+      false
+    end
+
+    # GET /stats/requests?hours=H or since=EPOCH, &format=jsonl: the logged
+    # requests (type=snapshot for the snapshots).
+    def export_requests(req, res)
+      query = req.query
+      since = Float(query['since']) if query['since']
+      since ||= Time.now.to_f - Float(query['hours']) * 3600 if query['hours']
+      type = query.fetch('type', 'request')
+      type = nil if type == 'all'
+      list = request_log.records(since: since, type: type, limit: query['limit']&.to_i)
+      if query['format'] == 'jsonl'
+        res['Content-Type'] = 'application/x-ndjson'
+        res.body = list.map { |r| JSON.generate(r) << "\n" }.join
+      else
+        res.body = JSON.generate(list)
+      end
+    rescue ArgumentError, TypeError
+      error(res, 400, 'since and hours must be numbers')
     end
 
     def record_generation(stats, usage, ended)

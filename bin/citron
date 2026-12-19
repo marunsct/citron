@@ -126,6 +126,13 @@ parser = OptionParser.new do |opts|
   opts.on('--[no-]cache-sync', 'Copy idle conversations to the prompt cache in the background, so that parking or moving them is cheap (default on with a --gpu list)') do |v|
     server_options[:cache_sync] = v
   end
+  opts.on('--request-log DIR', 'Keep a record of every request (speeds, cache use) and a copy of the server log in hourly files in DIR, for the dashboard at /dashboard and later analysis (default: in memory only)') do |v|
+    server_options[:request_log] = v
+  end
+  opts.on('--request-log-hours N', Float, 'Hours of request records and server log files to keep (default 24)') do |v|
+    raise OptionParser::InvalidArgument, 'request-log-hours must be positive' unless v.positive?
+    server_options[:request_log_hours] = v
+  end
   opts.on('--queue-depth N', Integer, 'Requests that may wait for the GPU before new ones get 503 (default 8)') do |v|
     raise OptionParser::InvalidArgument, 'queue-depth must be nonnegative' if v.negative?
     server_options[:queue_depth] = v
