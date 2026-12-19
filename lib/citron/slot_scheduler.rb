@@ -30,6 +30,8 @@ module Citron
       @ready = ConditionVariable.new
       @waiting = []
       @active = []
+      # Every request between #run and its end, the one on the GPU included.
+      @jobs = []
       @closed = false
       @thread = Thread.new { serve }
       @thread.name = 'citron-gpu' if @thread.respond_to?(:name=)
@@ -55,6 +57,7 @@ module Citron
       @mutex.synchronize do
         raise IOError, 'scheduler closed' if @closed
         @waiting << job
+        @jobs << job
         @ready.signal
       end
       finished = false
@@ -78,12 +81,25 @@ module Citron
         nil until %i[done error].include?(job.events.pop.first)
       end
       raise
+    ensure
+      @mutex.synchronize { @jobs.delete(job) }
+    end
+
+    # Cancel every request, the one on the GPU too: each stops at its next
+    # pause point, where its slot's device state is whole, and its #run
+    # raises Cancelled. The scheduler stays open for later work.
+    def cancel_all
+      @mutex.synchronize do
+        @jobs.each { |job| job.cancelled = true }
+        @ready.signal
+        @jobs.size
+      end
     end
 
     def close
       @mutex.synchronize do
         @closed = true
-        (@waiting + @active).each { |job| job.cancelled = true }
+        @jobs.each { |job| job.cancelled = true }
         @ready.signal
       end
       @thread.join

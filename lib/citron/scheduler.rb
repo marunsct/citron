@@ -7,6 +7,8 @@ module Citron
   class Scheduler
     class Full < StandardError; end
     class Cancelled < StandardError; end
+    # The server is shutting down (#close): no request starts any more.
+    class Closed < Full; end
 
     # depth counts the requests that may wait while every slot is busy.
     # A ticket whose request never starts waiting (its response was dropped
@@ -19,7 +21,20 @@ module Citron
       @waiting = []
       @lock = Mutex.new
       @changed = ConditionVariable.new
+      @closed = false
     end
+
+    # Refuse new requests and send the waiting ones away with Closed;
+    # requests that hold a slot keep it until they finish.
+    def close
+      @lock.synchronize do
+        @closed = true
+        @waiting.clear
+        @changed.broadcast
+      end
+    end
+
+    def closed? = @closed
 
     attr_reader :slots, :depth
 
@@ -45,6 +60,7 @@ module Citron
     # Reserves a place in line, or raises Full.
     def enqueue
       @lock.synchronize do
+        raise Closed, 'the server is shutting down' if @closed
         # A free slot with nobody ahead means the request starts at once.
         raise Full, 'request queue is full' if @waiting.size >= @free.size + @depth
         ticket = Ticket.new(self)
@@ -88,6 +104,7 @@ module Citron
         @lock.synchronize do
           drop_unclaimed
           ahead = @waiting.index(ticket)
+          raise Closed, 'the server is shutting down' if @closed
           raise Cancelled, 'request was withdrawn from the queue' unless ahead
           if ahead.zero? && !@free.empty?
             @waiting.shift
