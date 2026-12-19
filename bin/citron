@@ -81,6 +81,12 @@ parser = OptionParser.new do |opts|
   opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
     server_options[:cache_storage] = v.to_sym
   end
+  opts.on('--[no-]share-prefixes', 'Start a new conversation from another key\'s parked conversation that opens the same way (default on)') do |v|
+    server_options[:share_prefixes] = v
+  end
+  opts.on('--[no-]stable-header', 'Turning thinking off for one request (enable_thinking false) or tool_choice none keeps the prompt\'s first line, so the conversation\'s cache holds (default on; off writes effort off and drops the tools there)') do |v|
+    server_options[:stable_header] = v
+  end
   opts.on('--cache-disk DIR', 'Keep the prompt cache in DIR across restarts: written when the server stops, loaded on demand after it starts (default off)') do |v|
     server_options[:cache_disk] = v
   end

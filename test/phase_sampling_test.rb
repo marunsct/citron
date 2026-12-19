@@ -150,4 +150,74 @@ class PhaseSamplingTest < Minitest::Test
     assert_equal [0, CLOSE], [n, token]
     assert_same @answer, sampler.after_token(token)
   end
+  def tagged
+    tags = {'<think>' => [OPEN], '</think>' => [CLOSE]}
+    Citron::Vocab.stub(:tokens, ->(_, text) { tags.fetch(text) }) { yield }
+  end
+
+  # Logits that never favour the forced tokens.
+  def any_row = row([5, 6, 7], [3.0, 2.0, 1.0])
+
+  def test_budget_forces_the_message_and_close_then_answers
+    base = Citron::Sampling.new(temperature: 0, top_p: 1).steer(budget: 2, budget_ids: [40, 41, CLOSE])
+    state = tagged { base.for_generation(nil, [OPEN]) }
+    out = []
+    7.times do
+      id = state.sample(any_row, Random.new(1))
+      out << id
+      state = state.after_token(id)
+    end
+    # Two tokens of its own, the message and </think>, then the answer samples freely.
+    assert_equal [5, 5, 40, 41, CLOSE, 5, 5], out
+    assert_nil state.forcing
+  end
+
+  def test_a_natural_close_ends_the_budget_and_zero_budget_closes_at_once
+    base = Citron::Sampling.new(temperature: 0, top_p: 1).steer(budget: 3, budget_ids: [CLOSE])
+    state = tagged { base.for_generation(nil, [OPEN]) }
+    state = state.after_token(5).after_token(CLOSE)
+    assert_nil state.forcing
+    assert_equal 5, state.sample(any_row, Random.new(1))
+    5.times { state = state.after_token(5) }
+    assert_nil state.forcing # The answer has no budget.
+    zero = tagged { Citron::Sampling.new(temperature: 1).steer(budget: 0, budget_ids: [CLOSE]).for_generation(nil, [OPEN]) }
+    assert_equal({CLOSE => 1.0}, zero.target(any_row))
+    # Outside thinking (effort off, or the block already closed) the budget is idle.
+    closed = tagged { Citron::Sampling.new(temperature: 0).steer(budget: 0, budget_ids: [CLOSE]).for_generation(nil, [OPEN, CLOSE]) }
+    assert_nil closed.forcing
+  end
+
+  def test_answer_opening_is_forced_after_thinking_and_banned_tokens_never_sampled
+    base = Citron::Sampling.new(temperature: 0, top_p: 1).steer(answer_ids: [50, 51])
+    thinking = tagged { base.for_generation(nil, [OPEN]) }
+    assert_nil thinking.forcing
+    answer = thinking.after_token(CLOSE)
+    assert_equal [50, 51], answer.forcing
+    assert_equal 50, answer.sample(any_row, Random.new(1))
+    assert_equal 51, answer.after_token(50).sample(any_row, Random.new(1))
+    assert_equal 5, answer.after_token(50).after_token(51).sample(any_row, Random.new(1))
+    off = tagged { base.for_generation(nil, [OPEN, CLOSE]) }
+    assert_equal [50, 51], off.forcing
+    banned = Citron::Sampling.new(temperature: 0, top_k: 1).steer(banned: [5])
+    assert_equal({6 => 1.0}, banned.target(any_row))
+    assert_equal 1.0, banned.proposal([5, 6], [9.0, 1.0]).fetch(6)
+    # Unsteered sampling is the same object as before.
+    plain = Citron::Sampling.new
+    assert_same plain, plain.steer
+    assert_same plain, tagged { plain.for_generation(nil, [OPEN]) }
+  end
+
+  def test_drafter_proposes_forced_tokens_and_stops_outside_its_candidates
+    state = Citron::Sampling.new(temperature: 1).steer(answer_ids: [3, 99, 4])
+    state = tagged { state.for_generation(nil, [OPEN, CLOSE]) }
+    ids = (1..16).to_a
+    first = lattice(ids, [0.0] * 16)
+    handle = Object.new
+    handle.define_singleton_method(:lattice) { |_, _| first * 4 }
+    proposals = Citron::DFlash2.propose(handle, 0, 9, 5, state, Random.new(1), 0)
+    # 99 is no drafter candidate: proposing stops after it.
+    assert_equal [3, 99], proposals.map(&:first)
+    good, next_id, = Citron::DFlash2.accept(proposals, [any_row] * 3, state, Random.new(2))
+    assert_equal [2, 4], [good, next_id]
+  end
 end

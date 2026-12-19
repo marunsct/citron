@@ -248,4 +248,107 @@ class ServerTest < Minitest::Test
     request({messages: [{role: 'user', content: 'Hi'}], seed: 7}, pieces: ['x']) { |_, s, _| seeds << s }
     assert_equal 7, seeds.last
   end
+  def test_thinking_off_keeps_the_prompt_header_and_takes_off_defaults
+    @server.instance_variable_set(:@reasoning, 'high')
+    messages = [{role: 'user', content: 'Hi'}]
+    cases = {{chat_template_kwargs: {enable_thinking: false}} => %w[high off],
+             {reasoning_effort: 'none'} => %w[high off],
+             {reasoning_effort: 'off'} => %w[off off],
+             {reasoning_effort: 'minimal'} => %w[low low],
+             {chat_template_kwargs: {reasoning_effort: 'xhigh'}} => %w[xhigh xhigh],
+             {chat_template_kwargs: {enable_thinking: true}} => %w[high high],
+             {} => %w[high high]}
+    cases.each do |params, (header, effort)|
+      status, _ = request({messages: messages}.merge(params), pieces: ['x']) do |sampling, _, _|
+        assert_equal header, sampling.header_effort, params.inspect
+        assert_equal effort == 'off' ? [0.7, 1.5] : [1.0, 0.0], [sampling.temperature, sampling.presence_penalty], params.inspect
+        prompt = sampling.format_prompt("<|im_start|>user\nHi<|im_end|>\n")
+        assert prompt.start_with?("<|im_start|>system\nReasoning effort is set to #{header}.")
+        assert prompt.end_with?(effort == 'off' ? '<think></think>' : '<think>')
+      end
+      assert_equal 200, status
+    end
+    @server.instance_variable_set(:@stable_header, false)
+    request({messages: messages, chat_template_kwargs: {enable_thinking: false}}, pieces: ['x']) do |sampling, _, _|
+      assert_equal 'off', sampling.header_effort
+    end
+    status, _ = request({messages: messages, reasoning_effort: 'medium'}, pieces: ['x'])
+    assert_equal 400, status
+  end
+
+  def test_reasoning_budget_fields_and_reasoning_tokens
+    @server.instance_variable_set(:@reasoning, 'high')
+    @server.instance_variable_set(:@end_thinking, 1)
+    messages = [{role: 'user', content: 'Hi'}]
+    status, body = request({messages: messages, reasoning_budget_tokens: 5, reasoning_budget_message: 'Enough.'},
+                           pieces: ['a', '</think>', 'b']) do |sampling, _, _|
+      assert_equal 5, sampling.instance_variable_get(:@budget)
+      assert_equal [11, 12, 1], sampling.instance_variable_get(:@budget_ids)
+    end
+    assert_equal 200, status
+    reply = JSON.parse(body)
+    assert_equal 'a', reply.dig('choices', 0, 'message', 'reasoning_content')
+    assert_equal 'b', reply.dig('choices', 0, 'message', 'content')
+    assert_equal 2, reply.dig('usage', 'completion_tokens_details', 'reasoning_tokens')
+    request({messages: messages, thinking_budget_tokens: 0}, pieces: ['x']) do |sampling, _, _|
+      assert_equal [0, [1]], [sampling.instance_variable_get(:@budget), sampling.instance_variable_get(:@budget_ids)]
+    end
+    request({messages: messages, reasoning_budget_tokens: -1}, pieces: ['x']) do |sampling, _, _|
+      assert_nil sampling.instance_variable_get(:@budget)
+    end
+    [{reasoning_budget_tokens: -2}, {reasoning_budget_tokens: 1.5}, {reasoning_budget_tokens: 3, reasoning_budget_message: 7}].each do |bad|
+      status, _ = request({messages: messages}.merge(bad), pieces: ['x'])
+      assert_equal 400, status, bad.inspect
+    end
+    assert Citron::Server.budget_ended?(5, {completion_tokens_details: {reasoning_tokens: 9}})
+    refute Citron::Server.budget_ended?(5, {completion_tokens_details: {reasoning_tokens: 5}})
+    refute Citron::Server.budget_ended?(nil, {completion_tokens_details: {reasoning_tokens: 50}})
+  end
+
+  def test_tool_choice_required_named_and_none
+    @server.instance_variable_set(:@tool_start, 0)
+    @server.instance_variable_set(:@tool_end, 2)
+    tools = [{type: 'function', function: {name: 'lookup'}}, {type: 'function', function: {name: 'answer'}}]
+    messages = [{role: 'user', content: 'Look it up.'}]
+    request({messages: messages, tools: tools, tool_choice: 'required'}, pieces: ['x']) do |sampling, _, _|
+      assert_equal [0], sampling.instance_variable_get(:@answer_ids)
+    end
+    named = {type: 'function', function: {name: 'answer'}}
+    status, body = request({messages: messages, tools: tools, tool_choice: named},
+                           pieces: ['', "<function=answer>\n</function>", '']) do |sampling, _, _|
+      assert_equal [0, 11, 12], sampling.instance_variable_get(:@answer_ids)
+    end
+    assert_equal 200, status
+    assert_equal 'answer', JSON.parse(body).dig('choices', 0, 'message', 'tool_calls', 0, 'function', 'name')
+    # none keeps the tools in the prompt and refuses calls instead.
+    status, body = request({messages: messages, tools: tools, tool_choice: 'none'},
+                           pieces: ['', "<function=answer>\n</function>", '']) do |sampling, _, _|
+      assert_equal({0 => true}, sampling.instance_variable_get(:@banned))
+    end
+    assert_equal 200, status
+    assert_nil JSON.parse(body).dig('choices', 0, 'message', 'tool_calls')
+    [{tool_choice: 'required'}, {tools: tools, tool_choice: {type: 'function', function: {name: 'absent'}}},
+     {tools: tools, tool_choice: 'sometimes'}].each do |bad|
+      status, _ = request({messages: messages}.merge(bad), pieces: ['x'])
+      assert_equal 400, status, bad.inspect
+    end
+    chat = Citron::Chat.new(messages.map { |m| m.transform_keys(&:to_s) }, JSON.parse(JSON.generate(tools)), 'none', keep_tools: true)
+    assert_includes chat.prompt(Citron::Sampling.new(reasoning: 'high')), '<tools>'
+    refute chat.callable?
+    refute_includes Citron::Chat.new(messages.map { |m| m.transform_keys(&:to_s) }, JSON.parse(JSON.generate(tools)), 'none')
+      .prompt(Citron::Sampling.new(reasoning: 'high')), '<tools>'
+  end
+
+  def test_request_log_names_key_effort_and_openings
+    _, log = capture_io do
+      request({messages: [{role: 'user', content: 'Hi'}], prompt_cache_key: 'run:stage'}, pieces: %w[a])
+    end
+    assert_match(/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d{4} citron chatcmpl-/, log)
+    assert_includes log, "key #{Digest::SHA256.hexdigest('run:stage')[0, 8]}"
+    assert_includes log, 'effort off'
+    ids = (1..5000).to_a
+    line = @server.send(:request_line, 'x', nil, 0, {prompt_n: 1, prompt_per_second: 0, cache_n: 0, predicted_n: 0,
+                                                     predicted_per_second: 0}, Citron::Server::Timings.new, nil, nil, {}, ids)
+    assert_match(/opening 2k \h{8} 4k \h{8}\z/, line)
+  end
 end
