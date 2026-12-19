@@ -101,6 +101,12 @@ The reasoning effort comes from `reasoning_effort` or `chat_template_kwargs.reas
 
 Each request's log line starts with the local time and adds a short hash of its key, its effort, its reasoning tokens (and whether the budget ended them), its drafter's accepted proposals and batched tokens, and hashes of its first 2K, 4K, 8K and 16K tokens, so that openings that conversations share can be counted. `GET /metrics` also gives prefill and decode seconds, generated tokens by phase, replies whose budget ended their reasoning, and busy and idle slots.
 
+### Dashboard and 24-hour request log
+
+`/dashboard` (for example `http://127.0.0.1:8080/dashboard`) is a live page of the server: requests running now with their phase (queued, prefill with progress, decode), prompt and cached tokens and prefill and decode speed; tiles for the chosen window (15 minutes to 24 hours) with requests, token cache hit rate, prefill speed, median decode speed per request, tokens generated per second, and time to first token; charts of generation and prefill throughput, cache hit rate, busy slots and finished requests over time; requests by cache outcome; and the newest finished requests, each with its cache outcome, speeds, queue wait and duration. It reads `GET /stats?minutes=N`, which returns the same numbers as JSON.
+
+Every finished request (and every cancelled or failed one) is recorded, with a snapshot of the server each minute, for the last 24 hours (`--request-log-hours N`). Without `--request-log DIR` the record is kept in memory only. With it, the records also go to hourly files `DIR/requests-YYYYMMDD-HH.jsonl` (UTC hours, one JSON object per line) and the server's own log to `DIR/server-YYYYMMDD-HH.log`; files older than the retention are deleted, and a restarted server reads the records back, so the dashboard keeps its history. `GET /stats/requests?hours=H&format=jsonl` downloads them (`type=snapshot` for the snapshots, `type=all` for both).
+
 ### Command-line Mode
 
 Without `--listen`, Citron reads a prompt from stdin and writes its response to stdout.
