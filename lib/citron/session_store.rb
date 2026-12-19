@@ -292,6 +292,26 @@ module Citron
 
     def add(entry) = @lock.synchronize { @entries << entry }
 
+    # The parked conversation of another key (than key) to copy an opening
+    # from (PromptCache#adopt): the block gives the position each entry
+    # could serve from, or nil; the entry with the furthest position past
+    # min wins. Unlike #claim the entry stays, for its own key to resume.
+    def donor(key, min, layout = nil)
+      @lock.synchronize do
+        best = nil
+        position = min
+        @entries.each do |entry|
+          next if entry.key == key || !(layout.nil? || entry.layout.nil? || entry.layout == layout)
+          n = yield entry
+          best, position = entry, n if n && n > position
+        end
+        best && [best, position]
+      end
+    end
+
+    # The caches that share this store (one per GPU).
+    def members = @lock.synchronize { @members.dup }
+
     # Drop the oldest entries until at most count remain and the entries
     # plus reserved bytes fit the budget. Shadows go first.
     def trim(count, reserved, cache)

@@ -18,12 +18,28 @@ module Citron
     # The bytes of each image in the last prompt, in order of appearance.
     attr_reader :images
 
-    def initialize(messages, tools, choice)
+    # The function a request names in tool_choice, or nil.
+    attr_reader :forced_function
+
+    # choice: tool_choice, auto, none, required, or a named function
+    # ({"type": "function", "function": {"name": ...}}). keep_tools: with
+    # none, keep the tool list in the prompt's first message (so that the
+    # conversation's cached prefix holds) and only refuse calls (see
+    # #callable?); otherwise none leaves the tools out as before.
+    def initialize(messages, tools, choice, keep_tools: false)
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
-      raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
       raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
+      if choice.is_a?(Hash)
+        name = choice['function'].is_a?(Hash) ? choice['function']['name'] : choice['name']
+        raise ArgumentError, 'tool_choice must name a function' unless choice['type'] == 'function' && identifier?(name)
+        @forced_function = name
+        choice = 'required'
+      end
+      raise ArgumentError, 'tool_choice must be auto, none, required or a named function' unless %w[auto none required].include?(choice)
+      raise ArgumentError, "tool_choice #{choice} needs tools" if choice == 'required' && tools.empty?
       @messages = messages
-      @tools = choice == 'none' ? [] : tools
+      @choice = choice
+      @tools = choice == 'none' && !keep_tools ? [] : tools
       @schemas = @tools.to_h do |tool|
         f = tool['function'] if tool.is_a?(Hash) && tool['type'] == 'function'
         raise ArgumentError, 'expected a function tool definition' unless f.is_a?(Hash) && identifier?(f['name'])
@@ -31,7 +47,14 @@ module Citron
         raise ArgumentError, 'expected function parameters schema' unless params.is_a?(Hash) && params.fetch('properties',{}).is_a?(Hash)
         [f['name'],params.fetch('properties',{})]
       end
+      raise ArgumentError, "tool_choice names an unknown function #{@forced_function}" if @forced_function && !@schemas.key?(@forced_function)
     end
+
+    # Whether the reply may call a tool.
+    def callable? = @choice != 'none' && !@tools.empty?
+
+    # Whether the reply must open with a tool call (required or named).
+    def call_required? = @choice == 'required'
 
     def prompt(sampling)
       header = "<|im_start|>system\nReasoning effort is set to #{Sampling::DEFAULT_EFFORT}."

@@ -77,7 +77,7 @@ class CacheStatsTest < Minitest::Test
       assert_equal({cached: ids.size-1+10240, computed: (ids.size-1)+2+(edit.size-1-10240)}, h[:prompt_tokens])
       assert_equal 12000-10240, h[:recomputed_tokens]
       assert_equal [1, ids.size+1-12000], h.values_at(:divergences, :divergence_discarded_tokens)
-      assert_equal({'live'=>2, 'parked'=>0, 'pin'=>0, 'disk'=>0, 'none'=>1}, h[:paths])
+      assert_equal({'live'=>2, 'parked'=>0, 'pin'=>0, 'shared'=>0, 'disk'=>0, 'none'=>1}, h[:paths])
     end
   end
 
@@ -224,5 +224,18 @@ class CacheStatsTest < Minitest::Test
     text.lines.reject { |l| l.start_with?('#') }.each { |l| assert_includes declared, l[/\A[a-z_]+/] }
     assert_equal 'bytes', stats.take_evicted('A')
     assert_nil stats.take_evicted('A')
+  end
+  def test_generation_time_and_reasoning_are_exported
+    stats = Citron::CacheStats.new
+    stats.generation(prefill_ms: 1500, decode_ms: 4000, tokens: 300, reasoning: 200, budget_ended: true)
+    stats.generation(prefill_ms: 500, decode_ms: 1000, tokens: 50, reasoning: 0)
+    g = stats.to_h[:generation]
+    assert_equal({prefill_seconds: 2.0, decode_seconds: 5.0, tokens: 350, reasoning_tokens: 200, budget_ends: 1}, g)
+    text = stats.prometheus
+    assert_match(/^citron_decode_seconds_total 5.0$/, text)
+    assert_match(/^citron_prefill_seconds_total 2.0$/, text)
+    assert_match(/^citron_generated_tokens_total\{phase="answer"\} 150$/, text)
+    assert_match(/^citron_reasoning_budget_ends_total 1$/, text)
+    assert_match(/^citron_prompt_cache_path_total\{path="shared"\} 0$/, text)
   end
 end
