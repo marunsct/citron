@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Citron dashboard</title>
+<style>
+:root {
+  color-scheme: light;
+  --surface-0: #f6f6f4; --surface-1: #ffffff; --line: #e3e3e0; --grid: #ececea;
+  --text-primary: #191919; --text-secondary: #666666;
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894;
+  --good: #008a17; --warn: #b26b00; --bad: #d03b3c;
+  --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface-0: #111111; --surface-1: #191919; --line: #2d2d2d; --grid: #262626;
+    --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
+    --good: #0aac23; --warn: #d28e05; --bad: #eb6263;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--surface-0); color: var(--text-primary); font: 14px/1.45 var(--font); }
+header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: baseline; padding: 16px 24px 8px; }
+h1 { font-size: 18px; margin: 0; font-weight: 600; }
+h2 { font-size: 13px; margin: 0 0 10px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: .04em; }
+.meta { color: var(--text-secondary); font-size: 13px; }
+.spacer { flex: 1; }
+.windows { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.windows button { font: inherit; font-size: 13px; padding: 4px 12px; border: 0; background: var(--surface-1); color: var(--text-primary); cursor: pointer; }
+.windows button + button { border-left: 1px solid var(--line); }
+.windows button[aria-pressed="true"] { background: var(--series-1); color: #fff; }
+main { padding: 8px 24px 32px; display: grid; gap: 16px; }
+.card { background: var(--surface-1); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+.tile .label { font-size: 12px; color: var(--text-secondary); }
+.tile .value { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.tile .sub { font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+.chart svg { width: 100%; height: 180px; display: block; overflow: visible; }
+.chart .axis { fill: var(--text-secondary); font-size: 11px; font-family: var(--font); }
+.chart .gridline { stroke: var(--grid); stroke-width: 1; }
+.chart .line { fill: none; stroke: var(--series-1); stroke-width: 2; stroke-linejoin: round; }
+.chart .area { fill: var(--series-1); opacity: .12; }
+.chart .cross { stroke: var(--text-secondary); stroke-width: 1; stroke-dasharray: 3 3; }
+.chart .dot { fill: var(--series-1); stroke: var(--surface-1); stroke-width: 2; }
+.chart .now { font-size: 13px; color: var(--text-secondary); margin: -6px 0 6px; font-variant-numeric: tabular-nums; }
+.tip { position: fixed; pointer-events: none; background: var(--surface-1); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.15); display: none; z-index: 5; white-space: nowrap; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 13px; }
+th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { font-weight: 600; color: var(--text-secondary); font-size: 12px; position: sticky; top: 0; background: var(--surface-1); }
+th:first-child, td:first-child, td.l, th.l { text-align: left; }
+.scroll { overflow: auto; max-height: 520px; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.muted { color: var(--text-secondary); }
+.empty { color: var(--text-secondary); padding: 8px 0; }
+.bar { position: relative; width: 120px; height: 8px; background: var(--grid); border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; }
+.bar > span { position: absolute; inset: 0 auto 0 0; background: var(--series-1); border-radius: 4px; }
+.status { display: inline-flex; align-items: center; gap: 4px; }
+.status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.status.ok { color: var(--good); } .status.cancelled, .status.shutdown, .status.rejected { color: var(--warn); } .status.error { color: var(--bad); }
+.status span { color: var(--text-primary); }
+.phase { font-size: 12px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); }
+.reasons { display: grid; grid-template-columns: max-content 1fr max-content max-content; gap: 6px 12px; align-items: center; font-variant-numeric: tabular-nums; }
+.reasons .track { height: 10px; background: var(--grid); border-radius: 4px; overflow: hidden; }
+.reasons .track span { display: block; height: 100%; background: var(--series-1); border-radius: 0 4px 4px 0; }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+a { color: var(--series-1); }
+.err { color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Citron</h1>
+  <span class="meta" id="model"></span>
+  <span class="meta" id="uptime"></span>
+  <span class="spacer"></span>
+  <div class="windows" role="group" aria-label="Time window">
+    <button data-min="15">15 min</button><button data-min="60">1 h</button><button data-min="360">6 h</button><button data-min="1440">24 h</button>
+  </div>
+  <span class="meta" id="updated"></span>
+</header>
+<main>
+  <section class="tiles" id="tiles"></section>
+
+  <section class="card">
+    <h2>Running now</h2>
+    <div class="scroll"><table id="live"></table></div>
+  </section>
+
+  <section class="charts" id="charts"></section>
+
+  <section class="two">
+    <div class="card">
+      <h2>Prompt cache, by outcome</h2>
+      <div class="reasons" id="reasons"></div>
+    </div>
+    <div class="card">
+      <h2>Window totals</h2>
+      <table id="totals"></table>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Finished requests <span class="muted" id="recent-note" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
+    <div class="scroll"><table id="recent"></table></div>
+    <p class="meta" id="logfiles"></p>
+  </section>
+</main>
+<div class="tip" id="tip"></div>
+<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  let minutes = Number(new URLSearchParams(location.search).get('minutes')) || 60;
+  let timer = null;
+
+  const el = (tag, attrs = {}, ...kids) => {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'class') node.className = v; else if (k === 'style') node.style.cssText = v; else node.setAttribute(k, v);
+    }
+    for (const kid of kids) if (kid != null) node.append(kid instanceof Node ? kid : String(kid));
+    return node;
+  };
+  const svgEl = (tag, attrs = {}) => {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    return node;
+  };
+  const num = (v, d = 0) => v == null || Number.isNaN(v) ? '–' : Number(v).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d});
+  const pct = (v, d = 1) => v == null ? '–' : (100 * v).toFixed(d) + '%';
+  const secs = (ms) => ms == null ? '–' : ms < 1000 ? Math.round(ms) + ' ms' : ms < 60000 ? (ms / 1000).toFixed(1) + ' s' : (ms / 60000).toFixed(1) + ' min';
+  const big = (n) => n == null ? '–' : n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(1) + 'K' : num(n);
+  const clock = (t) => new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+  const label = (s) => String(s || '').replace(/_/g, ' ');
+
+  for (const b of document.querySelectorAll('.windows button')) {
+    b.addEventListener('click', () => { minutes = Number(b.dataset.min); history.replaceState(null, '', '?minutes=' + minutes); refresh(); });
+  }
+
+  function tiles(d) {
+    const s = d.summary, c = d.current;
+    const list = [
+      ['Running now', `${c.busy} / ${c.slots}`, `${c.queued} queued` + (c.gpus.length > 1 ? ' · ' + c.gpus.map(g => `${g.label} ${g.busy}/${g.slots}`).join(', ') : '')],
+      ['Requests', num(s.requests), `${num(s.ok)} completed` + (s.requests > s.ok ? `, ${s.requests - s.ok} not` : '')],
+      ['Cache hit (tokens)', pct(s.cache_hit_rate), `${big(s.cached_tokens)} of ${big(s.prompt_tokens)} prompt tokens`],
+      ['Prefill speed', s.prefill_per_second == null ? '–' : num(s.prefill_per_second) + ' tok/s', `${big(s.prefill_tokens)} tokens in ${num(s.prefill_seconds)} s`],
+      ['Decode speed / request', s.decode_per_second ? num(s.decode_per_second.p50, 1) + ' tok/s' : '–', s.decode_per_second ? `median; p10 ${num(s.decode_per_second.p10, 1)}, p90 ${num(s.decode_per_second.p90, 1)}` : 'no replies yet'],
+      ['Generated', num(s.generated_per_second, 1) + ' tok/s', `${big(s.generated_tokens)} tokens, ${pct(s.generated_tokens ? s.reasoning_tokens / s.generated_tokens : null, 0)} reasoning`],
+      ['Time to first token', s.first_token_ms ? secs(s.first_token_ms.p50) : '–', s.first_token_ms ? `median; p95 ${secs(s.first_token_ms.p95)}, queue p95 ${secs(s.queue_ms.p95)}` : ''],
+    ];
+    if (s.draft_acceptance != null) list.push(['Draft acceptance', pct(s.draft_acceptance), 'accepted / proposed']);
+    $('tiles').replaceChildren(...list.map(([l, v, sub]) => el('div', {class: 'card tile'}, el('div', {class: 'label'}, l), el('div', {class: 'value'}, v), el('div', {class: 'sub'}, sub))));
+  }
+
+  function live(d) {
+    const head = el('tr', {}, ...['Request', 'GPU', 'Key', 'Phase', 'Prompt', 'Cached', 'Prefill', 'Prefill tok/s', 'Generated', 'Decode tok/s', 'Age'].map((h, i) => el('th', i < 4 ? {class: 'l'} : {}, h)));
+    const rows = d.live.map(r => {
+      let phase = el('span', {class: 'phase'}, r.phase);
+      let prefill = '–';
+      if (r.phase === 'prefill' && r.prompt_tokens) {
+        const share = Math.min(1, r.processed / r.prompt_tokens);
+        prefill = el('span', {}, el('span', {class: 'bar', title: pct(share)}, el('span', {style: `width:${(100 * share).toFixed(1)}%`})), ' ', pct(share, 0));
+      } else if (r.phase === 'decode') prefill = secs(r.prefill_ms);
+      return el('tr', {},
+        el('td', {class: 'mono'}, (r.id || '').slice(-8)), el('td', {class: 'l'}, r.gpu || '–'), el('td', {class: 'l mono'}, r.key || '–'),
+        el('td', {class: 'l'}, phase), el('td', {}, num(r.prompt_tokens)), el('td', {}, r.cached_tokens == null ? '–' : num(r.cached_tokens)),
+        el('td', {}, prefill), el('td', {}, r.prefill_per_second ? num(r.prefill_per_second) : '–'),
+        el('td', {}, r.generated == null ? '–' : num(r.generated)), el('td', {}, r.decode_per_second ? num(r.decode_per_second, 1) : '–'),
+        el('td', {}, secs(r.age_ms)));
+    });
+    $('live').replaceChildren(head, ...(rows.length ? rows : [el('tr', {}, el('td', {colspan: 11, class: 'empty'}, 'Idle: no requests running.'))]));
+  }
+
+  const tip = $('tip');
+  function chart(title, values, opts) {
+    const {start, seconds} = opts;
+    const fmt = opts.fmt || ((v) => num(v, 1));
+    const card = el('div', {class: 'card chart'}, el('h2', {}, title));
+    const present = values.filter(v => v != null);
+    const latest = [...values].reverse().find(v => v != null);
+    card.append(el('div', {class: 'now'}, present.length ? `latest ${fmt(latest)} · peak ${fmt(Math.max(...present))}` : 'no data in this window'));
+    const W = 600, H = 180, L = 44, R = 8, T = 8, B = 22;
+    const svg = svgEl('svg', {viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', role: 'img', 'aria-label': title});
+    let max = opts.max ?? Math.max(1e-9, ...present);
+    if (opts.max == null) {
+      // Four gridlines at a round step: 1, 2, 2.5 or 5 times a power of ten.
+      const raw = max / 4, p = Math.pow(10, Math.floor(Math.log10(raw)));
+      const step = [1, 2, 2.5, 5, 10].map(m => m * p).find(s => s >= raw);
+      max = step * 4;
+    }
+    const x = (i) => L + (W - L - R) * (i + 0.5) / values.length;
+    const y = (v) => T + (H - T - B) * (1 - v / max);
+    for (let k = 0; k <= 4; k++) {
+      const v = max * k / 4, yy = y(v);
+      svg.append(svgEl('line', {class: 'gridline', x1: L, x2: W - R, y1: yy, y2: yy}));
+      const t = svgEl('text', {class: 'axis', x: L - 6, y: yy + 4, 'text-anchor': 'end'}); t.textContent = opts.axis ? opts.axis(v) : big(v); svg.append(t);
+    }
+    for (const k of [0, Math.floor(values.length / 2), values.length - 1]) {
+      const t = svgEl('text', {class: 'axis', x: x(k), y: H - 6, 'text-anchor': k === 0 ? 'start' : k === values.length - 1 ? 'end' : 'middle'});
+      t.textContent = new Date((start + seconds * (k + (k === values.length - 1 ? 1 : 0))) * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+      svg.append(t);
+    }
+    // Lines break where a bucket has no value.
+    let path = '', area = '', run = [];
+    const flush = () => {
+      if (!run.length) return;
+      path += run.map(([i, v], j) => `${j ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join('');
+      area += `M${x(run[0][0]).toFixed(1)},${y(0)}` + run.map(([i, v]) => `L${x(i).toFixed(1)},${y(v).toFixed(1)}`).join('') + `L${x(run[run.length - 1][0]).toFixed(1)},${y(0)}Z`;
+      run = [];
+    };
+    values.forEach((v, i) => v == null ? flush() : run.push([i, v])); flush();
+    svg.append(svgEl('path', {class: 'area', d: area}), svgEl('path', {class: 'line', d: path, 'vector-effect': 'non-scaling-stroke'}));
+    const cross = svgEl('line', {class: 'cross', y1: T, y2: H - B, visibility: 'hidden', 'vector-effect': 'non-scaling-stroke'});
+    svg.append(cross);
+    const hit = svgEl('rect', {x: L, y: 0, width: W - L - R, height: H, fill: 'transparent'});
+    hit.addEventListener('mousemove', (e) => {
+      const box = svg.getBoundingClientRect();
+      const i = Math.max(0, Math.min(values.length - 1, Math.floor(((e.clientX - box.left) / box.width * W - L) / (W - L - R) * values.length)));
+      cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
+      const from = new Date((start + seconds * i) * 1000), to = new Date((start + seconds * (i + 1)) * 1000);
+      const hm = (dt) => dt.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+      tip.textContent = `${hm(from)}–${hm(to)}: ${values[i] == null ? 'no data' : fmt(values[i])}`;
+      tip.style.display = 'block'; tip.style.left = (e.clientX + 12) + 'px'; tip.style.top = (e.clientY - 28) + 'px';
+    });
+    hit.addEventListener('mouseleave', () => { tip.style.display = 'none'; cross.setAttribute('visibility', 'hidden'); });
+    svg.append(hit);
+    card.append(svg);
+    return card;
+  }
+
+  function charts(d) {
+    const s = d.series, o = {start: s.start, seconds: s.seconds};
+    $('charts').replaceChildren(
+      chart('Generated tokens per second (all requests)', s.generated_per_second, {...o, fmt: v => num(v, 1) + ' tok/s'}),
+      chart('Prefill tokens per second (all requests)', s.prefill_per_second, {...o, fmt: v => num(v, 0) + ' tok/s'}),
+      chart('Prompt cache hit rate (tokens)', s.cache_hit_rate, {...o, max: 1, fmt: v => pct(v), axis: v => pct(v, 0)}),
+      chart('Busy slots (minute snapshots)', s.busy_slots, {...o, max: Math.max(1, d.current.slots), fmt: v => num(v, 1) + ' busy', axis: v => num(v, 0)}),
+      chart('Requests finished per bucket', s.requests, {...o, fmt: v => num(v) + ' requests'}),
+    );
+  }
+
+  function reasons(d) {
+    const s = d.summary, entries = Object.entries(s.reasons).sort((a, b) => b[1] - a[1]);
+    const total = entries.reduce((a, [, n]) => a + n, 0);
+    const kids = [el('span', {class: 'muted'}, 'Outcome'), el('span'), el('span', {class: 'muted'}, 'Requests'), el('span', {class: 'muted'}, 'Tokens computed')];
+    for (const [reason, n] of entries) {
+      kids.push(el('span', {}, label(reason)), el('div', {class: 'track'}, el('span', {style: `width:${(100 * n / total).toFixed(1)}%`})),
+                el('span', {}, `${num(n)} (${pct(n / total, 0)})`), el('span', {}, big(s.reason_tokens[reason] || 0)));
+    }
+    $('reasons').replaceChildren(...(entries.length ? kids : [el('span', {class: 'empty'}, 'No requests in this window.')]));
+  }
+
+  function totals(d) {
+    const s = d.summary;
+    const p = (q) => q ? `${secs(q.p50)} / ${secs(q.p95)} / ${secs(q.max)}` : '–';
+    const rows = [
+      ['Requests by status', Object.entries(s.statuses).map(([k, n]) => `${k} ${n}`).join(', ') || '–'],
+      ['Finish reasons', Object.entries(s.finish_reasons).map(([k, n]) => `${k} ${n}`).join(', ') || '–'],
+      ['Cache paths', Object.entries(s.paths).map(([k, n]) => `${k} ${n}`).join(', ') || '–'],
+      ['Whole prompt from cache', `${num(s.full_hits)} of ${num(s.ok)} requests`],
+      ['Queue wait p50 / p95 / max', p(s.queue_ms)],
+      ['First token p50 / p95 / max', p(s.first_token_ms)],
+      ['Request time p50 / p95 / max', p(s.duration_ms)],
+      ['GPU time prefill / decode', `${num(s.prefill_seconds)} s / ${num(s.decode_seconds)} s`],
+      ['Cache store', d.current.store_bytes == null ? '–' : `${(d.current.store_bytes / 2 ** 30).toFixed(1)} GiB of ${d.current.store_budget_bytes ? (d.current.store_budget_bytes / 2 ** 30).toFixed(1) : '–'} GiB, ${num(d.current.store_entries)} entries`],
+      ['Host memory available', d.current.host_available_bytes == null ? '–' : (d.current.host_available_bytes / 2 ** 30).toFixed(1) + ' GiB'],
+    ];
+    $('totals').replaceChildren(...rows.map(([k, v]) => el('tr', {}, el('td', {class: 'l muted'}, k), el('td', {}, v))));
+  }
+
+  function recent(d) {
+    const heads = ['Finished', 'Status', 'GPU', 'Key', 'Effort', 'Prompt', 'Cached', 'Cache outcome', 'Prefill', 'Prefill tok/s', 'Generated', 'Decode tok/s', 'Queue', 'Total'];
+    const head = el('tr', {}, ...heads.map((h, i) => el('th', [0, 1, 2, 3, 4, 7].includes(i) ? {class: 'l'} : {}, h)));
+    const rows = d.recent.map(r => el('tr', {},
+      el('td', {}, clock(r.t)), el('td', {class: 'l'}, el('span', {class: 'status ' + (r.status || '')}, el('span', {}, r.status === 'ok' ? (r.finish_reason || 'ok') : r.status))),
+      el('td', {class: 'l'}, r.gpu || '–'), el('td', {class: 'l mono'}, r.key || '–'), el('td', {class: 'l'}, r.effort || '–'),
+      el('td', {}, num(r.prompt_tokens)), el('td', {}, r.prompt_tokens ? pct(r.cached_tokens / r.prompt_tokens, 0) : '–'),
+      el('td', {class: 'l'}, r.cache_reason ? `${label(r.cache_path)}, ${label(r.cache_reason)}` : '–'),
+      el('td', {}, r.prefill_tokens ? `${num(r.prefill_tokens)} in ${secs(r.prefill_ms)}` : '–'), el('td', {}, r.prefill_tokens ? num(r.prefill_per_second) : '–'),
+      el('td', {}, num(r.generated_tokens) + (r.reasoning_tokens ? ` (${num(r.reasoning_tokens)} r)` : '')),
+      el('td', {}, r.decode_per_second ? num(r.decode_per_second, 1) : '–'), el('td', {}, secs(r.queue_ms)), el('td', {}, secs(r.duration_ms))));
+    $('recent').replaceChildren(head, ...(rows.length ? rows : [el('tr', {}, el('td', {colspan: heads.length, class: 'empty'}, 'No finished requests in this window.'))]));
+    $('recent-note').textContent = d.summary.requests > d.recent.length ? `(newest ${d.recent.length} of ${num(d.summary.requests)})` : '';
+    const logs = $('logfiles');
+    logs.replaceChildren(
+      d.log_dir ? `Logged to ${d.log_dir}, kept ${d.retention_hours} h. ` : `Kept in memory for ${d.retention_hours} h (start with --request-log DIR to keep it across restarts). `,
+      el('a', {href: '/stats/requests?format=jsonl&hours=' + d.retention_hours, download: 'citron-requests.jsonl'}, 'Download requests (JSONL)'),
+      ' · ', el('a', {href: '/stats?minutes=' + minutes}, 'Raw stats (JSON)'),
+      ' · ', el('a', {href: '/metrics'}, 'Prometheus /metrics'));
+  }
+
+  async function refresh() {
+    clearTimeout(timer);
+    for (const b of document.querySelectorAll('.windows button')) b.setAttribute('aria-pressed', String(Number(b.dataset.min) === minutes));
+    try {
+      const res = await fetch('/stats?minutes=' + minutes + '&recent=200', {cache: 'no-store'});
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const d = await res.json();
+      $('model').textContent = d.model || '';
+      $('uptime').textContent = 'up ' + secs((d.now - d.started_at) * 1000);
+      tiles(d); live(d); charts(d); reasons(d); totals(d); recent(d);
+      $('updated').textContent = 'updated ' + clock(d.now);
+      $('updated').className = 'meta';
+    } catch (e) {
+      $('updated').textContent = 'server unreachable (' + e.message + '), retrying';
+      $('updated').className = 'meta err';
+    }
+    timer = setTimeout(refresh, document.hidden ? 15000 : 2000);
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  refresh();
+})();
+</script>
+</body>
+</html>
