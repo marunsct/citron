@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'stringio'
 require 'tempfile'
 require_relative '../lib/citron/replica'
 require_relative '../lib/citron/slot_scheduler'
@@ -268,24 +269,91 @@ class SharedStoreTest < Minitest::Test
     end
   end
 
-  def test_store_grows_past_its_size_only_while_the_host_has_memory
+  # The budget is what the store holds plus what the host can spare above
+  # its floor (a tenth of its memory, at least 4 GiB), up to the limit.
+  def test_budget_follows_the_memory_the_host_can_spare
     Tempfile.create('meminfo') do |info|
-      plenty = "MemTotal: 64000000 kB\nMemAvailable: 30000000 kB\n"
-      info.write(plenty)
-      info.flush
+      gib, mib = 1024**3, 1024**2
+      host = lambda do |available|
+        File.write(info.path, "MemTotal: #{16*gib/1024} kB\nMemAvailable: #{available/1024} kB\n")
+      end
+      host.(30*gib)
       store = Citron::SessionStore.new(ram_mib: 1, max_mib: 3, meminfo: info.path)
-      assert_equal 3*1024**2, store.budget
-      entry = ->(key) { Citron::PromptCache::Parked.new(key, [1], [], nil, nil, {}, 1024**2, false, nil) }
+      assert_equal 3*mib, store.budget
+      entry = ->(key) { Citron::PromptCache::Parked.new(key, [1], [], nil, nil, {}, mib, false, nil) }
       %w[a b c].each { |k| store.add(entry.(k)) }
       store.trim(10, 0, nil)
       assert_equal %w[a b c], store.entries.map(&:key)
-      File.write(info.path, "MemTotal: 64000000 kB\nMemAvailable: 1000000 kB\n")
+      # The host has only 2 MiB above its 4 GiB floor (16 GiB / 10 is less):
+      # the 3 MiB the store holds count as spare too, but the limit caps it.
+      host.(4*gib + 2*mib)
       store.instance_variable_set(:@read_at, nil)
-      assert_equal 1024**2, store.budget
+      assert_equal 3*mib, store.budget
+      # Something else took memory: 1 MiB short of the floor. The store
+      # gives up the difference, below its 1 MiB size if need be.
+      host.(4*gib - mib)
+      store.instance_variable_set(:@read_at, nil)
+      assert_equal 2*mib, store.budget
       store.trim(10, 0, nil)
-      assert_equal %w[c], store.entries.map(&:key) # Oldest first.
+      assert_equal %w[b c], store.entries.map(&:key) # Oldest first.
+      host.(gib)
+      store.instance_variable_set(:@read_at, nil)
+      assert_equal 0, store.budget
+      store.trim(10, 0, nil)
+      assert_empty store.entries
       store.close
     end
+  end
+
+  def test_the_floor_is_a_tenth_of_a_large_host
+    Tempfile.create('meminfo') do |info|
+      gib = 1024**3
+      File.write(info.path, "MemTotal: #{96*gib/1024} kB\nMemAvailable: #{20*gib/1024} kB\n")
+      store = Citron::SessionStore.new(ram_mib: 1024, max_mib: 40*1024, meminfo: info.path)
+      # 20 GiB available, 9.6 GiB kept free: 10.4 GiB for an empty store.
+      assert_in_delta 10.4*gib, store.budget, 1024**2
+      assert_in_delta 9.6*gib, store.occupancy[:host_floor_bytes], 1024**2
+      store.close
+    end
+  end
+
+  # Between requests the watcher trims the store when the host runs short,
+  # says so once, and hands the freed memory back.
+  def test_watcher_trims_when_the_host_runs_short
+    Tempfile.create('meminfo') do |info|
+      gib, mib = 1024**3, 1024**2
+      File.write(info.path, "MemTotal: #{16*gib/1024} kB\nMemAvailable: #{30*gib/1024} kB\n")
+      store = Citron::SessionStore.new(ram_mib: 4, max_mib: 4, meminfo: info.path)
+      %w[a b c].each { |k| store.add(Citron::PromptCache::Parked.new(k, [1], [], nil, nil, {}, mib, false, nil)) }
+      stderr, $stderr = $stderr, StringIO.new
+      begin
+        assert_equal 0, store.relieve
+        File.write(info.path, "MemTotal: #{16*gib/1024} kB\nMemAvailable: #{(4*gib - 2*mib)/1024} kB\n")
+        store.instance_variable_set(:@read_at, nil)
+        store.watch(0.01)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3
+        sleep 0.01 until store.size == 1 || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        assert_equal %w[c], store.entries.map(&:key)
+        assert_match(/host memory is low; prompt cache trimmed/, $stderr.string)
+        assert_equal 2*mib, store.instance_variable_get(:@released)
+        assert_equal 2*mib, store.instance_variable_get(:@returned)
+        assert_equal 2, store.stats.to_h[:evictions]['bytes']
+      ensure
+        store.close
+        $stderr = stderr
+      end
+    end
+  end
+
+  def test_metrics_show_the_process_and_host_memory
+    store = Citron::SessionStore.new
+    occupancy = store.occupancy
+    assert_operator occupancy[:process_anon_bytes], :>, 0
+    assert_operator occupancy[:host_available_bytes], :>, 0
+    text = store.stats.prometheus(occupancy)
+    assert_match(/^citron_process_anon_bytes \d+$/, text)
+    assert_match(/^citron_host_memory_available_bytes \d+$/, text)
+    store.close
   end
 
   def test_claim_hands_an_entry_to_one_owner_and_checks_its_layout

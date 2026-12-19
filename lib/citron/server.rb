@@ -124,7 +124,7 @@ module Citron
       raise ArgumentError, 'Build the llama.cpp chat UI with rake chat_ui' unless ui
       app = new(path, **options)
       server = app.http(host, port, ui)
-      yield server if block_given?
+      yield server, app if block_given?
       url_host = host.include?(':') ? "[#{host}]" : host
       warn "Citron chat UI at http://#{url_host}:#{port}/"
       server.start
@@ -143,7 +143,8 @@ module Citron
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
                    queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2, draft_batch_adapt: false,
                    cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
-                   **sampling_options)
+                   cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, **sampling_options)
+      @cache_disk_save, @shutdown_grace = cache_disk_save, shutdown_grace
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -172,6 +173,7 @@ module Citron
       # Background copies make moves cheap for the GPU a conversation leaves.
       cache_sync = multi if cache_sync.nil?
       @store = SessionStore.new(ram_mib: cache_ram, max_mib: cache_limit, storage: cache_storage)
+      @store.watch
       if cache_disk
         raise ArgumentError, 'cache-disk needs --cache-storage ram' if cache_storage == :file
         @store.disk = DiskTier.new(cache_disk, max_mib: cache_disk_mib, ttl_hours: cache_disk_ttl,
@@ -219,11 +221,68 @@ module Citron
       @store&.close
       @images&.close
       Vocab.close(@vocab)
+      warn format('citron: stopped in %.1f s', Profile.clock/1000 - @stop_started) if @stop_started
     end
 
-    # Seconds a shutdown may spend writing the prompt cache to disk; process
-    # managers usually kill a server some 15 s after asking it to stop.
-    DISK_SHUTDOWN_SECONDS = 10
+    # Seconds a shutdown may spend writing the prompt cache to disk. A
+    # process manager must wait longer than SHUTDOWN_GRACE_SECONDS, about as
+    # long again for the cancelled requests to stop, and this, before it
+    # kills the server.
+    DISK_SHUTDOWN_SECONDS = 30
+    # Seconds running requests may take to finish once the server is asked
+    # to stop; then they are cancelled.
+    SHUTDOWN_GRACE_SECONDS = 5
+    # Seconds to wait for cancelled requests to stop (each stops at its next
+    # pause point: after a prefill chunk or a few tokens).
+    CANCEL_WAIT_SECONDS = 15
+
+    # From a signal handler, where nothing may take a lock: the first call
+    # drains the server on a thread of its own and then stops http (whose
+    # #start returns, and Server.listen closes the server, writing the
+    # prompt cache to disk); a later call exits at once.
+    def stop(http)
+      if @stop_requested
+        warn 'citron: second stop signal; exiting without saving the prompt cache'
+        exit!(1)
+      end
+      @stop_requested = true
+      Thread.new do
+        begin
+          drain
+        rescue Exception => e
+          warn "citron: draining failed: #{e.message}"
+        ensure
+          http.shutdown
+        end
+      end
+    end
+
+    # Refuse new requests, send queued ones away (503), give running ones
+    # shutdown_grace seconds to finish, then cancel them, so that the
+    # server stops in seconds instead of after its longest generation.
+    def drain
+      @stop_started = Profile.clock/1000
+      @closing = true
+      queued = @scheduler.queued
+      @scheduler.close
+      running = @scheduler.active
+      warn format('citron: stopping: %d running and %d queued requests; running ones get %.0f s to finish', running, queued, @shutdown_grace)
+      return if wait_idle(@shutdown_grace)
+      cancelled = replicas.sum(&:cancel_all)
+      warn "citron: cancelled #{cancelled} requests"
+      warn 'citron: requests are still running; stopping anyway' unless wait_idle(CANCEL_WAIT_SECONDS)
+    end
+
+    def wait_idle(seconds)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+      until @scheduler.active.zero?
+        return false if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+        sleep 0.05
+      end
+      true
+    end
+
+    def closing? = !!@closing
     DEFAULT_DISK_MIB = 65_536
     DEFAULT_DISK_TTL_HOURS = 24
 
@@ -240,7 +299,7 @@ module Citron
     def persist_cache
       disk = @store&.disk or return
       started = Profile.clock
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + DISK_SHUTDOWN_SECONDS
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + (@cache_disk_save || DISK_SHUTDOWN_SECONDS)
       written = replicas.select(&:ready?).sum { |replica| replica.persist(disk, deadline) }
       written += @store.persist(deadline)
       warn format('citron: wrote %d prompt cache entries to %s in %.1f s', written, disk.dir, (Profile.clock-started)/1000)
@@ -289,13 +348,16 @@ module Citron
       res.body = JSON.generate(result)
     rescue JSON::ParserError
       error(res, 400, 'Invalid JSON')
+    rescue Scheduler::Closed
+      error(res, 503, 'The server is shutting down', 'shutting_down')
     rescue Scheduler::Unavailable
       error(res, 503, 'No GPU could load the model', 'unavailable')
     rescue Scheduler::Full
       res['Retry-After'] = '1'
       error(res, 503, 'The server is busy; retry later', 'queue_full')
-    rescue Scheduler::Cancelled
-      # The client is gone, so nobody reads this response.
+    rescue Scheduler::Cancelled, PromptCache::Cancelled
+      # Cancelled by a shutdown, or the client is gone and reads nothing.
+      return error(res, 503, 'The server is shutting down', 'shutting_down') if @closing
       error(res, 499, 'Client closed the request')
     rescue ArgumentError => e
       error(res, 400, e.message)
@@ -494,8 +556,11 @@ module Citron
         chunk.call(nil,nil,reason,stats)
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
         socket.write("data: [DONE]\n\n")
-      rescue Errno::EPIPE, Errno::ECONNRESET, IOError, Scheduler::Cancelled
+      rescue Errno::EPIPE, Errno::ECONNRESET, IOError, Scheduler::Cancelled, PromptCache::Cancelled
         # Closing the browser stream unwinds the active GPU request or leaves the queue.
+        shutting_down(send_event, socket) if @closing
+      rescue Scheduler::Closed
+        shutting_down(send_event, socket)
       rescue StandardError => e
         warn "citron: #{e.full_message}"
         send_event.call(error: {type: 'server_error', message: 'Inference failed'})
@@ -504,6 +569,14 @@ module Citron
         # WEBrick may never call the body when the client is already gone.
         ticket&.cancel
       end
+    end
+
+    # Tell a streaming client that the server stopped its request.
+    def shutting_down(send_event, socket)
+      send_event.call(error: {type: 'server_error', code: 'shutting_down', message: 'The server is shutting down'})
+      socket.write("data: [DONE]\n\n")
+    rescue StandardError
+      nil
     end
 
     def complete_response(res, base, chat, generate)

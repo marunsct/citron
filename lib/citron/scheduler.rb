@@ -14,6 +14,8 @@ module Citron
     # Every group is disabled (no replica could load).
     class Unavailable < Full; end
     class Cancelled < StandardError; end
+    # The server is shutting down (#close): no request starts any more.
+    class Closed < Full; end
 
     # slots: a count, or an array of counts, one per group.
     # depth counts the requests that may wait while every slot is busy.
@@ -29,7 +31,20 @@ module Citron
       @waiting = []
       @lock = Mutex.new
       @changed = ConditionVariable.new
+      @closed = false
     end
+
+    # Refuse new requests and send the waiting ones away with Closed;
+    # requests that hold a slot keep it until they finish.
+    def close
+      @lock.synchronize do
+        @closed = true
+        @waiting.clear
+        @changed.broadcast
+      end
+    end
+
+    def closed? = @closed
 
     attr_reader :slots, :depth
 
@@ -61,6 +76,7 @@ module Citron
     # Reserves a place in line, or raises Full.
     def enqueue
       @lock.synchronize do
+        raise Closed, 'the server is shutting down' if @closed
         # A free slot with nobody ahead means the request starts at once.
         raise Unavailable, 'no GPU is available' if @disabled.all?
         raise Full, 'request queue is full' if @waiting.size >= free_slots + @depth
@@ -129,6 +145,7 @@ module Citron
         @lock.synchronize do
           drop_unclaimed
           ahead = @waiting.index(ticket)
+          raise Closed, 'the server is shutting down' if @closed
           raise Cancelled, 'request was withdrawn from the queue' unless ahead
           raise Unavailable, 'no GPU is available' if @disabled.all?
           if ahead.zero? && (group = pick(choose))
