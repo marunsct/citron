@@ -142,8 +142,8 @@ class PromptCacheTest < Minitest::Test
     assert graph.tail_modes(4096,4095,cached:true).all? { |_,mode| mode.between?(2,39) }
   end
 
-  def with_cache(sessions: 4, ram_mib: 8192, target: Target)
-    cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
+  def with_cache(sessions: 4, ram_mib: 8192, target: Target, share: true)
+    cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib,share:share)
     open = ->(*, **, &ready) { ready.call(target.new) }
     Citron::Qwen4Verifier.stub(:open, open) { yield cache }
   ensure
@@ -260,7 +260,8 @@ class PromptCacheTest < Minitest::Test
   end
 
   def test_parked_sessions_share_one_host_budget
-    with_cache(ram_mib:1) do |cache|
+    # Without copying openings across keys, which would serve A from C.
+    with_cache(ram_mib:1, share:false) do |cache|
       ids = Array.new(27000,7)
       %w[A B C D].each { |key| assert_equal 0,warm(cache,ids,key) }
       assert_equal ids.size-1,warm(cache,ids,'C')
@@ -300,5 +301,25 @@ class PromptCacheTest < Minitest::Test
     assert_equal [{candidates:64,penalties:true}],builds
   ensure
     cache.close
+  end
+  def test_a_new_key_copies_another_keys_parked_opening
+    with_cache(sessions: 4) do |cache|
+      opening = (1..5000).to_a
+      assert_equal 0, warm(cache, opening + [1]*50, 'A')
+      assert_equal 0, warm(cache, [9]*50, 'X') # Parks A.
+      # The last checkpoint within the 5000 shared tokens is at 4096.
+      assert_equal 4096, warm(cache, opening + [2]*50, 'B')
+      assert_equal 'shared', cache.outcome.path
+      assert_equal 1, cache.stats.to_h[:shared_restores]
+      # A stays parked and resumes whole.
+      assert_equal 5049, warm(cache, opening + [1]*50 + [3], 'A')
+      assert_equal 0, warm(cache, opening.first(900) + [4]*50, 'C')
+    end
+    with_cache(share: false) do |cache|
+      opening = (1..5000).to_a
+      warm(cache, opening + [1]*50, 'A')
+      warm(cache, [9]*50, 'X')
+      assert_equal 0, warm(cache, opening + [2]*50, 'B')
+    end
   end
 end

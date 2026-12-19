@@ -104,6 +104,9 @@ module Citron
     # Filling fresh 60 MB allocations costs several times the copy itself.
     STATE_POOL = 2
     Idle = Struct.new(:key, :checkpoints, :draft)
+    # A new conversation copies another key's opening (#adopt) only if that
+    # saves at least SHARE_MIN tokens of prefill over what it has.
+    SHARE_MIN = 1024
     # CITRON_SLOT_TRACE=1 logs the cost of every slot switch.
     TRACE = ENV['CITRON_SLOT_TRACE'] == '1'
     attr_reader :cached_tokens, :slots
@@ -121,7 +124,8 @@ module Citron
     # steps (one token per row), switching back once the others finish.
     # Langfix requests batch too: each row carries its own language phase.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
-                   storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, draft_batch_adapt: false)
+                   storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, draft_batch_adapt: false,
+                   share: true)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
@@ -134,6 +138,8 @@ module Citron
       reset_slots
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
+      # share: copy openings across keys (#adopt).
+      @share = share && !@file_backed
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
@@ -682,12 +688,25 @@ module Citron
       elsif key && !history
         history = shared.values.max_by(&:last)
       end
-      path = from_disk ? 'disk' : best ? 'parked' : position.positive? ? 'live' : 'none'
-      @outcome = explain(reuse, key, history, position, path, busy, header)
+      donor = from = nil
+      if reuse && @share && !best
+        # Another key's parked conversation that opens the same way.
+        floor = position + SHARE_MIN - 1
+        @parked.each do |entry|
+          next if entry.key == key
+          common = [PromptCache.common_prefix(entry.tokens, ids), boundary].min
+          n = entry.checkpoints.keys.select { |k| k <= common }.max
+          donor, from, floor = entry, n, n if n && n > floor
+        end
+      end
+      path = from_disk ? 'disk' : best ? 'parked' : donor ? 'shared' : position.positive? ? 'live' : 'none'
+      @outcome = explain(reuse, key, history, donor ? from : position, path, busy, header)
       if best
         @parked.delete_if { |entry| entry.equal?(best) }
         resume(best,position,keep_live:fork)
         @stats.count(:disk_restores) if from_disk
+      elsif donor
+        return adopt(donor, from, key, keep_live:fork)
       elsif !live.empty? && (key != @key || fork || (reuse && !key && active*2 < live.size))
         park
       end
@@ -720,6 +739,25 @@ module Citron
       # A new branch of a known key (its other branches are elsewhere).
       return CacheStats::Outcome.new(path, reason, 0, position, 0, nil) if previous && reason != 'evicted' && reason != 'key_busy'
       CacheStats::Outcome.new(path, reason, nil, nil, 0, nil)
+    end
+
+    # Start this request from the first position tokens of another key's
+    # parked conversation, at one of its checkpoints. The entry stays
+    # parked: its rows and states are only read, and a checkpoint's states
+    # are never reused for another snapshot (only an owned entry's own end
+    # state is, which no checkpoint holds).
+    def adopt(entry, position, key, keep_live: false)
+      park unless @target.tokens.empty? || (key && key == @key && !keep_live)
+      target, draft = entry.checkpoints.fetch(position)
+      Profile.time('turn/shared restore') do
+        @target.transfer_kv(position, entry.kv, entry.tokens.size)
+        @target.tokens.replace(entry.tokens.first(position))
+        @target.rewind(position, target)
+        @drafter&.rewind(draft)
+      end
+      @stats.count(:shared_restores)
+      self.checkpoints = entry.checkpoints.select { |n,_| n <= position }
+      position
     end
 
     # keep_live: park the live conversation even if it has entry's key

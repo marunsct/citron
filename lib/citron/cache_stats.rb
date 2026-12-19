@@ -11,9 +11,11 @@ module Citron
     #   live:   the conversation resident in the request's GPU slot
     #   parked: an entry of the shared store (host RAM or spill file)
     #   pin:    a pinned shared opening
+    #   shared: another key's parked conversation that opens the same way
+    #           (copied; it stays in the store)
     #   disk:   an entry the last run wrote to disk (--cache-disk)
     #   none:   nothing reused
-    PATHS = %w[live parked pin disk none].freeze
+    PATHS = %w[live parked pin shared disk none].freeze
     # reason: why the prompt was or was not served whole.
     #   hit:                     the whole cached history was reused
     #   diverged:                the prompt differs from the history at
@@ -114,6 +116,19 @@ module Citron
 
     def count(name, n = 1) = @lock.synchronize { @counts[name] += n }
 
+    # A finished request's time on the GPU: milliseconds of prefill and of
+    # decode, tokens generated and how many of them were reasoning, and
+    # whether a reasoning budget ended the reasoning.
+    def generation(prefill_ms:, decode_ms:, tokens:, reasoning:, budget_ended: false)
+      @lock.synchronize do
+        @counts[:prefill_ms] += prefill_ms.to_f
+        @counts[:decode_ms] += decode_ms.to_f
+        @counts[:generated_tokens] += tokens.to_i
+        @counts[:reasoning_tokens] += reasoning.to_i
+        @counts[:budget_ends] += 1 if budget_ended
+      end
+    end
+
     def request(outcome, cached:, computed:)
       @lock.synchronize do
         @counts[:requests] += 1
@@ -141,7 +156,9 @@ module Citron
          parks: c[:parks], restores: c[:restores], branches: c[:branches], disk_restores: c[:disk_restores], pin_restores: c[:pin_restores], moves: c[:moves],
          evictions: @evictions.dup,
          divergences: c[:divergences], divergence_discarded_tokens: c[:discarded_tokens],
-         key_busy: c[:key_busy],
+         key_busy: c[:key_busy], shared_restores: c[:shared_restores], opening_pins: c[:opening_pins],
+         generation: {prefill_seconds: (c[:prefill_ms]/1000.0).round(3), decode_seconds: (c[:decode_ms]/1000.0).round(3),
+                      tokens: c[:generated_tokens], reasoning_tokens: c[:reasoning_tokens], budget_ends: c[:budget_ends]},
          **(store ? {store: store} : {})}
       end
     end
@@ -172,6 +189,17 @@ module Citron
       metric.('prompt_cache_branches_total', 'counter',
               'Requests that started another branch of their key and kept the existing one.', [[{}, h[:branches]]])
       metric.('prompt_cache_pin_restores_total', 'counter', 'Pinned openings restored to a GPU.', [[{}, h[:pin_restores]]])
+      metric.('prompt_cache_shared_restores_total', 'counter',
+              'Openings copied from another key\'s parked conversation.', [[{}, h[:shared_restores]]])
+      metric.('prompt_cache_opening_pins_total', 'counter',
+              'Pins made where two conversations with different keys stop sharing their opening.', [[{}, h[:opening_pins]]])
+      g = h[:generation]
+      metric.('prefill_seconds_total', 'counter', 'Seconds requests spent reading their prompts.', [[{}, g[:prefill_seconds]]])
+      metric.('decode_seconds_total', 'counter', 'Seconds requests spent generating, from their first token to their last.',
+              [[{}, g[:decode_seconds]]])
+      metric.('generated_tokens_total', 'counter', 'Tokens generated, by phase.',
+              [[{phase: 'reasoning'}, g[:reasoning_tokens]], [{phase: 'answer'}, g[:tokens] - g[:reasoning_tokens]]])
+      metric.('reasoning_budget_ends_total', 'counter', 'Replies whose reasoning a reasoning budget ended.', [[{}, g[:budget_ends]]])
       metric.('prompt_cache_moves_total', 'counter', 'Idle conversations parked to move to another GPU.', [[{}, h[:moves]]])
       metric.('prompt_cache_evictions_total', 'counter', 'Store entries dropped, by cause.',
               h[:evictions].map { |cause, n| [{cause: cause}, n] })
