@@ -143,8 +143,10 @@ module Citron
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
                    queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2, draft_batch_adapt: false,
                    cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
-                   cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, **sampling_options)
+                   cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true,
+                   share_prefixes: true, **sampling_options)
       @cache_disk_save, @shutdown_grace = cache_disk_save, shutdown_grace
+      @stable_header = stable_header
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -184,7 +186,7 @@ module Citron
         # --cache-sessions counts per GPU: the store is shared.
         cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:cache_sessions*gpus.size,
                                 store:@store,images:@images,slots:parallel,batched:batch_decode,draft_batch_min:draft_batch_min,
-                                draft_batch_adapt:draft_batch_adapt,sync:cache_sync,pins:pin_prefixes)
+                                draft_batch_adapt:draft_batch_adapt,sync:cache_sync,pins:pin_prefixes,share:share_prefixes)
         idle = -> { cache.sync_step } if cache_sync
         # One GPU loads lazily on its first request, as before.
         Replica.new(i, cache, SlotScheduler.new(parallel, quantum: quantum, name: multi ? "citron-gpu#{gpu}" : 'citron-gpu', idle: idle),
@@ -329,7 +331,7 @@ module Citron
                  return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
                  res['Content-Type'] = 'text/plain; version=0.0.4; charset=utf-8'
                  store = cache_store
-                 res.body = store ? store.stats.prometheus(store.occupancy) : ''
+                 res.body = (store ? store.stats.prometheus(store.occupancy) : +'') + slot_metrics
                  return
                when '/tools' then []
                when '/slots' then slots
@@ -373,6 +375,17 @@ module Citron
       return @store if @store
       cache = replicas.first&.cache
       cache.store if cache.respond_to?(:store)
+    end
+
+    # Busy and total slots now, and requests waiting for one.
+    def slot_metrics
+      out = +"# HELP citron_slots Request slots, by state.\n# TYPE citron_slots gauge\n"
+      busy = @scheduler.active
+      out << %(citron_slots{state="busy"} #{busy}\ncitron_slots{state="idle"} #{[@scheduler.slots - busy, 0].max}\n)
+      out << "# HELP citron_queued_requests Requests waiting for a slot.\n# TYPE citron_queued_requests gauge\n"
+      out << "citron_queued_requests #{@scheduler.queued}\n"
+    rescue StandardError
+      ''
     end
 
     def properties
@@ -437,15 +450,11 @@ module Citron
       options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
       raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
       raise ArgumentError, 'top_k must be an integer' if options.key?(:top_k) && !options[:top_k].is_a?(Integer)
-      if chat
-        kwargs = data.fetch('chat_template_kwargs', {})
-        raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
-        effort = @reasoning
-        effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
-        effort = data['reasoning_effort'] if data['reasoning_effort']
-      end
-      sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
-      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
+      effort, header_effort = efforts(data) if chat
+      sampling = Sampling.new(reasoning: effort, header_effort: header_effort, draft: @draft, **@sampling_options.merge(options))
+      conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), keep_tools: stable_header?) if chat
+      sampling = steer(sampling, data, conversation)
+      budget = reasoning_budget(data)
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
@@ -474,7 +483,7 @@ module Citron
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       # What leads a chat prompt: a request that changes it shares no prefix
       # with the previous one. Only used to explain cache misses.
-      header = [effort, conversation.tools].hash if chat
+      header = [sampling.header_effort, conversation.tools].hash if chat
       timings = Timings.new
       # Take a place in line before any response starts, so a full queue is a 503.
       ticket = @scheduler.enqueue
@@ -499,10 +508,10 @@ module Citron
                                            pause, cache: replica.cache, header: header) { |field,value| out.call(field,value,timings.to_h) }
             stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
             stats[:gpu] = replica.gpu_index if replicas.size > 1
-            cache_note = timings.cache_outcome ? " (#{timings.cache_outcome.describe})" : ''
-            warn format("citron %s%s: queued %.0f ms; prefill %d tokens (%.2f tok/s), %d cached%s; decode %d tokens (%.2f tok/s)",
-                        base[:id], replicas.size > 1 ? " on #{replica.label}" : '', ticket.wait_ms, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
-                        cache_note, stats[:predicted_n], stats[:predicted_per_second])
+            ended = Server.budget_ended?(budget, usage)
+            record_generation(stats, usage, ended)
+            warn request_line(base[:id], replicas.size > 1 ? replica.label : nil, ticket.wait_ms, stats, timings, cache_key, effort,
+                              usage, ids, ended)
             [reason, usage, stats]
           end
           replica.run(sampling, ids, work, &deliver)
@@ -593,6 +602,100 @@ module Citron
       res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
     end
 
+    # Thinking off or tool_choice none keep the prompt's first line (default).
+    def stable_header? = @stable_header != false
+
+    # The reasoning effort of a chat request, and the effort its prompt's
+    # first line names when they differ (nil when they do not). Turning
+    # thinking off with enable_thinking=false (or reasoning_effort none)
+    # keeps the first line of the conversation's other requests, so that
+    # its cached prefix still holds: only the generation prompt closes the
+    # thinking block, and off's sampling defaults apply. reasoning_effort
+    # off (or --no-stable-header) writes off into the first line instead.
+    def efforts(data)
+      kwargs = data.fetch('chat_template_kwargs', {})
+      raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
+      named = data['reasoning_effort'] || kwargs['reasoning_effort']
+      raise ArgumentError, 'reasoning_effort must be a string' unless named.nil? || named.is_a?(String)
+      thinking = kwargs['enable_thinking'] if kwargs.key?('enable_thinking')
+      raise ArgumentError, 'enable_thinking must be boolean' unless thinking.nil? || [true, false].include?(thinking)
+      off = named == 'none' || (named.nil? && thinking == false)
+      effort = off ? 'off' : Sampling::EFFORT_ALIASES.fetch(named, named)
+      effort ||= thinking ? (@reasoning == 'off' ? 'high' : @reasoning) : @reasoning
+      kept = @reasoning if off && stable_header? && @reasoning && @reasoning != 'off'
+      [effort, kept]
+    end
+
+    # The request's reasoning budget and forced or refused tool calls, as
+    # Sampling#steer takes them. reasoning_budget_tokens (or
+    # thinking_budget_tokens), as llama.cpp reads it: -1 for no limit, or
+    # the tokens of reasoning after which reasoning_budget_message and
+    # </think> are forced, so that the reply still answers.
+    def steer(sampling, data, conversation)
+      budget = reasoning_budget(data)
+      message = data.fetch('reasoning_budget_message', nil) || ''
+      raise ArgumentError, 'reasoning_budget_message must be a string' unless message.is_a?(String)
+      budget_ids = (message.empty? ? [] : Vocab.tokens(@vocab, message, false, false)) + [@end_thinking] if budget
+      answer_ids = banned = nil
+      if conversation&.call_required? && @tool_start
+        name = conversation.forced_function
+        answer_ids = [@tool_start] + (name ? Vocab.tokens(@vocab, "\n<function=#{name}>\n", false, false) : [])
+      elsif conversation && !conversation.callable? && !conversation.tools.empty? && @tool_start
+        banned = [@tool_start]
+      end
+      sampling.steer(budget: budget, budget_ids: budget_ids, answer_ids: answer_ids, banned: banned)
+    end
+
+    def reasoning_budget(data)
+      budget = data.fetch('reasoning_budget_tokens') { data.fetch('thinking_budget_tokens', nil) }
+      budget = nil if budget == -1
+      unless budget.nil? || (budget.is_a?(Integer) && budget >= 0)
+        raise ArgumentError, 'reasoning_budget_tokens must be -1 or a nonnegative integer'
+      end
+      budget
+    end
+
+    # Whether the budget ended the reasoning: past the budget, every token
+    # of the thinking block (its </think> counted) was forced.
+    def self.budget_ended?(budget, usage)
+      reasoning = usage.dig(:completion_tokens_details, :reasoning_tokens) || 0
+      !!budget && reasoning > budget
+    end
+
+    def record_generation(stats, usage, ended)
+      store = cache_store or return
+      store.stats.generation(prefill_ms: stats[:prompt_ms], decode_ms: stats[:predicted_ms], tokens: usage[:completion_tokens],
+                             reasoning: usage.dig(:completion_tokens_details, :reasoning_tokens) || 0,
+                             budget_ended: ended)
+    rescue StandardError
+      nil
+    end
+
+    # Openings fingerprinted in the request log: equal hashes in different
+    # conversations show how much prompt they could share.
+    OPENINGS = [2048, 4096, 8192, 16_384].freeze
+
+    # One line per request: when it ended, how it waited, prefilled and
+    # decoded, how the cache served it, and what drives its cost.
+    def request_line(id, gpu, wait_ms, stats, timings, key, effort, usage, ids, ended = false)
+      line = format("%s citron %s%s: queued %.0f ms; prefill %d tokens (%.2f tok/s), %d cached%s; decode %d tokens (%.2f tok/s)",
+                    Time.now.strftime('%Y-%m-%dT%H:%M:%S.%L%z'), id, gpu ? " on #{gpu}" : '', wait_ms, stats[:prompt_n],
+                    stats[:prompt_per_second], stats[:cache_n], timings.cache_outcome ? " (#{timings.cache_outcome.describe})" : '',
+                    stats[:predicted_n], stats[:predicted_per_second])
+      notes = []
+      notes << "key #{Digest::SHA256.hexdigest(key)[0, 8]}" if key
+      notes << "effort #{effort}" if effort
+      reasoning = usage.dig(:completion_tokens_details, :reasoning_tokens)
+      notes << "reasoning #{reasoning}#{ended ? ' (budget ended it)' : ''}" if reasoning&.positive?
+      if stats[:draft_n]
+        notes << format('draft %d/%d accepted in %d rounds, %d batched', stats[:draft_n_accepted], stats[:draft_n],
+                        stats[:draft_rounds], stats[:draft_batched_n])
+      end
+      openings = OPENINGS.select { |n| ids.size > n }.map { |n| "#{n / 1024}k #{Digest::SHA256.hexdigest(ids[0, n].pack('l<*'))[0, 8]}" }
+      notes << "opening #{openings.join(' ')}" unless openings.empty?
+      notes.empty? ? line : "#{line}; #{notes.join(', ')}"
+    end
+
     # Each <|image_pad|> of an image part becomes that image's tokens.
     def with_images(ids, images)
       return ids if images.empty?
@@ -608,10 +711,12 @@ module Citron
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
+      reasoning_tokens = 0
       reason = catch(:stop) do
         cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
                         pause: pause, quantum: @quantum, header: header) do |id|
           timings.record_token
+          reasoning_tokens += 1 if thinking
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub
             if (call = conversation.parse_call(body))
@@ -623,7 +728,7 @@ module Citron
             call_bytes = nil
           elsif call_bytes
             call_bytes << Vocab.piece(@vocab,id)
-          elsif id == @tool_start && !thinking && conversation && !conversation.tools.empty?
+          elsif id == @tool_start && !thinking && conversation&.callable?
             output.finish
             output = Output.new(stops, &emit)
             call_bytes = +''.b
@@ -646,8 +751,10 @@ module Citron
           'stop'
         end
       end
-      [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: timings.cache_n},
-                completion_tokens: timings.predicted_n, total_tokens: ids.size + timings.predicted_n}]
+      usage = {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: timings.cache_n},
+               completion_tokens: timings.predicted_n, total_tokens: ids.size + timings.predicted_n}
+      usage[:completion_tokens_details] = {reasoning_tokens: reasoning_tokens} if reasoning_tokens.positive?
+      [reason, usage]
     end
   end
 end

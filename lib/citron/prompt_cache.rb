@@ -49,6 +49,12 @@ module Citron
     SYNC_TOKENS = 4096
     # Shorter conversations park in a few ms anyway.
     SYNC_MIN_TOKENS = 4096
+    # A new conversation copies another key's opening (#adopt) only if that
+    # saves at least SHARE_MIN tokens of prefill over what it has.
+    SHARE_MIN = 1024
+    # Two conversations of different keys that share at least OPENING_MIN
+    # tokens: prefill stops where they part, and that opening is pinned.
+    OPENING_MIN = 2048
 
     # Cumulative hashes of tokens, one per whole block: equal leading
     # entries mean equal prefixes (barring hash collisions), so a router can
@@ -77,7 +83,7 @@ module Citron
     # pins: how many shared openings to keep (#maybe_pin); 0 keeps none.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil, sync: false,
-                   draft_batch_adapt: false, pins: 0)
+                   draft_batch_adapt: false, pins: 0, share: true)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
@@ -95,6 +101,8 @@ module Citron
       # Spill files pack each range once, so they cannot grow a copy in place.
       @sync = sync && !@file_backed
       @pin_limit = @file_backed ? 0 : pins
+      # share: copy openings across keys (#adopt) and pin where two parted.
+      @share = share && !@file_backed
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
@@ -351,6 +359,8 @@ module Citron
         stop = [boundary, (pos / SPACING + 1) * SPACING].min
         fine = (pos / FINE_SPACING + 1) * FINE_SPACING
         stop = fine if fine < stop && fine >= boundary - FINE_WINDOW
+        # Where this prompt parts from another key's conversation (#maybe_pin).
+        stop = @opening if @opening && @opening > pos && @opening < stop
         if @drafter && stop-pos > 2048
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
@@ -366,7 +376,7 @@ module Citron
             end
           end
         end
-        if limit.zero? || stop % FINE_SPACING == 0 || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
+        if limit.zero? || stop % FINE_SPACING == 0 || stop == @opening || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
           Profile.time('turn/checkpoint') { checkpoint(stop) }
         end
         yield_gpu.call if @target.position < boundary
@@ -731,13 +741,30 @@ module Citron
       elsif key && !history
         history = shared.values.max_by(&:last)
       end
-      path = from_disk ? 'disk' : best ? 'parked' : pin ? 'pin' : position.positive? ? 'live' : 'none'
-      @outcome = explain(reuse, key, history, pin && !best ? pin.tokens.size : position, path, busy, header)
+      @opening = nil
+      donor = nil
+      if reuse && @share && !best
+        # Another key's conversation that opens the same way.
+        start = [pin ? pin.tokens.size : 0, position].max
+        opening = 0
+        donor, from = @store.donor(key, start + SHARE_MIN - 1, layout) do |entry|
+          common = [SessionStore.common_prefix(entry.tokens, ids), boundary].min
+          opening = common if common > opening
+          entry.checkpoints.keys.select { |n| n <= common }.max
+        end
+        start = from if donor
+        plan_opening(key, ids, boundary, [opening, resident_opening(key, ids, boundary)].max, start)
+      end
+      path = from_disk ? 'disk' : best ? 'parked' : donor ? 'shared' : pin ? 'pin' : position.positive? ? 'live' : 'none'
+      @outcome = explain(reuse, key, history, donor ? from : pin && !best ? pin.tokens.size : position, path, busy, header)
       if best
         # Every row is uploaded again, even those the slot already held.
         @rewritten = true
         resume(best,position,keep_live:fork)
         @store.stats.count(:disk_restores) if from_disk
+      elsif donor
+        @rewritten = true
+        return adopt(donor, from, key, keep_live:fork)
       elsif pin
         @rewritten = true
         return restore_pin(pin, key, active, keep_live:fork)
@@ -776,6 +803,61 @@ module Citron
       CacheStats::Outcome.new(path, reason, nil, nil, 0, nil)
     end
 
+    # Start this request from the first position tokens of another key's
+    # parked conversation (SessionStore#donor), at one of its checkpoints.
+    # The entry stays in the store: its rows and states are only read, and
+    # a checkpoint's states are never reused for another snapshot (only an
+    # owned entry's own end state is, which no checkpoint holds).
+    def adopt(entry, position, key, keep_live: false)
+      park unless @target.tokens.empty? || (key && key == @key && !keep_live)
+      target, draft = entry.checkpoints.fetch(position)
+      Profile.time('turn/shared restore') do
+        @target.transfer_kv(position, entry.kv, entry.tokens.size)
+        @target.tokens.replace(entry.tokens.first(position))
+        @target.rewind(position, target)
+        @drafter&.rewind(draft)
+      end
+      @store.stats.count(:shared_restores)
+      self.checkpoints = entry.checkpoints.select { |n,_| n <= position }
+      position
+    end
+
+    # The longest prefix ids (up to boundary) shares with a conversation of
+    # another key resident in a GPU slot: this GPU's slots exactly, other
+    # GPUs' by their published chains (to CHAIN_BLOCK tokens).
+    private def resident_opening(key, ids, boundary)
+      return 0 unless @pin_limit.positive?
+      best = 0
+      (0...@slots).each do |s|
+        next if slot_key(s) == key && key
+        tokens = slot_tokens(s)
+        best = [best, SessionStore.common_prefix(tokens, ids)].max unless tokens.empty?
+      end
+      others = @store.members.reject { |cache| cache.equal?(self) }
+      unless others.empty?
+        chain = PromptCache.chain(ids)
+        others.each do |cache|
+          cache.residents.each do |resident|
+            next if resident.key == key && key
+            n = 0
+            n += 1 while n < chain.size && n < resident.chain.size && chain[n] == resident.chain[n]
+            best = [best, n*CHAIN_BLOCK].max
+          end
+        end
+      end
+      [best, boundary].min
+    end
+
+    # With pins on: when this prompt shares at least OPENING_MIN tokens with
+    # another key's conversation and the cache serves less than that, its
+    # prefill stops where the two part, and that opening is pinned
+    # (#maybe_pin) for the next conversation that opens the same way.
+    private def plan_opening(key, ids, boundary, opening, start)
+      return unless @pin_limit.positive? && opening >= OPENING_MIN && opening - start >= SHARE_MIN && opening < boundary
+      return if ids[0, opening].any?(&:negative?)
+      @opening = opening
+    end
+
     # Start this request from a pinned opening (SessionStore#pin_for). The
     # pin stays in the store for the next conversation.
     def restore_pin(pin, key, active, keep_live: false)
@@ -799,9 +881,13 @@ module Citron
     # on differently have reached this one with the same opening, keep the
     # opening as a pin. Prefill always stops at these positions, so a pin
     # holds exactly what prefilling the opening would.
+    #
+    # An opening where this prompt parts from another key's conversation
+    # (#plan_opening) is pinned at once: two conversations already share it.
     private def maybe_pin(position)
       ids = @prompt_ids
-      return unless @pin_limit.positive? && ids && position.positive? && position % SPACING == 0 && ids.size > position
+      opening = position == @opening
+      return unless @pin_limit.positive? && ids && position.positive? && (opening || position % SPACING == 0) && ids.size > position
       return unless @target.tokens.size == position && @target.respond_to?(:kv_bytes)
       prefix = ids[0,position]
       # Image placeholders are equal for different images.
@@ -809,13 +895,14 @@ module Citron
       # The rest of the prompt tells conversations apart. (One conversation
       # prefilled again at a later turn counts as another: harmless, as
       # its opening is then worth keeping too.)
-      return unless @store.sighted(prefix, ids[position..].hash, @pin_limit)
+      return unless opening || @store.sighted(prefix, ids[position..].hash, @pin_limit)
       bytes = @target.kv_bytes(position) + state_bytes + position*8
       return if bytes > @store.budget/4
       kv = []
       Profile.time('turn/pin') { @target.transfer_kv(position,kv) }
       target, draft = @checkpoints.fetch(position)
-      @store.pin(Parked.new(nil,prefix,kv,target,draft,{},bytes,false,layout), @pin_limit, self)
+      pinned = @store.pin(Parked.new(nil,prefix,kv,target,draft,{},bytes,false,layout), @pin_limit, self)
+      @store.stats.count(:opening_pins) if opening && pinned
     end
 
     # keep_live: park the live conversation even if it has entry's key

@@ -58,10 +58,10 @@ class SharedStoreTest < Minitest::Test
     end
   end
 
-  def with_caches(slots: 2, store: Citron::SessionStore.new, sync: false, pins: 0)
+  def with_caches(slots: 2, store: Citron::SessionStore.new, sync: false, pins: 0, share: true)
     targets = [Target.new(slots), Target.new(slots)]
     queue = targets.dup
-    caches = Array.new(2) { Citron::PromptCache.new(nil,nil,32768,slots:slots,sessions:8,store:store,sync:sync,pins:pins) }
+    caches = Array.new(2) { Citron::PromptCache.new(nil,nil,32768,slots:slots,sessions:8,store:store,sync:sync,pins:pins,share:share) }
     open = ->(*, slots:, **, &ready) { ready.call(queue.shift) }
     Citron::Qwen4Verifier.stub(:open, open) do
       caches.each { |c| c.prepare(nil, [0]) } # Bind in a known order: cache i gets target i.
@@ -193,7 +193,8 @@ class SharedStoreTest < Minitest::Test
   end
 
   def test_an_opening_two_conversations_share_is_pinned_for_any_gpu
-    with_caches(pins: 2) do |(a, b), (ta, tb), store|
+    # Only the pins every SPACING tokens: no pin where the two part.
+    with_caches(pins: 2, share: false) do |(a, b), (ta, tb), store|
       opening = (1..9000).to_a
       assert_equal 0, warm(a, opening + [1]*50, 'A')
       assert_empty store.pins # Seen once.
@@ -420,5 +421,49 @@ class SharedStoreTest < Minitest::Test
   ensure
     caches&.each(&:close)
     store&.close
+  end
+  def test_a_new_key_copies_another_keys_opening_and_leaves_it_parked
+    with_caches(slots: 1) do |(a, b), (_, tb), store|
+      opening = (1..5000).to_a
+      assert_equal 0, warm(a, opening + [1]*50, 'A')
+      assert_equal 0, warm(a, [9]*50, 'X') # Parks A.
+      # B shares A's first 5000 tokens; A's last checkpoint within them is at 4096.
+      assert_equal 4096, warm(b, opening + [2]*50, 'B')
+      assert_equal opening + [2]*49, tb.tokens
+      assert_equal 'shared', b.outcome.path
+      assert_equal 1, store.stats.to_h[:shared_restores]
+      # A stays parked and resumes whole.
+      assert_includes store.entries.map(&:key), 'A'
+      assert_equal 5049, warm(a, opening + [1]*50 + [3], 'A')
+      # Too little to gain: a conversation that shares less than SHARE_MIN tokens prefills.
+      assert_equal 0, warm(b, opening.first(900) + [4]*50, 'C')
+    end
+    with_caches(slots: 1, share: false) do |(a, b), _, _|
+      opening = (1..5000).to_a
+      warm(a, opening + [1]*50, 'A')
+      warm(a, [9]*50, 'X')
+      assert_equal 0, warm(b, opening + [2]*50, 'B')
+    end
+  end
+
+  def test_where_two_keys_part_the_opening_is_pinned
+    with_caches(pins: 2) do |(a, b), (_, tb), store|
+      opening = (1..3000).to_a
+      assert_equal 0, warm(a, opening + [1]*50, 'A')
+      # B parts from A (resident in the other slot) at 3000: prefill stops there and pins it.
+      assert_equal 0, warm(a, opening + [2]*50, 'B')
+      assert_equal [3000], store.pins.map { |pin| pin.tokens.size }
+      assert_equal 1, store.stats.to_h[:opening_pins]
+      assert_equal 3000, warm(b, opening + [3]*50, 'C')
+      assert_equal opening + [3]*49, tb.tokens
+      assert_equal 'pin', b.outcome.path
+    end
+    # Without pins nothing is planned.
+    with_caches do |(a, _), _, store|
+      opening = (1..3000).to_a
+      warm(a, opening + [1]*50, 'A')
+      warm(a, opening + [2]*50, 'B')
+      assert_empty store.pins
+    end
   end
 end

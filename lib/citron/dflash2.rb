@@ -194,13 +194,17 @@ module Citron
         temp = sampling.temperature
         q = sampling.proposal(ids,logits)
         if adaptive || min_confidence.positive?
-          confidence = Sampling.distribution(ids,logits,temp.zero? ? 1.0 : temp).values.max
+          # A forced token (Sampling#steer) is certain to be accepted.
+          confidence = sampling.forcing ? 1.0 : Sampling.distribution(ids,logits,temp.zero? ? 1.0 : temp).values.max
           break if !adaptive && confidence < min_confidence
           confidences << confidence if adaptive
         end
         id = Sampling.draw(q,rng)
         predecessor = ids.index(id)
         proposals << [id,q]
+        # A forced token outside the drafter's candidates has no row of
+        # logits to continue from.
+        break unless predecessor
         sampling = sampling.after_token(id)
         recent = (recent + [id]).last(Sampling::HISTORY) if recent
       end

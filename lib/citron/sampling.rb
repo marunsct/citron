@@ -2,9 +2,17 @@ module Citron
   class Sampling
     EFFORTS = %w[off low high xhigh].freeze
     DEFAULT_EFFORT = 'high'.freeze
+    # Other clients' names for these efforts: OpenAI's none and minimal.
+    EFFORT_ALIASES = {'none' => 'off', 'minimal' => 'low'}.freeze
     HISTORY = 64
     MAX_TOP_K = 64
     attr_reader :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
+    # The effort named in the prompt's first line (#format_prompt), which
+    # may differ from the effort that sets the defaults and closes the
+    # thinking block (see header_effort: in #initialize).
+    attr_reader :header_effort
+    # Tokens that this state must produce next, first first (nil: none).
+    attr_reader :forcing
 
     def self.for_prompt(text, raw_prompt: false, reasoning: nil, **options)
       raise ArgumentError, '--raw-prompt and --reasoning cannot be combined' if raw_prompt && reasoning
@@ -12,10 +20,18 @@ module Citron
       new(reasoning: reasoning, **options)
     end
 
+    # header_effort: the effort the prompt's first line names, by default
+    # reasoning. A request that turns thinking off for one reply keeps the
+    # conversation's first line (and so its cached prefix) with
+    # reasoning: 'off', header_effort: 'high': the defaults of off apply
+    # and the generation prompt closes the thinking block.
     def initialize(reasoning: nil, draft: nil, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
-                   min_p: 0.0, presence_penalty: nil, repetition_penalty: 1.0)
+                   min_p: 0.0, presence_penalty: nil, repetition_penalty: 1.0, header_effort: nil)
       raise ArgumentError, 'unknown reasoning effort' if reasoning && !EFFORTS.include?(reasoning)
+      raise ArgumentError, 'unknown reasoning effort' if header_effort && !EFFORTS.include?(header_effort)
+      raise ArgumentError, 'header_effort needs a reasoning effort' if header_effort && !reasoning
       @reasoning = reasoning
+      @header_effort = header_effort || reasoning
       @temperature = Float(temperature || (reasoning == 'off' ? 0.7 : 1.0))
       @reasoning_temperature = Float(reasoning_temperature) unless reasoning_temperature.nil?
       @top_k = Integer(top_k || 20)
@@ -34,21 +50,67 @@ module Citron
       raise ArgumentError, 'repetition penalty must be finite and positive' unless @repetition_penalty.finite? && @repetition_penalty.positive?
     end
 
-    # Formatted chat begins generation just after <think> or </think>. For raw
-    # input only an explicit opening token at the end enables the override.
-    def for_generation(vocab, ids)
-      return self if @reasoning_temperature.nil? || @reasoning_temperature == @temperature
-      return self unless ids.last == Vocab.tokens(vocab, '<think>').fetch(0)
-      dup.start_thinking(self, Vocab.tokens(vocab, '</think>').fetch(0))
+    # Steering for one request, as token ids (see #for_generation):
+    # budget: reasoning tokens before budget_ids (a message and </think>)
+    # are forced; nil for no limit. answer_ids: forced first in the answer,
+    # after the thinking block (a tool call's opening). banned: never
+    # sampled (<tool_call> when tools may not be called).
+    def steer(budget: nil, budget_ids: nil, answer_ids: nil, banned: nil)
+      raise ArgumentError, 'a budget needs the tokens that end the reasoning' if budget && Array(budget_ids).empty?
+      banned = nil if banned&.empty?
+      answer_ids = nil if answer_ids&.empty?
+      return self unless budget || answer_ids || banned
+      copy = dup
+      copy.instance_variable_set(:@budget, budget)
+      copy.instance_variable_set(:@budget_ids, budget_ids&.dup&.freeze)
+      copy.instance_variable_set(:@answer_ids, answer_ids&.dup&.freeze)
+      copy.instance_variable_set(:@banned, banned&.to_h { |id| [id, true] }&.freeze)
+      copy
     end
 
-    protected def start_thinking(answer, end_token)
+    # The state that samples the first generated token. Formatted chat
+    # begins generation just after <think> or </think>; for raw input only
+    # an explicit opening token at the end starts the thinking phase. In
+    # it, reasoning_temperature applies and the budget counts; the answer
+    # phase starts after </think> (or at once outside thinking) and first
+    # produces answer_ids.
+    def for_generation(vocab, ids)
+      answer = @answer_ids ? forced(@answer_ids) : self
+      phased = (@reasoning_temperature && @reasoning_temperature != @temperature) || @budget || @answer_ids
+      return answer unless phased && ids.last == Vocab.tokens(vocab, '<think>').fetch(0)
+      dup.start_thinking(answer, Vocab.tokens(vocab, '</think>').fetch(0), @reasoning_temperature)
+    end
+
+    protected def start_thinking(answer, end_token, temperature)
       @answer, @end_token = answer, end_token
-      @temperature = @reasoning_temperature
+      @temperature = temperature if temperature
+      @left = @budget
+      @forcing = @budget_ids if @left && @left <= 0
+      @left = nil if @forcing
       self
     end
 
-    def after_token(id) = id == @end_token ? @answer : self
+    protected def set_forcing(ids, left = nil)
+      @forcing = ids.empty? ? nil : ids
+      @left = left
+      self
+    end
+
+    private def forced(ids) = dup.set_forcing(ids)
+
+    # The state for the token after id. While tokens are forced, id is the
+    # first of them; </think> ends the thinking phase however it came.
+    def after_token(id)
+      return @answer if @end_token && id == @end_token
+      if @forcing
+        rest = @forcing.drop(1)
+        return dup.set_forcing(rest.freeze)
+      end
+      return self unless @left
+      left = @left - 1
+      left.positive? ? dup.set_forcing([], left) : dup.set_forcing(@budget_ids)
+    end
+
     def greedy_throughout? = @temperature.zero? && (!@answer || @answer.temperature.zero?)
 
     def penalties? = !@presence_penalty.zero? || @repetition_penalty != 1.0
@@ -72,8 +134,14 @@ module Citron
     # A row holds (id, logit) pairs in descending logit order. A graph may
     # return more candidates than top_k; only the first top_k take part.
     def target(row)
-      n = [row.bytesize/8, @top_k].min
-      ids, logits = row.unpack('L<e'*n).each_slice(2).to_a.transpose
+      return {@forcing.first => 1.0} if @forcing
+      n = [row.bytesize/8, @top_k + (@banned ? @banned.size : 0)].min
+      pairs = row.unpack('L<e'*n).each_slice(2).to_a
+      if @banned
+        allowed = pairs.reject { |id,_| @banned[id] }
+        pairs = allowed unless allowed.empty?
+      end
+      ids, logits = pairs.first(@top_k).transpose
       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
     end
 
@@ -91,7 +159,10 @@ module Citron
     # The drafter's proposal distribution over its candidates (in any
     # order): this request's temperature, top-k, top-p and min-p.
     def proposal(ids, logits)
-      order = logits.each_index.sort_by { |i| [-logits[i],i] }.first(@top_k)
+      return {@forcing.first => 1.0} if @forcing
+      order = logits.each_index.sort_by { |i| [-logits[i],i] }
+      order = order.reject { |i| @banned[ids[i]] }.then { |kept| kept.empty? ? order : kept } if @banned
+      order = order.first(@top_k)
       Sampling.distribution(order.map { |i| ids[i] },order.map { |i| logits[i] },@temperature,@top_p,@min_p)
     end
 
@@ -107,7 +178,7 @@ module Citron
 
     def format_prompt(text)
       return text unless @reasoning
-      header = "<|im_start|>system\nReasoning effort is set to #{@reasoning}."
+      header = "<|im_start|>system\nReasoning effort is set to #{@header_effort}."
       if text.start_with?('<|im_start|>')
         # Keep user/system turns and any tool descriptions in the effort header.
         previous = /\A<\|im_start\|>system\nReasoning effort is set to (?:off|low|high|xhigh)\.(?=\n\n|<\|im_end\|>)/
