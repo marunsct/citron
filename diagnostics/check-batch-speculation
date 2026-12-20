@@ -10,7 +10,7 @@
 # conversation keeps a different number of rows and decodes --tokens greedy
 # steps alone, which must match too (this checks the commit).
 #
-#   diagnostics/check-batch-speculation [--tokens K] [--context-size N] [--draft FILE] MODEL.gguf
+#   diagnostics/check-batch-speculation [--gpu INDEX] [--tokens K] [--context-size N] [--draft FILE] MODEL.gguf
 require_relative '../lib/citron/qwen4_verifier'
 require_relative '../lib/citron/draft_graph'
 require 'optparse'
@@ -18,10 +18,12 @@ require 'optparse'
 tokens = 8
 capacity = 32_768
 draft = nil
+gpu = nil
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options] MODEL.gguf"
   opts.on('--tokens K', Integer, 'Greedy steps after the commit (default 8)') { |n| tokens = n }
   opts.on('--context-size N', Integer, 'Context capacity per slot (default 32768)') { |n| capacity = n }
+  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index, as citron --gpu (default: citron\'s choice)') { |n| gpu = n }
   opts.on('--draft FILE', 'Tap the verifier groups for this DFlash2 drafter, as the server does') { |f| draft = f }
 end
 parser.parse!
@@ -44,7 +46,7 @@ clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
 batch = [Citron::Qwen4.prefill_batch(prompts.map(&:size).max,model:model,capacity:capacity,verifier:true),8].max
 taps = draft ? Citron::DraftGraph.new(draft,8,target:model).taps : []
 open = lambda do |&work|
-  Citron::Qwen4Verifier.open(model,capacity,batch:batch,slots:slots,batched:true,ordinary:false,taps:taps,device_features:!!draft,
+  Citron::Qwen4Verifier.open(model,capacity,gpu_index:gpu,batch:batch,slots:slots,batched:true,ordinary:false,taps:taps,device_features:!!draft,
                              candidates:20,&work)
 end
 prepare = lambda do |v,n|
