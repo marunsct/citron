@@ -2,9 +2,10 @@ require 'minitest/autorun'
 require 'tmpdir'
 require_relative '../lib/citron/muse_glimmer'
 require_relative '../lib/citron/generation'
+require_relative '../lib/citron/muse_glimmer_graph'
 
 class MuseGlimmerTest < Minitest::Test
-  WIDTH, HEADS, KV_HEADS, HEAD_DIM, FFN, LAYERS, VOCAB, WINDOW = 64, 4, 2, 32, 128, 4, 32, 8
+  WIDTH, HEADS, KV_HEADS, HEAD_DIM, FFN, LAYERS, VOCAB, WINDOW = 256, 4, 2, 64, 512, 4, 32, 8
   Q8_ROW = WIDTH / 32 * 34
 
   # A small GGUF v3 file in the muse-glimmer layout. Every Q8_0 row is filled
@@ -180,6 +181,26 @@ class MuseGlimmerTest < Minitest::Test
         source.seek(0)
         assert_nil source.read(Q8_ROW * (kr.dims[1] + 1))
       end
+    end
+  end
+
+  # The decode graph's attention dispatches carry the window for sliding
+  # layers and no rotary dimensions for global ones; the head caps logits.
+  def test_decoder_records_windows_rotary_and_logit_cap
+    with_model do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
+      graphs = Citron::MuseGlimmer.graphs(model, spec, 64)
+      assert_equal 2, graphs.size
+      dispatches = graphs.first.instance_variable_get(:@dispatches)
+      windows = dispatches.select { |kernel, _, _| kernel == 1 }.map { |_, _, args| args[10] }
+      assert_equal [WINDOW, WINDOW, WINDOW, 0], windows
+      rotary = dispatches.select { |kernel, _, args| kernel.zero? && args[0] == 5 }.map { |_, _, args| args[6] }
+      assert_equal [HEAD_DIM]*6 + [0, 0], rotary
+      # Query rows are read with the [q, gate] stride of each head.
+      assert_equal [2*HEAD_DIM, HEAD_DIM]*LAYERS, dispatches.select { |k, _, a| k.zero? && a[0] == 5 }.map { |_, _, a| a[4] }
+      cap = graphs.last.instance_variable_get(:@dispatches).find { |kernel, _, args| kernel.zero? && args[0] == 10 }
+      assert cap, 'expected the logit cap'
+      assert_equal [VOCAB, 0.19611613, 20.0].map { |x| x.is_a?(Float) ? [x].pack('e').unpack1('L<') : x }, cap[2].values_at(4, 5, 6)
     end
   end
 

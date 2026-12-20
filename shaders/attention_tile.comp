@@ -5,7 +5,11 @@
 layout(local_size_x=256) in;
 layout(binding=0, std430) buffer Arena { uint w[]; };
 #ifdef PROMPT
+#ifdef SLIDING_WINDOW
+struct TokenParams { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,selection,window; uint pad[5]; };
+#else
 struct TokenParams { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,selection; uint pad[6]; };
+#endif
 layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
 layout(push_constant) uniform Schedule { uint start, serial_tokens; } schedule;
 uint token;
@@ -24,12 +28,19 @@ void select_token() {
     p.repeat_heads+=token*stride.repeat_heads;
     p.tiles+=token*stride.tiles;
     p.selection+=token*stride.selection;
+#ifdef SLIDING_WINDOW
+    p.window+=token*stride.window;
+#endif
 }
 #else
 #define p parameters[schedule.start + token]
 #endif
 #else
+#ifdef SLIDING_WINDOW
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,selection,window; } p;
+#else
 layout(push_constant) uniform Params { uint q,k,v,partial,pos,dim,kvheads,repeat_heads,tiles,selection; } p;
+#endif
 #endif
 #ifdef QWEN4_SPARSE
 #include "qwen4_kv.glsl"
@@ -100,14 +111,28 @@ void execute_token() {
     uint first=tile*16, last=w[p.pos];
     if(first>last) return;
     uint lane=gl_LocalInvocationID.x,pos=first+lane/16,kvhead=head/p.repeat_heads;
+#ifdef SLIDING_WINDOW
+    // A sliding-window layer sees positions lo..last. A tile wholly before
+    // the window writes an empty partial, which the merge weighs as zero.
+    uint lo=p.window!=0 && last+1>p.window ? last+1-p.window : 0;
+    if(first+15<lo) {
+        uint empty_at=p.partial+(head*p.tiles+tile)*(p.dim+2);
+        if(lane<p.dim) w[empty_at+lane]=0;
+        if(lane==0) { w[empty_at+p.dim]=floatBitsToUint(-1.0/0.0); w[empty_at+p.dim+1]=0; }
+        return;
+    }
+#define VISIBLE (pos<=last && pos>=lo)
+#else
+#define VISIBLE (pos<=last)
+#endif
     float score=0;
-    if(pos<=last) {
+    if(VISIBLE) {
         uint base=(cache_position(pos)*p.kvheads+kvhead)*p.dim;
         for(uint i=lane%16;i<p.dim;i+=16)
             score+=cached(p.k,base+i)*uintBitsToFloat(w[p.q+head*p.dim+i]);
     }
     score=subgroupClusteredAdd(score,16)*inversesqrt(float(p.dim));
-    if(lane%16==0) scores[lane/16]=pos<=last ? score : -1.0/0.0;
+    if(lane%16==0) scores[lane/16]=VISIBLE ? score : -1.0/0.0;
     barrier();
     float mx=scores[0],sum=0,acc=0;
     uint count=min(16,last-first+1),out_at=p.partial+(head*p.tiles+tile)*(p.dim+2);

@@ -380,6 +380,14 @@ void execute_token() {
         break;
     }
     case 11: argmax(); break;
+#ifdef MUSE
+    // Muse Glimmer's output head: scale the logits, then cap them with
+    // cap*tanh(x/cap) (no cap when it is zero).
+    case 10: if(idx<p.d) {
+        float x=readf(p.a+idx)*uintBitsToFloat(p.e), cap=uintBitsToFloat(p.f);
+        put(p.c+idx, cap>0.0 ? cap*tanh(x/cap) : x);
+    } break;
+#endif
     case 9: if(idx<p.e) put(p.d+idx,readf(p.a+idx)+sigmoid(readf(p.b))*readf(p.c+idx)); break;
     }
 }
