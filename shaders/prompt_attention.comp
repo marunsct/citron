@@ -22,6 +22,10 @@ layout(binding=0,std430) readonly buffer HalfArena { float16_t cache16[]; };
 #define SCALE 0.08838834764831845
 #endif
 #ifdef SLIDING_WINDOW
+// A partial with no visible key gets this finite maximum (and a zero sum):
+// the merges (ops 15 and 13) then weigh it as zero even when every partial
+// they combine is empty, where -inf would give exp(-inf + inf) = NaN.
+#define EMPTY_MAX (-3.0e38)
 #define VISIBLE(key) ((key)<=pos && (p.window==0 || (key)+p.window>pos))
 #else
 #define VISIBLE(key) ((key)<=pos)
@@ -51,7 +55,7 @@ void main() {
         uint dst=p.outvec+((group*p.heads+head)*p.splits+split)*(HEAD_DIM+2);
         for(uint i=lid;i<16*(HEAD_DIM+2);i+=128) {
             uint r=i/(HEAD_DIM+2),d=i%(HEAD_DIM+2);
-            values[dst+r*stride+d]=d==HEAD_DIM ? -1.0/0.0 : 0.0;
+            values[dst+r*stride+d]=d==HEAD_DIM ? EMPTY_MAX : 0.0;
         }
         return;
     }
@@ -83,6 +87,9 @@ void main() {
     for(uint c=lane;c<128;c+=8)
         if(VISIBLE(start+c)) mx=max(mx,scores[(c/16)*256+row*16+c%16]*SCALE);
     mx=subgroupClusteredMax(mx,8);
+#ifdef SLIDING_WINDOW
+    mx=max(mx,EMPTY_MAX);
+#endif
     float sum=0;
     for(uint c=lane;c<128;c+=8) {
         uint i=(c/16)*256+row*16+c%16;
