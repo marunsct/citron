@@ -234,6 +234,25 @@ class MuseGlimmerTest < Minitest::Test
     end
   end
 
+  # A prompt's remainder runs on narrower schedules, matrix ones where
+  # the width allows, with the scratch sized for the full batch.
+  def test_matrix_prefill_records_tail_schedules
+    with_model(matrix_type: 'Q4_K') do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
+      graph = Citron::MuseGlimmer.graphs(model, spec, 4096, batch: 512).first
+      assert_equal [[256, 2], [128, 3], [32, 4], [16, 5], [8, 6]], graph.tail_modes
+      tails = graph.instance_variable_get(:@tails)
+      names = graph.instance_variable_get(:@prompt_kernels).invert
+      kernels = ->(dispatches) { dispatches.map { |kernel, *| names.fetch(kernel, [kernel]).first }.tally }
+      assert_equal 7 * LAYERS, kernels.(tails.fetch(3).last)['qwen4_backbone_wmma']
+      # Q/gate, K, V, output, fused FFN gate and up, FFN down.
+      assert_equal 6 * LAYERS, kernels.(tails.fetch(4).last)['tile_prompt']
+      base = graph.instance_variable_get(:@prompt_base)
+      graph.instance_variable_get(:@swiglu).each { |scratch| assert_operator scratch + 512*FFN, :<=, base }
+      assert_empty Citron::MuseGlimmer.graphs(model, spec, 4096, batch: 32).first.tail_modes
+    end
+  end
+
   def test_sliding_layers_dispatch_only_their_window_tiles
     with_model do |model|
       spec = Citron::MuseGlimmer::Spec.new(model).install_layout!

@@ -23,10 +23,19 @@ module Citron
         raise ArgumentError, "Muse prefill batches are 1 through 32 or #{MATRIX_BATCHES.join(', ')}" unless batch.between?(1, 32) || MATRIX_BATCHES.include?(batch)
         @spec = spec
         @post_eps = bits(POST_NORM_EPS)
+        @batch_width = batch
         super(model, layers, capacity, logits: logits, greedy: greedy, batch: batch)
       end
 
       def input_width = @spec.width
+
+      # Narrower prompt schedules for a prompt's remainder, as [width, run
+      # mode] pairs: a 7,984-token prompt at batch 512 runs 15 x 512, then
+      # 256 + 32 + 8 rows and 7 single steps instead of 303 single steps.
+      def tail_modes
+        return [] unless MATRIX_BATCHES.include?(@batch_width)
+        TAIL_WIDTHS.select { |width| width < @batch_width }.each_with_index.map { |width, i| [width, i + 2] }
+      end
       def extra_inputs = []
 
       private
@@ -79,9 +88,44 @@ module Citron
       # The SwiGLU scratch of matrix prefill. It is reserved here, before
       # the prompt parameters, which start at the arena's end when the
       # schedule is built: a reserve during scheduling would overlap them.
+      # Tail schedules run first at their own width, so the scratch is
+      # sized once, for the full batch.
       def prepare_prompt_workspace
-        return unless MATRIX_BATCHES.include?(@batch)
-        @swiglu = [reserve(@batch*@spec.ffn), reserve(@batch*@spec.ffn)]
+        return unless MATRIX_BATCHES.include?(@batch_width)
+        @swiglu ||= [reserve(@batch_width*@spec.ffn), reserve(@batch_width*@spec.ffn)]
+      end
+
+      TAIL_WIDTHS = [256, 128, 32, 16, 8].freeze
+
+      def build_prompt_schedule
+        super
+        full = [@batch, @prompt_base, @prompt_params, @prompt_dispatches]
+        @tails = {}
+        begin
+          tail_modes.each do |width, mode|
+            @batch = width
+            super
+            @tails[mode] = [width, @prompt_base, @prompt_params, @prompt_dispatches]
+          end
+        ensure
+          @batch, @prompt_base, @prompt_params, @prompt_dispatches = full
+        end
+      end
+
+      def relocate_extra_schedules(resolve)
+        @tails&.each_value do |schedule|
+          schedule[2] = schedule[2].unpack('L*').map(&resolve).pack('L*')
+          schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+        end
+      end
+
+      def record_extra_schedules(ctx, previous, readback)
+        @tails&.each do |mode, (width, _, _, dispatches)|
+          Compute.check(Compute.begin_extra(ctx, mode - 2))
+          record_prompt_rows(ctx, previous, width, dispatches)
+          Compute.output(ctx, @output*4, width*@output_size*4) if readback
+          Compute.check(Compute.finish(ctx))
+        end
       end
       def relocate_extra_inputs(_resolve); end
 
@@ -92,6 +136,7 @@ module Citron
 
       def upload_extra_parameters(arena)
         arena[@ones*4, @emb*4] = [1.0].pack('e') * @emb if @ones
+        @tails&.each_value { |_, base, params, _| arena[base*4, params.bytesize] = params }
       end
 
       def norm(x, name, dim, heads = 1, eps: @eps)
