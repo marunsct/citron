@@ -15,8 +15,14 @@ module Citron
     MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q6_K'=>46}.freeze
     RING_WORDS = (2048+8)*128
     # Injection params: pos, rows, first, source row, 0, per-row flag, 0, 0,
-    # then eight per-row positions and eight per-row ring offsets.
-    INJECT_WORDS = 24
+    # then eight per-row positions, ring offsets and source rows. The
+    # per-row flag is 1 for per-row positions and rings, 2 for per-row
+    # source rows as well.
+    INJECT_WORDS = 32
+    # Forecast params: pos, rows, first, anchor, rows per segment (0 for one
+    # sequence), 0, 0, 0, then per segment (eight entries each) its position,
+    # first position, ring offset and anchor (#lattice_segments).
+    PARAM_WORDS = 40
     attr_reader :taps, :slots
 
     def initialize(path,width,target:nil,slots:1)
@@ -62,7 +68,7 @@ module Citron
         @private_head_model = target
         @weights['output.weight'] = reserve(Weights.row_size(@head)*@vocab/4)
       end
-      @params = reserve(4)
+      @params = reserve(PARAM_WORDS)
       @inject_params = reserve(INJECT_WORDS)
       @features = reserve(32*10240)
       @input = reserve(width*2048)
@@ -108,9 +114,10 @@ module Citron
         @embedding = Weights::MappedRows.new(@embedding_model.path,@embedding_model.tensors.fetch('token_embd.weight'))
         lifetime&.defer { @embedding.close }
         mask = @embedding.gather([@mask])
+        @mask_row = mask
         upload[(@input+2048)*4,(@width-1)*8192] = mask*(@width-1)
         Compute.check(Compute.upload(ctx))
-        ranges = [[@params,4],[@inject_params,INJECT_WORDS],[@input,2048],[@result,(@width-1)*272]]
+        ranges = [[@params,PARAM_WORDS],[@inject_params,INJECT_WORDS],[@input,@width*2048],[@result,(@width-1)*272]]
         ranges << [@features,32*10240] unless buffers
         @state_ranges = @kv.flatten.map { |offset| [offset,2048*128] } if lifetime
         @host = Compute::TransferArena.new(ctx,ranges + (@state_ranges || []))
@@ -183,13 +190,49 @@ module Citron
       end
       positions = rows.map(&:last)
       rings = regions.map { |r| r*RING_WORDS }
-      params = [0,rows.size,0,0,0,1,0,0] + positions.fill(0,rows.size...8) + rings.fill(0,rows.size...8)
+      params = [0,rows.size,0,0,0,1,0,0] + positions.fill(0,rows.size...8) + rings.fill(0,rows.size...8) + [0]*8
       @host[@inject_params*4,INJECT_WORDS*4] = params.pack('L*')
       Compute.check(Compute.run_chain(@chain,1,2))
       rows.each do |region,pos|
         state = @regions[region]
         state[0] ||= pos
         state[1] = pos+1
+      end
+      load_live
+    end
+
+    # Feed count rows of one batch speculation pass (Qwen4Verifier#
+    # verify_segments) to the drafter of the sequence in region: the target
+    # feature rows from source_row on, at positions pos... Runs at once,
+    # before the next target pass overwrites the feature taps.
+    def inject_segment(region, pos, count, source_row) = inject_segments([[region,pos,count,source_row]])
+
+    # #inject_segment for several sequences in one submission: segments is
+    # [[region, pos, count, source_row], ...] with distinct regions and at
+    # most eight rows in all.
+    def inject_segments(segments)
+      raise 'unconsumed draft features' if @pending_injection
+      raise 'batched draft injection needs resident feature taps' unless @buffers
+      regions = segments.map(&:first)
+      raise ArgumentError, 'segments need distinct regions' unless regions.uniq.size == regions.size
+      rows = segments.flat_map do |region,pos,count,source|
+        raise ArgumentError, 'invalid feature rows' unless count.between?(1,8) && source >= 0
+        raise ArgumentError, "invalid region #{region}" unless region.between?(0,@slots-1)
+        count.times.map { |i| [pos+i,region*RING_WORDS,source+i] }
+      end
+      raise ArgumentError, 'invalid feature rows' unless rows.size.between?(1,8)
+      store_live
+      segments.each do |region,pos,_,_|
+        _,next_pos = @regions[region]
+        raise 'nonconsecutive draft features' if next_pos && pos != next_pos
+      end
+      positions, rings, sources = rows.transpose.map { |column| column + [0]*(8-rows.size) }
+      @host[@inject_params*4,INJECT_WORDS*4] = ([0,rows.size,0,0,0,2,0,0] + positions + rings + sources).pack('L*')
+      Compute.check(Compute.run_chain(@chain,1,2))
+      segments.each do |region,pos,count,_|
+        state = @regions[region]
+        state[0] ||= pos
+        state[1] = pos+count
       end
       load_live
     end
@@ -230,26 +273,72 @@ module Citron
 
     def lattice(pos,anchor)
       raise 'missing committed features' unless pos==@next_pos
-      @host[@params*4,16] = [pos,@width,@first,anchor].pack('L4')
-      @embedding.gather([anchor]) { |bytes| @host.pointer(@input*4,bytes) }
+      @host[@params*4,32] = [pos,@width,@first,anchor,0,0,0,0].pack('L8')
+      write_inputs([anchor])
       if @pending_injection
         Compute.check(Compute.run_draft(@ctx,@pending_injection))
         @pending_injection = nil
       else
         Compute.check(Compute.run_chain(@chain,1,0))
       end
-      if @gpu_times
-        count = Compute.last_times(@ctx,@gpu_times,@forecast_labels.size)
-        raise 'draft timestamp count mismatch' unless count==@forecast_labels.size
-        @forecast_labels.zip(@gpu_times.unpack('d*')).group_by(&:first).each do |name,rows|
-          warn "draft GPU %s %.3f ms" % [name,rows.sum(&:last)]
-        end
-        @gpu_times = nil
-      end
+      report_times
       @host[@result*4,(@width-1)*1088]
     end
 
+    # Forecast several sequences in one pass over the drafter's weights:
+    # segments is [[region, pos, anchor], ...] with distinct regions, each
+    # drafted from its own region's ring as #lattice drafts the live one,
+    # with rows rows (the anchor, then rows-1 masks). Attention and the
+    # convolutions are causal, so a segment's rows match the first rows of
+    # a full-width #lattice. segments*rows must fit the forecast width.
+    # Returns each segment's lattice of rows-1 proposal rows.
+    def lattice_segments(segments, rows)
+      raise ArgumentError, 'invalid segment rows' unless rows.between?(2,@width) && segments.size.between?(1,@width/rows)
+      regions = segments.map(&:first)
+      raise ArgumentError, 'segments need distinct regions' unless regions.uniq.size == regions.size
+      flush_injection
+      store_live
+      entries = segments.map do |region,pos,anchor|
+        raise ArgumentError, "invalid region #{region}" unless region.between?(0,@slots-1)
+        first,next_pos = @regions[region]
+        raise 'missing committed features' unless next_pos && pos == next_pos
+        [pos,first,region*RING_WORDS,anchor]
+      end
+      # Rows past the last segment read the first segment's ring; they write
+      # no keys (word 1 bounds the provisional rows) and nobody reads them.
+      positions, firsts, rings, anchors = (entries + [entries.first]*(8-entries.size)).transpose
+      params = [positions[0],segments.size*rows,firsts[0],anchors[0],rows,0,0,0] + positions + firsts + rings + anchors
+      @host[@params*4,PARAM_WORDS*4] = params.pack('L*')
+      write_inputs(Array.new(@width) { |r| r%rows == 0 && r/rows < segments.size ? anchors[r/rows] : nil })
+      Compute.check(Compute.run_chain(@chain,1,0))
+      report_times
+      raw = @host[@result*4,(@width-1)*1088]
+      segments.each_index.map { |s| raw.byteslice(s*rows*1088,(rows-1)*1088) }
+    end
+
     private
+
+    # Forecast inputs: row r embeds anchors[r], or the mask token where that
+    # is nil or missing.
+    def write_inputs(anchors)
+      @width.times do |r|
+        if (anchor = anchors[r])
+          @embedding.gather([anchor]) { |bytes| @host.pointer((@input+r*2048)*4,bytes) }
+        else
+          @host[(@input+r*2048)*4,8192] = @mask_row
+        end
+      end
+    end
+
+    def report_times
+      return unless @gpu_times
+      count = Compute.last_times(@ctx,@gpu_times,@forecast_labels.size)
+      raise 'draft timestamp count mismatch' unless count==@forecast_labels.size
+      @forecast_labels.zip(@gpu_times.unpack('d*')).group_by(&:first).each do |name,rows|
+        warn "draft GPU %s %.3f ms" % [name,rows.sum(&:last)]
+      end
+      @gpu_times = nil
+    end
 
     def store_live = @regions[0] = [@first,@next_pos]
     def load_live = (@first,@next_pos = @regions[0])
@@ -370,13 +459,13 @@ module Citron
     end
 
     def convolution(prefix,x,out,side,residual=0)
-      dispatch(0,[16,@width],1,x,out,@dynamic,@weights.fetch(prefix+'_conv_base'),side,residual)
+      dispatch(0,[16,@width],1,x,out,@dynamic,@weights.fetch(prefix+'_conv_base'),side,residual,@params)
     end
 
     def record_forecast
       n=@width
-      Compute.input(@ctx,@params*4,16)
-      Compute.input(@ctx,@input*4,8192)
+      Compute.input(@ctx,@params*4,PARAM_WORDS*4)
+      Compute.input(@ctx,@input*4,n*8192)
       residual=@input
       5.times do |i|
         @stage="layer #{i}"

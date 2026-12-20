@@ -83,6 +83,9 @@ parser = OptionParser.new do |opts|
   opts.on('--[no-]draft-batch-adapt', 'With --draft, let 2 or 3 concurrent requests keep speculating in turns while that measures faster than their batched steps (default off: measured slower on a 7900 XTX)') do |v|
     server_options[:draft_batch_adapt] = v
   end
+  opts.on('--[no-]batch-speculate', 'With --draft and batched decode, let 2 to 4 decoding requests speculate together: their draft tokens share one verification pass (prototype, default off)') do |v|
+    server_options[:batch_speculate] = v
+  end
   opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
     server_options[:cache_storage] = v.to_sym
   end

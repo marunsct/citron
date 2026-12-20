@@ -12,16 +12,35 @@ module Citron
     COMMIT_MODES = {1=>7, 2=>8, 3=>9, 4=>10, 5=>11, 6=>12, 7=>13, 8=>24}.freeze
     PROMPT_FEATURES = 15
     TAIL_WIDTH = 32
+    # Batch speculation: verification rows of several resident sequences in
+    # one schedule, [sequences, rows each] => mode. Each sequence's rows are
+    # one segment, at consecutive positions in its own slot region.
+    SEGMENT_MODES = {[2,4]=>40, [3,2]=>41, [4,2]=>42}.freeze
+    # Commit of every segment's accepted rows (#write_segment_commit).
+    SEGMENT_COMMIT = 43
+    SEGMENTS_MAX = 4
+    # Fused row kernels that take each segment's slot from the slot table.
+    SEGMENT_KERNELS = %w[qwen4_delta_input_segments qwen4_verify_delta_segments qwen4_sparse_tiles_rows
+                         qwen4_select0_rows qwen4_select1_rows qwen4_select2_rows qwen4_select3_rows].freeze
     STATE_OPERANDS = {1=>3,28=>5,29=>2}.freeze
     attr_reader :raw_logits, :vocab_size, :tap
 
     def initialize(*args, taps: [], device_features: false, **kwargs)
       @prefix_states = {}
+      @segment_rows = nil
       @recurrent_commits = []
       @device_features = device_features
       @tap_layers = taps
       super(*args, **kwargs)
       @copies = @zero.map { |src,words| [src,reserve(words),words] }
+      if @segment_rows
+        # Small states with per-row snapshots, for SEGMENT_COMMIT.
+        entries = @copies.filter_map { |live,_,words| (saved = @prefix_states[live]) && [live,saved,words] }
+        unless entries.empty?
+          @segment_copy_words = entries.flatten.pack('L*')
+          @segment_copies = reserve(entries.size*3)
+        end
+      end
     end
 
     # One ideal read per active tensor element. The GGUF row size includes
@@ -61,9 +80,77 @@ module Citron
       end
     end
 
+    # Layouts of #write_segment_rows, empty unless opened with batched: true
+    # and every fused row kernel of their schedules is slot-aware.
+    def segment_layouts = @segment_rows ? @segment_rows.keys : []
+
+    # Point the rows of a segment schedule at their sequences' regions:
+    # segment s (rows s*width...(s+1)*width) is in region regions[s].
+    def write_segment_rows(arena, layout, regions)
+      schedule = @segment_rows.fetch(layout)
+      count, width = layout
+      raise ArgumentError, 'one region per segment' unless regions.size == count
+      rows = regions.flat_map { |r| [r]*width }
+      params, = SlotRows.new(@slot_buffers).relocate([schedule],rows,generic_row_kernel)
+      arena[schedule[0]*4,params.bytesize] = params
+      arena[slot_table*4,rows.size*4] = rows.pack('L*')
+    end
+
+    # Segment table for SEGMENT_COMMIT: per segment its region, first row
+    # and accepted rows ([region, first, count], at most SEGMENTS_MAX).
+    def write_segment_commit(arena, segments)
+      raise ArgumentError, 'too many segments' if segments.size > SEGMENTS_MAX
+      words = segments.flatten + [0]*(3*(SEGMENTS_MAX-segments.size))
+      arena[@segment_table*4,words.size*4] = words.pack('L*')
+    end
+
     private
 
     def verify_widths = @verify.keys.select { |w| w.between?(2,8) }.sort
+
+    # Verification schedules for several sequences at once (batch
+    # speculation): like the 2-8 row verification widths, but each segment
+    # of `width` rows belongs to its own sequence. Generic per-row records
+    # move to their segment's region (SlotRows); the fused DeltaNet input
+    # and update, sparse attention and pool selection read the slot table.
+    # Records are not shared with other widths, so relocation moves only them.
+    def build_segment_schedules
+      return unless @batch_rows_enabled
+      slot_table
+      @segment_table = reserve(3*SEGMENTS_MAX)
+      full = [@batch,@prompt_base,@prompt_params,@prompt_dispatches]
+      prefixes, @param_prefixes = @param_prefixes, nil
+      @segment_rows = {}
+      @saving_prefix = true
+      begin
+        SEGMENT_MODES.each_key do |count,width|
+          next if count*width > full.first
+          @batch = count*width
+          @segments = width
+          @expert_order = nil
+          yield
+          mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
+          @segment_rows[[count,width]] = [@prompt_base,@prompt_params,@prompt_dispatches]
+        end
+      ensure
+        @saving_prefix = false
+        @segments = nil
+        @param_prefixes = prefixes
+        @batch,@prompt_base,@prompt_params,@prompt_dispatches = full
+      end
+      # Without a slot-aware version of every fused kernel that names a slot
+      # buffer, a segment would read another sequence's state: no layouts.
+      unaware = SlotRows.new(@slot_buffers).slot_bound(@segment_rows.values,generic_row_kernel).map do |kernel|
+        @prompt_kernels.key(kernel)&.first || kernel
+      end - SEGMENT_KERNELS
+      unless unaware.empty?
+        warn "citron: batch speculation off, kernels without slot rows: #{unaware.join(', ')}" if ENV['CITRON_DEBUG']
+        @segment_rows = nil
+        return
+      end
+      @segment_copy_kernel = prompt_kernel('qwen4_segment_copy')
+      @segment_commit_kernel = prompt_kernel('qwen4_delta_commit_segments') unless @recurrent_commits.empty?
+    end
 
     # DFlash2 consumes each tapped attention block's normalized, gated input.
     def mix(x, prefix, **kwargs)
@@ -129,7 +216,7 @@ module Citron
 
     def relocate_extra_schedules(resolve)
       super
-      @verify.each_value do |schedule|
+      [*@verify.values,*@segment_rows&.values].each do |schedule|
         schedule[1] = schedule[1].unpack('L*').map(&resolve).pack('L*')
         schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
       end
@@ -137,6 +224,9 @@ module Citron
 
     def extra_transfer_ranges
       ranges = super
+      @segment_rows&.each_value { |base,params,_| ranges << [base,params.bytesize/4] }
+      ranges << [@segment_table,3*SEGMENTS_MAX] if @segment_rows
+      ranges << [@segment_copies,@segment_copy_words.bytesize/4] if @segment_copies
       ranges << [@tap,@emb*@batch] if @tap && !@device_features
       ranges << [@raw_logits,@vocab_size] if @raw_logits
       ranges
@@ -185,15 +275,48 @@ module Citron
       @prompt_base,@prompt_params,@prompt_dispatches = main
       build_tail_schedules { super }
       build_batch_schedules { super }
+      build_segment_schedules { super }
     end
 
     def upload_extra_parameters(arena)
       super
       @verify.each_value { |base,data,_| arena[base*4,data.bytesize] = data }
+      @segment_rows&.each_value { |base,params,_| arena[base*4,params.bytesize] = params }
+      if @segment_copies
+        arena[@segment_copies*4,@segment_copy_words.bytesize] = @segment_copy_words
+        write_segment_commit(arena,[])
+      end
     end
 
     def record_extra_schedules(ctx, previous, readback)
       super
+      @segment_rows&.each do |layout,(base,params,dispatches)|
+        rows = layout.reduce(:*)
+        Compute.check(Compute.begin_extra(ctx,SEGMENT_MODES.fetch(layout)-2))
+        Compute.inputs(ctx,[[slot_table*4,rows*4],[base*4,params.bytesize]])
+        record_prompt_rows(ctx,previous,rows,dispatches)
+        record_aux_outputs(ctx,rows)
+        Compute.output(ctx,@output*4,rows*@output_size*4) if readback
+        Compute.check(Compute.finish(ctx))
+      end
+      if @segment_rows
+        Compute.check(Compute.begin_extra(ctx,SEGMENT_COMMIT-2))
+        Compute.inputs(ctx,[[@segment_table*4,3*SEGMENTS_MAX*4]])
+        last = @recurrent_commits.empty?
+        if @segment_copies
+          copies = @segment_copy_kernel
+          params = [@segment_copies,@segment_table].fill(0,2...16).pack('L16')
+          record_grid(ctx,copies,params,@segment_copy_words.bytesize/12,SEGMENTS_MAX,!last)
+        end
+        unless last
+          commit = @segment_commit_kernel
+          @recurrent_commits.each_with_index do |(inputs,coefficients,state,kh,vh),i|
+            params = [inputs,coefficients,state,0,kh,vh,0,0,@segment_table,slot_stride(state)].fill(0,10...16).pack('L16')
+            record_grid(ctx,commit,params,128*vh/2,SEGMENTS_MAX,i+1 < @recurrent_commits.size)
+          end
+        end
+        Compute.check(Compute.finish(ctx))
+      end
       @verify.each do |width,(_,_,dispatches)|
         mode = WIDTH_MODES.fetch(width)
         if (replay = ENV['CITRON_REPLAY'])
@@ -365,6 +488,8 @@ module Citron
 
     def rewind(position, snapshot)
       raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
+      # A deferred segment commit also keeps other regions' tokens.
+      flush_deferred if @deferred_restore == Qwen4VerifierGraph::SEGMENT_COMMIT
       states, history = snapshot
       if states
         reader = states.each
@@ -445,7 +570,7 @@ module Citron
     # once for all rows. Returns each row's candidates, as #step does for the
     # live sequence alone.
     def step_batch(rows)
-      raise 'pending verification' if @pending
+      raise 'pending verification' if @pending || @pending_segments
       regions, ids, samplings = rows.map { |r,id,s| [r,id,s] }.transpose
       raise ArgumentError, "no batch schedule for #{rows.size} rows" unless batch_widths.include?(rows.size)
       raise ArgumentError, 'batch rows need distinct regions' unless regions.uniq.size == regions.size
@@ -458,6 +583,7 @@ module Citron
       unless @batch_regions == regions
         Profile.time('step/host regions') { @active.each { |g,_,arena| g.write_batch_rows(arena,regions) } }
         @batch_regions = regions
+        @segment_regions = nil
       end
       histories = contexts.map { |c| c.history || @fresh_history }
       histories = Profile.time('step/host inputs') { @embedding.write_batch_inputs(@active,ids,histories) }
@@ -490,6 +616,109 @@ module Citron
       graph,_,arena = @active.last
       bytes = @candidates*8
       rows.size.times.map { |i| arena[graph.output*4+i*bytes,bytes] }
+    end
+
+    # Layouts [sequences, rows each] of #verify_segments, empty unless
+    # opened with batched: true (Qwen4VerifierGraph::SEGMENT_MODES).
+    def segment_layouts = @active.map { |g,_,_| g.respond_to?(:segment_layouts) ? g.segment_layouts : [] }.reduce(:&)
+
+    # The penalty history of the sequence in a device region.
+    def slot_penalty_history(region)
+      return @penalty_history if region.zero?
+      @slot_contexts&.[](region)&.penalty_history
+    end
+
+    # Batch speculation: verify a block of inputs (anchor first, as #verify)
+    # for each of several resident sequences in one pass over the weights.
+    # segments: [[region, ids, sampling], ...] with distinct regions, one
+    # per segment of a layout from #segment_layouts; every block has that
+    # layout's width. Returns each segment's rows (candidates after each
+    # input). Commit with #commit_segments before anything else runs.
+    def verify_segments(segments)
+      raise 'pending verification' if @pending || @pending_segments
+      regions, blocks, samplings = segments.map { |r,ids,s| [r,ids,s] }.transpose
+      width = blocks.first.size
+      layout = [segments.size,width]
+      mode = Qwen4VerifierGraph::SEGMENT_MODES.fetch(layout) { raise ArgumentError, "no segment schedule for #{layout.inspect}" }
+      raise ArgumentError, "no segment schedule for #{layout.inspect}" unless segment_layouts.include?(layout)
+      raise ArgumentError, 'segments need equal widths' unless blocks.all? { |b| b.size == width }
+      raise ArgumentError, 'segments need distinct regions' unless regions.uniq.size == regions.size
+      raise ArgumentError, 'invalid region' unless regions.all? { |r| r.between?(0,slots-1) }
+      raise ArgumentError, 'batch speculation takes token ids, not image tokens' if blocks.flatten.any?(&:negative?)
+      # A deferred segment commit of the same segments runs with this pass:
+      # it reads only its own segment table, which nothing below rewrites.
+      flush_deferred unless @deferred_restore == Qwen4VerifierGraph::SEGMENT_COMMIT && @segment_regions == [layout,regions]
+      @slot_contexts ||= Array.new(slots) { empty_context }
+      contexts = regions.map { |r| r.zero? ? live_context : @slot_contexts[r] }
+      raise RangeError, 'verification exceeds context' if contexts.any? { |c| c.position+width > @capacity }
+      contexts.each { |c| raise 'rotary positions out of step' unless c.rope.size == c.position }
+      unless @segment_regions == [layout,regions]
+        Profile.time('step/host regions') { @active.each { |g,_,arena| g.write_segment_rows(arena,layout,regions) } }
+        @segment_regions = [layout,regions]
+        @batch_regions = nil
+      end
+      ids = blocks.flatten
+      # Each row's PLE hash, penalty history and language phase continue its
+      # own sequence through the rows before it in its segment.
+      histories, penalties, phases = [], [], []
+      contexts.zip(blocks) do |c,block|
+        history = c.history || @fresh_history
+        penalty = c.penalty_history
+        phase = c.langfix_phase&.dup
+        block.each do |id|
+          histories << history
+          penalties << penalty
+          phases << phase
+          history = @embedding.history_after(history,[id])
+          penalty = (penalty + [id]).last(Sampling::HISTORY) if penalty
+        end
+      end
+      Profile.time('step/host inputs') { @embedding.write_batch_inputs(@active,ids,histories) }
+      positions = contexts.flat_map { |c| (c.position...c.position+width).to_a }.pack('L<*')
+      @active.each { |g,_,arena| arena[g.position*4,positions.bytesize] = positions }
+      Profile.time('step/host rope') { Qwen4Embedding.write_rope(@active,contexts.zip(blocks).map { |c,block| c.rope.append(block) }.join) }
+      graph,_,arena = @active.last
+      if @penalty_history
+        settings = samplings.flat_map { |s| [s ? [s.presence_penalty, s.repetition_penalty] : @penalty_settings]*width }
+        Profile.time('step/host penalties') { graph.write_penalty_rows(arena,penalties,ids,settings) }
+      end
+      graph.write_langfix_rows(arena,phases,ids) if graph.langfix?
+      @pending_segments = [regions,contexts,blocks]
+      Profile.time("step/segments #{layout.join('x')}/gpu") { run(mode,true) }
+      bytes = @candidates*8
+      out = arena[graph.output*4,ids.size*bytes]
+      blocks.each_index.map { |s| width.times.map { |i| out.byteslice((s*width+i)*bytes,bytes) } }
+    end
+
+    # Keep counts[s] (at least one) of each segment's verified inputs.
+    # defer: run the commit with the next target pass, as #commit does.
+    def commit_segments(counts, defer: false)
+      raise 'no pending segments' unless @pending_segments
+      regions, contexts, blocks = @pending_segments
+      width = blocks.first.size
+      raise ArgumentError, 'one count per segment' unless counts.size == regions.size
+      raise RangeError, 'invalid accepted prefix' unless counts.all? { |n| n.between?(1,width) }
+      table = regions.each_with_index.map { |r,s| [r,s*width,counts[s]] }
+      @active[0...-1].each { |g,_,arena| g.write_segment_commit(arena,table) }
+      if defer
+        @deferred_restore = Qwen4VerifierGraph::SEGMENT_COMMIT
+      else
+        run(Qwen4VerifierGraph::SEGMENT_COMMIT,false)
+      end
+      contexts.each_with_index do |c,s|
+        kept = blocks[s].first(counts[s])
+        c.position += kept.size
+        c.rope.truncate(c.position)
+        c.history = @embedding.history_after(c.history || @fresh_history,kept)
+        c.penalty_history = (c.penalty_history + kept).last(Sampling::HISTORY) if c.penalty_history
+        kept.each { |id| c.langfix_phase.consume(id) } if c.langfix_phase
+        c.tokens&.concat(kept)
+        next unless regions[s].zero?
+        @position = c.position
+        @penalty_history = c.penalty_history
+        @embedding.restore(c.history)
+      end
+      @pending_segments = nil
     end
 
     def prefill(ids)
@@ -540,7 +769,7 @@ module Citron
     # Rows describe the distribution AFTER each input (anchor first). Keep
     # the sampled replacement or bonus pending as the next round's anchor.
     def verify(ids, minimum_keep: 0)
-      raise 'pending verification' if @pending
+      raise 'pending verification' if @pending || @pending_segments
       mode = Qwen4VerifierGraph::WIDTH_MODES.fetch(ids.size)
       raise RangeError, 'verification exceeds context' if @position+ids.size > @capacity
       raise RangeError, 'invalid minimum prefix' unless minimum_keep.between?(0,ids.size)
@@ -574,7 +803,7 @@ module Citron
     end
 
     def step(id)
-      raise 'pending verification' if @pending
+      raise 'pending verification' if @pending || @pending_segments
       forward([id],0,true).first
     end
 

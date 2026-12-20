@@ -19,6 +19,13 @@ float reduce_sum(float x) {
     for(uint i=0;i<gl_NumSubgroups;i++) total+=partial[i];
     return total;
 }
+// A segmented forecast drafts several sequences in one pass. Word 4 of its
+// params holds the rows per segment (0: one sequence, the live region's):
+// row r belongs to segment r/rows at local row r%rows, and segment s takes
+// its position, first position, ring offset and anchor from words 8+s,
+// 16+s, 24+s and 32+s. Its provisional K/V go to its own ring.
+uint segment(uint params,uint r) { return r/w[params+4]; }
+uint local_row(uint params,uint r) { return w[params+4]==0u ? r : r%w[params+4]; }
 void norm() {
     // a = channels per head, b = weight, c = heads, d = position,
     // e = write rotated keys to a ring (1) or temporary rows (2). A ring
@@ -32,14 +39,15 @@ void norm() {
         if(lane>=64) return;
         float a=readf(p.x+start+lane)*inv*readf(p.b+lane);
         float b=readf(p.x+start+lane+64)*inv*readf(p.b+lane+64);
-        uint pos=w[p.d]+row, ring=0u;
+        uint pos=w[p.d]+row, ring=0u, local=row;
         if(p.e==1u && w[p.d+5]!=0u) { pos=w[p.d+8+row]; ring=w[p.d+16+row]; }
+        else if(p.e!=1u && w[p.d+4]!=0u) { uint s=segment(p.d,row); local=row%w[p.d+4]; pos=w[p.d+8+s]+local; ring=w[p.d+24+s]; }
         float angle=float(pos)*pow(1e7,-float(lane)/64.0);
         float lo=a*cos(angle)-b*sin(angle), hi=a*sin(angle)+b*cos(angle);
         if(p.e==0) {
             put(p.outv+start+lane,lo); put(p.outv+start+lane+64,hi);
         } else if(row<w[p.d+1]) {
-            uint slot=p.e==1 ? pos%2048 : 2048+row;
+            uint slot=p.e==1 ? pos%2048 : 2048+local;
             w[p.outv+ring+(slot*2+group)*64+lane]=packHalf2x16(vec2(lo,hi));
             w[p.f+ring+(slot*2+group)*64+lane]=packHalf2x16(vec2(readf(p.g+start+lane),readf(p.g+start+lane+64)));
         }
@@ -51,22 +59,25 @@ void conv() {
     uint i=group*128+lane, j=row*2048+i;
     uint side=p.c, dyn=p.a+row*512+side*256+i/16, base=p.b+side*4096+i;
     float v=readf(p.x+j)*(readf(dyn)+readf(base));
-    if(row>0) v+=readf(p.x+j-2048)*(readf(dyn+128)+readf(base+2048));
+    // e = forecast params: a segment's first row has no predecessor.
+    if(local_row(p.e,row)>0) v+=readf(p.x+j-2048)*(readf(dyn+128)+readf(base+2048));
     if(p.d!=0) v+=readf(p.d+j);
     put(p.outv+j,v);
 }
 // Score 32 keys per tile. Each subgroup divides one 128-channel head
 // across its lanes, then the workgroup accumulates the tile's weighted V.
 void attention() {
-    uint head=gl_WorkGroupID.z,pos=w[p.c],end=pos+row+1;
-    uint start=max(w[p.c+2],end-min(end,2048u));
+    uint head=gl_WorkGroupID.z,pos=w[p.c],begin=w[p.c+2],ring=0u,local=row;
+    if(w[p.c+4]!=0u) { uint s=segment(p.c,row); local=row%w[p.c+4]; pos=w[p.c+8+s]; begin=w[p.c+16+s]; ring=w[p.c+24+s]; }
+    uint end=pos+local+1;
+    uint start=max(begin,end-min(end,2048u));
     uint first=start+group*32;
     uint q=p.x+(row*16+head)*128;
     for(uint i=gl_SubgroupID;i<32;i+=gl_NumSubgroups) {
         uint t=first+i, slot=t<pos ? t%2048 : 2048+t-pos;
         float dotq=0;
         if(t<end) for(uint j=gl_SubgroupInvocationID;j<64;j+=gl_SubgroupSize) {
-            vec2 key=unpackHalf2x16(w[p.a+(slot*2+head/8)*64+j]);
+            vec2 key=unpackHalf2x16(w[p.a+ring+(slot*2+head/8)*64+j]);
             dotq+=dot(key,vec2(readf(q+j),readf(q+j+64)));
         }
         float v=subgroupAdd(dotq)*inversesqrt(128.0);
@@ -85,7 +96,7 @@ void attention() {
     float weighted=0;
     for(uint i=0;i<min(32u,end-first);i++) {
         uint t=first+i,slot=t<pos?t%2048:2048+t-pos;
-        vec2 v=unpackHalf2x16(w[p.b+(slot*2+head/8)*64+lane%64]);
+        vec2 v=unpackHalf2x16(w[p.b+ring+(slot*2+head/8)*64+lane%64]);
         weighted+=scores[i]*v[lane/64];
     }
     put(outp+2+lane,weighted);
@@ -107,6 +118,8 @@ vec2 bf(uint word) { return uintBitsToFloat(uvec2(word<<16,word&0xffff0000u)); }
 void selector() {
     uint pred=group/16,succ=group%16, pos=row+1;
     uint id=w[p.x+32*row+2*succ],prev=row==0?w[p.d+3]:w[p.x+32*(row-1)+2*pred];
+    // A segment's first proposal follows its own anchor.
+    if(w[p.d+4]!=0u && local_row(p.d,pos)==1u) prev=w[p.d+32+segment(p.d,pos)];
     uint i=lane*2;
     vec2 gate=vec2(readf(p.c+pos*256+i),readf(p.c+pos*256+i+1));
     float v=reduce_sum(dot(bf(table[p.a+prev*128+lane])*gate,bf(table[p.b+id*128+lane])));

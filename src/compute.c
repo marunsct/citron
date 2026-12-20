@@ -5,7 +5,7 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 38  /* modes 2..39: wide prompt tails, batched decode widths 2-8 (31-37), cached short tails 8 and 4 (38-39) */
+#define EXTRA_COMMANDS 42  /* modes 2..43: wide prompt tails, batched decode widths 2-8 (31-37), cached short tails 8 and 4 (38-39), batch speculation layouts (40-42) and their commit (43) */
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
@@ -848,8 +848,10 @@ int citron_run_draft(Compute *c, uint32_t inject_mode) {
 
 // Prefix restoration is optional and belongs to the next target read. The
 // selected experts themselves are discovered entirely inside the FFN shaders.
+// Restores: the commit modes up to 13, the full restore (24) and the batch
+// speculation segment commit (43).
 int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint) {
-    if (count < 2 || restore < -1 || (restore > 13 && restore != 24)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (count < 2 || restore < -1 || (restore > 13 && restore != 24 && restore != 43)) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[6], n = 0, trunk = count-1;
     if (restore >= 0) { steps[2*n] = trunk; steps[2*n+1] = (uint32_t)restore; ++n; }
     if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }

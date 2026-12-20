@@ -178,7 +178,13 @@ module Citron
     # Verification is exact for any proposal distribution; a closer one is
     # accepted more often.
     def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil,history:nil)
-      raw = handle.lattice(pos,anchor)
+      propose_lattice(handle.lattice(pos,anchor),anchor,width,sampling,rng,min_confidence,adaptive,history:history)
+    end
+
+    # #propose from a forecast already run: raw holds at least width-1
+    # lattice rows (DraftGraph#lattice or one of #lattice_segments).
+    def self.propose_lattice(raw,anchor,width,sampling,rng,min_confidence,adaptive=nil,history:nil)
+      raise ArgumentError, 'lattice too short for the width' if raw.bytesize < (width-1)*1088
       predecessor = 0
       proposals = []
       confidences = [] if adaptive

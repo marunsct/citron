@@ -432,6 +432,113 @@ class SlotsTest < Minitest::Test
     cache&.close
   end
 
+  # Verifies the drafted blocks of several regions in one call, as
+  # Qwen4Verifier#verify_segments does, and keeps each accepted prefix.
+  class SegmentTarget < DraftTarget
+    attr_reader :segments
+    def initialize(slots)
+      super
+      @segments = []
+    end
+    def segment_layouts = [[2,4],[3,2],[4,2]]
+    def slot_penalty_history(_region) = nil
+    def verify_segments(segments)
+      raise 'pending segments' if @pending_segments
+      raise 'distinct regions' unless segments.map(&:first).uniq.size == segments.size
+      @segments << segments.map { |r,ids,_| [r,ids.size] }
+      @pending_segments = segments
+      segments.map do |region,ids,_|
+        tokens = @regions[region][0]
+        ids.each_index.map { |i| row(tokens + ids.first(i+1)) }
+      end
+    end
+    def commit_segments(counts, defer: false)
+      @pending_segments.zip(counts) { |(region,ids,_),n| @regions[region][0].concat(ids.first(n)) }
+      @pending_segments = nil
+    end
+  end
+
+  class SegmentDrafter < Drafter
+    attr_reader :segment_rows, :forecasts
+    # Each segment's "lattice" names what it was drafted from.
+    def lattice_segments(segments, rows)
+      flush_injection
+      raise 'segments need distinct regions' unless segments.map(&:first).uniq.size == segments.size
+      raise 'segments overflow the forecast' if segments.size*rows > 8
+      (@forecasts ||= []) << [segments.size,rows]
+      segments.map do |region,pos,anchor|
+        raise "region #{region} drafts at #{pos} with features to #{@next[region]}" unless @next[region] == pos
+        [region,pos,anchor]
+      end
+    end
+    def inject_segments(segments)
+      raise 'unconsumed draft features' if @pending
+      raise 'too many feature rows' if segments.sum { |_,_,count,_| count } > 8
+      segments.each do |region,pos,count,source_row|
+        (@segment_rows ||= []) << source_row
+        raise "region #{region} expects #{@next[region]}, got #{pos}" unless @next[region].nil? || @next[region] == pos
+        @next[region] = pos+count
+      end
+    end
+  end
+
+  def test_draft_requests_speculate_together_with_batch_speculation
+    slots = 3
+    cache = Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',slots:slots,batch_speculate:true)
+    target = SegmentTarget.new(slots)
+    drafter = SegmentDrafter.new(slots)
+    open = ->(*, slots:, batched:, **, &ready) { assert batched; ready.call(target) }
+    scheduler = Citron::SlotScheduler.new(slots, quantum: 4)
+    prompts = Array.new(slots) { |i| Array.new(5+i) { |j| 10*i+j+1 } }
+    sampling = Citron::Sampling.new(temperature: 0)
+    limits = [9,17,30]
+    calls = []
+    # The drafter guesses the sequence's next tokens, all but the last right,
+    # from the forecast of its own region, whose features must be current.
+    propose = lambda do |raw,anchor,width,_,_,_,_,history: nil|
+      region,pos,drafted = raw
+      raise 'lattice of another anchor' unless drafted == anchor && target.slot_position(region) == pos
+      sequence = target.slot_tokens(region) + [anchor]
+      guesses = Array.new(width-1) { sequence << BatchTarget.next_token(sequence); sequence.last }
+      guesses[-1] += 1000
+      guesses.map { |id| [id, {id=>1.0}] }
+    end
+    outputs = Citron::Qwen4Verifier.stub(:open, open) do
+      Citron::DraftGraph.stub(:new, ->(*, slots:, **) { drafter }) do
+        Citron::DFlash2.stub(:decode, fake_speculation(calls)) do
+          Citron::DFlash2.stub(:propose_lattice, propose) do
+            Citron::Vocab.stub(:eog?, ->(_,_) { false }) do
+              prompts.each_with_index.map do |ids,i|
+                Thread.new do
+                  out = []
+                  work = ->(pause, emit) { cache.generate(ids,limits[i],sampling:sampling,seed:1,reuse:true,key:"c#{i}",pause:pause,quantum:4) { |id| emit.call(id) } }
+                  scheduler.run(:shared, work, prepare: -> { cache.prepare(sampling,ids) }) { |id| out << id }
+                  out
+                end
+              end.map(&:value)
+            end
+          end
+        end
+      end
+    end
+    prompts.each_with_index do |ids,i|
+      sequence = ids.dup
+      expected = Array.new(limits[i]) { sequence << BatchTarget.next_token(sequence); sequence.last }
+      assert_equal expected, outputs[i], "conversation #{i}"
+    end
+    refute_empty target.segments, 'no request ever speculated in a batch'
+    target.segments.each do |segments|
+      assert_includes target.segment_layouts, [segments.size, segments.first.last]
+    end
+    assert_equal target.segments.map { |segments| [segments.size, segments.first.last] }, drafter.forecasts
+    # Every drafter ring holds features up to its sequence's position.
+    assert_equal target.region_sizes, drafter.next
+    refute cache.pending?
+  ensure
+    scheduler&.close
+    cache&.close
+  end
+
   # Two or three draft requests batch until both ways have been measured,
   # then keep whichever is faster.
   def test_few_draft_requests_speculate_in_turns_while_that_measures_faster

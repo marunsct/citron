@@ -1,0 +1,153 @@
+#!/usr/bin/env ruby
+# Batch drafting (DraftGraph#lattice_segments and #inject_segments) must
+# reproduce each conversation's own drafting exactly. For every segment
+# layout, from fresh graphs, N conversations are prefilled into N slots (the
+# drafter's rings fed as the server feeds them), then R speculation rounds
+# run:
+#   alone:    each conversation made live with swap_slot, #lattice, #verify,
+#             #commit, #inject of its kept rows;
+#   segments: one #lattice_segments for all, #verify_segments,
+#             #commit_segments (deferred, as the server does), one
+#             #inject_segments for all; twice, to catch results that change
+#             from run to run.
+# Each round's lattice rows must match byte for byte. Every conversation
+# keeps a fixed number of rows each round, so both ways verify the same
+# blocks as long as the lattices match.
+#
+#   diagnostics/check-batch-drafting [--gpu INDEX] [--rounds R] [--context-size N] MODEL.gguf DRAFT.gguf
+require_relative '../lib/citron/qwen4_verifier'
+require_relative '../lib/citron/draft_graph'
+require_relative '../lib/citron/dflash2'
+require 'optparse'
+
+capacity = 32_768
+gpu = nil
+rounds = 4
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf DRAFT.gguf"
+  opts.on('--context-size N', Integer, 'Context capacity per slot (default 32768)') { |n| capacity = n }
+  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index, as citron --gpu (default: citron\'s choice)') { |n| gpu = n }
+  opts.on('--rounds R', Integer, 'Speculation rounds in a row (default 4)') { |n| rounds = n }
+end
+parser.parse!
+abort parser.to_s unless ARGV.size == 2
+path, draft = ARGV
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+slots = 4
+text = File.read(File.expand_path('../benchmark.md', __dir__))
+base = Citron::Vocab.tokens(vocab,text)
+prompts = Array.new(slots) do |i|
+  head = Citron::Vocab.tokens(vocab,"Conversation #{i}. Summarize the following in one paragraph.\n")
+  (head + base.drop(97*i)).first(300 + 37*[i-1,0].max)
+end
+Citron::Vocab.close(vocab)
+
+greedy = ->(row) { row.unpack1('L<') }
+clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+taps = Citron::DraftGraph.new(draft,8,target:model).taps
+sampling = Citron::Sampling.new(temperature: 0)
+open = lambda do |&work|
+  batch = [Citron::Qwen4.prefill_batch(prompts.map(&:size).max,model:model,capacity:capacity,verifier:true),8].max
+  Citron::Qwen4Verifier.open(model,capacity,gpu_index:gpu,batch:batch,slots:slots,batched:true,ordinary:false,taps:taps,
+                             device_features:true,candidates:20) do |v|
+    Citron::DraftGraph.new(draft,8,target:model,slots:slots).run(buffers:v.draft_buffers) { |d| work.call(v,d) }
+  end
+end
+# Prefill as PromptCache#generate does: every chunk's features go to the
+# drafter of the live region, which then parks in slot i like the target.
+prepare = lambda do |v,d,n|
+  (n-1).downto(0) do |i|
+    ids = prompts[i][0...-1]
+    v.prefill(ids) do |first,count|
+      offset = [ids.size-2048-first,0].max
+      retained = [count-2048,0].max
+      (offset...count).step(32) { |k| d.inject(first+k,[32,count-k].min,source_row:k-retained) }
+    end
+    if i.positive?
+      v.swap_slot(i)
+      d.swap_slot(i)
+    end
+  end
+end
+# Each conversation keeps a different prefix: all rows, one, two, ...
+keep = ->(i,width) { [width, 1, 2, width-1][i].clamp(1,width) }
+
+failures = 0
+layouts = nil
+open.call { |v,_| layouts = v.segment_layouts }
+puts "segment layouts #{layouts.inspect}"
+failures += 1 if layouts.empty?
+layouts.each do |n,width|
+  counts = Array.new(rounds) { |r| Array.new(n) { |i| keep.call((i+r)%4,width) } }
+  run = lambda do |v,d,together,ms|
+    prepare.call(v,d,n)
+    anchors = Array.new(n) { |i| prompts[i].last }
+    Array.new(rounds) do |r|
+      positions = Array.new(n) { |i| v.slot_position(i) }
+      start = clock.call
+      lattices = if together
+                   d.lattice_segments(Array.new(n) { |i| [i,positions[i],anchors[i]] },width)
+                 else
+                   Array.new(n) do |i|
+                     d.swap_slot(i)
+                     raw = d.lattice(positions[i],anchors[i])
+                     d.swap_slot(i)
+                     raw.byteslice(0,(width-1)*1088)
+                   end
+                 end
+      ms[:draft] << 1000*(clock.call-start)
+      blocks = Array.new(n) do |i|
+        props = Citron::DFlash2.propose_lattice(lattices[i],anchors[i],width,sampling,Random.new(r),0.0)
+        block = [anchors[i]] + props.map(&:first)
+        block + [block.last]*(width-block.size)
+      end
+      rows = if together
+               result = v.verify_segments(Array.new(n) { |i| [i,blocks[i],sampling] })
+               v.commit_segments(counts[r],defer:true)
+               start = clock.call
+               d.inject_segments(Array.new(n) { |i| [i,positions[i],counts[r][i],i*width] })
+               ms[:inject] << 1000*(clock.call-start)
+               result
+             else
+               Array.new(n) do |i|
+                 v.swap_slot(i)
+                 d.swap_slot(i)
+                 result = v.verify(blocks[i],minimum_keep:1)
+                 v.commit(counts[r][i])
+                 start = clock.call
+                 d.inject(positions[i],counts[r][i])
+                 ms[:inject] << 1000*(clock.call-start)
+                 v.swap_slot(i)
+                 d.swap_slot(i)
+                 result
+               end
+             end
+      n.times { |i| anchors[i] = greedy.call(rows[i][counts[r][i]-1]) }
+      lattices
+    end
+  end
+  alone_ms = Hash.new { |h,k| h[k] = [] }
+  alone = nil
+  open.call { |v,d| alone = run.call(v,d,false,alone_ms) }
+  2.times do |attempt|
+    ms = Hash.new { |h,k| h[k] = [] }
+    together = nil
+    open.call { |v,d| together = run.call(v,d,true,ms) }
+    n.times do |i|
+      first = nil
+      rounds.times do |r|
+        a, b = alone[r][i], together[r][i]
+        next if a == b
+        row = (0...width-1).find { |k| a.byteslice(k*1088,1088) != b.byteslice(k*1088,1088) }
+        first ||= [r,row]
+      end
+      failures += 1 if first
+      verdict = first ? "round #{first[0]} lattice row #{first[1]} differs" : "all #{rounds} rounds' lattices match"
+      puts "#{n}x#{width} run #{attempt} conversation #{i}: #{verdict}"
+    end
+    puts format('%dx%d run %d: drafting %.3f ms a round (alone %.3f), features %.3f ms a round (alone %.3f)', n, width, attempt,
+                ms[:draft].sum/rounds, alone_ms[:draft].sum/rounds, ms[:inject].sum/rounds, alone_ms[:inject].sum/rounds)
+  end
+end
+exit(failures.zero? ? 0 : 1)
