@@ -33,6 +33,14 @@ We recommend using the GSQ-RCO models from [ISTA-DASLab](https://huggingface.co/
 
 Citron also supports [Unsloth's UD-IQ4_XS or UD-Q4_K_M files](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
 
+## Muse Glimmer (in progress)
+
+The `muse-glimmer` branch is adding support for Meta's Muse Glimmer 30B. It cannot run the model yet. To check a file, such as Meta's `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, and optionally its drafter:
+
+```sh
+bin/citron-muse-check --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+```
+
 ## Using Citron
 
 Start the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1`. Pass the first shard with `--model`; Citron finds the second shard in the same directory.

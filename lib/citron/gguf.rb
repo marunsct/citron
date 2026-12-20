@@ -16,7 +16,7 @@ module Citron
         count, keys = read(16).unpack('Q<2')
         keys.times do
           key = string
-          @metadata[key] = value(number(4), keep_array: key.start_with?('qwen4exp.', 'dflash.'))
+          @metadata[key] = value(number(4), keep_array: key.start_with?('qwen4exp.', 'dflash.', 'dflash2.', 'muse-glimmer.'))
         end
         count.times do
           name = string

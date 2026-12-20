@@ -1,0 +1,75 @@
+#!/usr/bin/env ruby
+# Check a Muse Glimmer GGUF (and optionally its DFlash2 drafter) before Citron
+# runs it: shape, tensor types, the reordered projections and memory needs.
+require 'optparse'
+require_relative '../lib/citron/muse_glimmer'
+
+draft = nil
+parser = OptionParser.new do |opts|
+  opts.banner = 'Usage: bin/citron-muse-check [--draft DRAFTER.gguf] MODEL.gguf'
+  opts.on('--draft PATH', 'Also describe a DFlash2 drafter GGUF') { |path| draft = path }
+end
+parser.parse!
+abort parser.to_s unless ARGV.size == 1
+
+GB = 1e9
+model = Citron::GGUF.new(ARGV.first)
+spec = Citron::MuseGlimmer::Spec.new(model)
+version = spec.context > 131_072 ? '1.5' : '1.0'
+puts "#{model.metadata['general.name'] || File.basename(model.path)}: Muse Glimmer #{version} layout"
+puts "  #{spec.layers} layers, width #{spec.width}, FFN #{spec.ffn}, vocabulary #{spec.vocab}, context #{spec.context}"
+puts "  attention: #{spec.heads} query / #{spec.kv_heads} KV heads of #{spec.head_dim}, window #{spec.window}, RoPE base #{spec.rope_base}"
+puts "  global layers (no RoPE): #{spec.global_layers.join(' ')}"
+puts "  logits: scale #{spec.logit_scale}, softcap #{spec.softcap}; RMS eps #{spec.eps}, post-norm eps #{Citron::MuseGlimmer::POST_NORM_EPS}"
+counts = model.tensors.each_value.group_by(&:type).transform_values(&:size)
+puts "  tensor types: #{counts.sort_by { |_,n| -n }.map { |t,n| "#{t} #{n}" }.join(', ')}"
+types = model.tensors.each_value.select { |t| t.name.match?(/\Ablk\.\d+\.(attn_(q|k|v|gate|output)|ffn_(gate|up|down))\.weight\z/) }
+                      .group_by { |t| t.name.split('.')[2] }.transform_values { |ts| ts.map(&:type).uniq.join('/') }
+puts "  matrix types: #{types.map { |n,t| "#{n} #{t}" }.join(', ')}"
+puts "  embedding #{model.tensors.fetch('token_embd.weight').type} (host), output #{model.tensors.fetch('output.weight').type}"
+
+problems = spec.problems
+if problems.empty?
+  spec.install_layout!
+  # Every reordered row must equal the file row it names.
+  File.open(model.path, 'rb') do |io|
+    [0, spec.global_layers.first].uniq.each do |l|
+      %w[attn_qg attn_kr].each do |name|
+        t = model.tensors.fetch("blk.#{l}.#{name}.weight")
+        stride = Citron::Weights.row_size(t)
+        source = t.source_io(io)
+        source.seek(0)
+        data = source.read(stride * t.dims[1])
+        t.row_offsets.each_with_index do |off, r|
+          io.seek(off)
+          raise "blk.#{l}.#{name} row #{r} differs from its source" unless io.read(stride) == data.byteslice(r*stride, stride)
+        end
+      end
+    end
+  end
+  puts '  reordered Q/gate and K rows: checked against the file'
+else
+  puts "  #{problems.size} problem#{problems.size == 1 ? '' : 's'}:"
+  problems.first(20).each { |line| puts "    #{line}" }
+  puts "    ... and #{problems.size - 20} more" if problems.size > 20
+end
+
+puts format('  GPU weights %.2f GB; KV %.1f KB per token (Q8, %d global layers); sliding rings %.0f MB per slot',
+            spec.gpu_weight_bytes / GB, spec.kv_bytes_per_token / 1e3, spec.global_layers.size, spec.ring_bytes / 1e6)
+
+if draft
+  d = Citron::GGUF.new(draft)
+  arch = d.metadata['general.architecture']
+  puts "#{File.basename(draft)}: architecture #{arch}"
+  d.metadata.each do |key, value|
+    next unless key.start_with?("#{arch}.")
+    shown = value.is_a?(Array) ? value.inspect : value
+    puts "  #{key.delete_prefix("#{arch}.")} = #{shown}"
+  end
+  counts = d.tensors.each_value.group_by(&:type).transform_values(&:size)
+  puts "  tensor types: #{counts.sort_by { |_,n| -n }.map { |t,n| "#{t} #{n}" }.join(', ')}"
+  d.tensors.each_value.select { |t| t.name.match?(/selector|conv|fc|hidden_norm|token_embd|output/) }.each do |t|
+    puts "  #{t.name} #{t.type} #{t.dims.inspect}"
+  end
+end
+exit(problems.empty? ? 0 : 1)

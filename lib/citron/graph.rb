@@ -153,7 +153,9 @@ module Citron
         unless @owner
           File.open(@model.path, 'rb') do |io|
             @weights.each_value do |offset, t, expand|
-              Weights.load(io, t, arena + offset * 4, expand, tile_words: weight_layout(t))
+              # A virtual tensor (MuseGlimmer::VirtualTensor) reads its rows from elsewhere in the file.
+              source = t.respond_to?(:source_io) ? t.source_io(io) : io
+              Weights.load(source, t, arena + offset * 4, expand, tile_words: weight_layout(t))
             end
           end
         end
