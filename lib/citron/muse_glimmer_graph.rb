@@ -56,9 +56,7 @@ module Citron
         # silu(gate) * up (decode op 3) over every row at once.
         raise 'a fused projection with a residual needs its own op' unless args[6].zero?
         rows = args[9]
-        @swiglu ||= [reserve(@batch*rows), reserve(@batch*rows)]
-        raise 'SwiGLU scratch is sized for one FFN width' unless @swiglu_rows.nil? || @swiglu_rows == rows
-        @swiglu_rows = rows
+        raise 'SwiGLU scratch is sized for the FFN width' unless @swiglu && rows == @spec.ffn
         gate, up = @swiglu
         matrix_dispatch(first, args.dup.tap { |a| a[2], a[5], a[6] = gate, 0, 0 })
         matrix_dispatch(second, args.dup.tap { |a| a[2], a[4], a[5], a[6] = up, args[5], 0, 0 })
@@ -78,7 +76,13 @@ module Citron
       # the logit cap (op 10) on top of the generic ones.
       MUSE_TOKEN_ARGS = { 4 => [1,2,3], 10 => [1,3] }.freeze
       def token_fields(op) = MUSE_TOKEN_ARGS.fetch(op) { super }
-      def prepare_prompt_workspace; end
+      # The SwiGLU scratch of matrix prefill. It is reserved here, before
+      # the prompt parameters, which start at the arena's end when the
+      # schedule is built: a reserve during scheduling would overlap them.
+      def prepare_prompt_workspace
+        return unless MATRIX_BATCHES.include?(@batch)
+        @swiglu = [reserve(@batch*@spec.ffn), reserve(@batch*@spec.ffn)]
+      end
       def relocate_extra_inputs(_resolve); end
 
       def weight_row_bytes(t, expand)

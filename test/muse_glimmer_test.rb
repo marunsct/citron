@@ -227,6 +227,10 @@ class MuseGlimmerTest < Minitest::Test
       # Per layer: Q/gate, K, V, output, FFN gate, FFN up, FFN down.
       assert_equal 7 * LAYERS, counts['qwen4_backbone_wmma']
       refute counts.key?('tile_prompt')
+      # The scratch lies below the prompt parameters, which a write into
+      # them would corrupt.
+      base = graph.instance_variable_get(:@prompt_base)
+      graph.instance_variable_get(:@swiglu).each { |scratch| assert_operator scratch + 128*FFN, :<=, base }
     end
   end
 
