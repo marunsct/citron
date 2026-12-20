@@ -108,14 +108,16 @@ void execute_token() {
 #else
 void execute_token() {
     uint tile=gl_WorkGroupID.x, head=gl_WorkGroupID.z;
-    uint first=tile*16, last=w[p.pos];
-    if(first>last) return;
-    uint lane=gl_LocalInvocationID.x,pos=first+lane/16,kvhead=head/p.repeat_heads;
 #ifdef SLIDING_WINDOW
-    // A sliding-window layer sees positions lo..last. A tile wholly before
-    // the window writes an empty partial, which the merge weighs as zero.
+    // A sliding-window layer sees positions lo..last. Its tiles count from
+    // the tile that holds lo, so window/16+1 tiles cover any window. A tile
+    // past the last position writes an empty partial, which the merge
+    // (op 13, which takes all of them once the window is full) weighs as zero.
+    uint last=w[p.pos];
     uint lo=p.window!=0 && last+1>p.window ? last+1-p.window : 0;
-    if(first+15<lo) {
+    uint first=(tile+lo/16)*16;
+    uint lane=gl_LocalInvocationID.x,pos=first+lane/16,kvhead=head/p.repeat_heads;
+    if(first>last) {
         uint empty_at=p.partial+(head*p.tiles+tile)*(p.dim+2);
         if(lane<p.dim) w[empty_at+lane]=0;
         if(lane==0) { w[empty_at+p.dim]=floatBitsToUint(-1.0/0.0); w[empty_at+p.dim+1]=0; }
@@ -123,6 +125,9 @@ void execute_token() {
     }
 #define VISIBLE (pos<=last && pos>=lo)
 #else
+    uint first=tile*16, last=w[p.pos];
+    if(first>last) return;
+    uint lane=gl_LocalInvocationID.x,pos=first+lane/16,kvhead=head/p.repeat_heads;
 #define VISIBLE (pos<=last)
 #endif
     float score=0;

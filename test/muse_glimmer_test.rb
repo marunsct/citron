@@ -11,7 +11,7 @@ class MuseGlimmerTest < Minitest::Test
   # A small GGUF v3 file in the muse-glimmer layout. Every Q8_0 row is filled
   # with a byte pattern that names its tensor and row, so reordered reads can
   # be traced back to their source.
-  def write_model(path, overrides = {}, pattern: [1, 1, 1, 0], gate_type: 'Q8_0')
+  def write_model(path, overrides = {}, pattern: [1, 1, 1, 0], gate_type: nil, matrix_type: 'Q8_0')
     meta = {
       'general.architecture' => [8, 'muse-glimmer'], 'general.alignment' => [4, 32],
       'muse-glimmer.block_count' => [4, LAYERS], 'muse-glimmer.context_length' => [4, 1_048_576],
@@ -23,14 +23,15 @@ class MuseGlimmerTest < Minitest::Test
       'muse-glimmer.final_logit_softcapping' => [6, 20.0],
       'muse-glimmer.attention.sliding_window_pattern' => [9, pattern]
     }.merge(overrides)
+    gate_type ||= matrix_type
     tensors = [['token_embd.weight', [WIDTH, VOCAB], 'Q8_0'], ['output_norm.weight', [WIDTH], 'F32'],
                ['output.weight', [WIDTH, VOCAB], 'Q8_0']]
     LAYERS.times do |l|
       b = "blk.#{l}."
-      tensors.concat([["#{b}attn_q.weight", [WIDTH, HEADS*HEAD_DIM], 'Q8_0'], ["#{b}attn_k.weight", [WIDTH, KV_HEADS*HEAD_DIM], 'Q8_0'],
-                      ["#{b}attn_v.weight", [WIDTH, KV_HEADS*HEAD_DIM], 'Q8_0'], ["#{b}attn_gate.weight", [WIDTH, HEADS*HEAD_DIM], gate_type],
-                      ["#{b}attn_output.weight", [HEADS*HEAD_DIM, WIDTH], 'Q8_0'], ["#{b}ffn_gate.weight", [WIDTH, FFN], 'Q8_0'],
-                      ["#{b}ffn_up.weight", [WIDTH, FFN], 'Q8_0'], ["#{b}ffn_down.weight", [FFN, WIDTH], 'Q8_0']])
+      tensors.concat([["#{b}attn_q.weight", [WIDTH, HEADS*HEAD_DIM], matrix_type], ["#{b}attn_k.weight", [WIDTH, KV_HEADS*HEAD_DIM], matrix_type],
+                      ["#{b}attn_v.weight", [WIDTH, KV_HEADS*HEAD_DIM], matrix_type], ["#{b}attn_gate.weight", [WIDTH, HEADS*HEAD_DIM], gate_type],
+                      ["#{b}attn_output.weight", [HEADS*HEAD_DIM, WIDTH], matrix_type], ["#{b}ffn_gate.weight", [WIDTH, FFN], matrix_type],
+                      ["#{b}ffn_up.weight", [WIDTH, FFN], matrix_type], ["#{b}ffn_down.weight", [FFN, WIDTH], matrix_type]])
       %w[attn_norm post_attention_norm ffn_norm post_ffw_norm].each { |n| tensors << ["#{b}#{n}.weight", [WIDTH], 'F32'] }
       %w[attn_q_norm attn_k_norm].each { |n| tensors << ["#{b}#{n}.weight", [HEAD_DIM], 'F32'] }
     end
@@ -201,6 +202,81 @@ class MuseGlimmerTest < Minitest::Test
       cap = graphs.last.instance_variable_get(:@dispatches).find { |kernel, _, args| kernel.zero? && args[0] == 10 }
       assert cap, 'expected the logit cap'
       assert_equal [VOCAB, 0.19611613, 20.0].map { |x| x.is_a?(Float) ? [x].pack('e').unpack1('L<') : x }, cap[2].values_at(4, 5, 6)
+    end
+  end
+
+  def test_prefill_graphs_record_a_prompt_schedule
+    with_model do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
+      graph = Citron::MuseGlimmer.graphs(model, spec, 64, batch: 32).first
+      shaders = graph.instance_variable_get(:@prompt_kernels).keys.map(&:first).uniq
+      assert_equal %w[decode_muse_prompt prepare_prompt prompt_attention_muse tile_prompt], shaders.sort
+      narrow = Citron::MuseGlimmer.graphs(model, spec, 64, batch: 8).first
+      assert_includes narrow.instance_variable_get(:@prompt_kernels).keys.map(&:first), 'attention_window_prompt'
+      assert_raises(ArgumentError) { Citron::MuseGlimmer::Decoder.new(model, spec, [0], 64, batch: 64) }
+      assert_raises(ArgumentError) { Citron::MuseGlimmer::Decoder.new(model, spec, [0], 64, batch: 96) }
+    end
+  end
+
+  # From 128 rows, Q4_K projections run on the cooperative-matrix kernel,
+  # the fused SwiGLU as two matrix dispatches and one silu-product op.
+  def test_matrix_prefill_splits_the_swiglu_projection
+    with_model(matrix_type: 'Q4_K') do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
+      graph = Citron::MuseGlimmer.graphs(model, spec, 4096, batch: 128).first
+      names = graph.instance_variable_get(:@prompt_kernels).invert
+      counts = graph.instance_variable_get(:@prompt_dispatches).map { |kernel, *| names.fetch(kernel, [kernel]).first }.tally
+      # Per layer: Q/gate, K, V, output, FFN gate, FFN up, FFN down.
+      assert_equal 7 * LAYERS, counts['qwen4_backbone_wmma']
+      refute counts.key?('tile_prompt')
+      # The scratch lies below the prompt parameters, which a write into
+      # them would corrupt.
+      base = graph.instance_variable_get(:@prompt_base)
+      graph.instance_variable_get(:@swiglu).each { |scratch| assert_operator scratch + 128*FFN, :<=, base }
+    end
+  end
+
+  # A prompt's remainder runs on narrower schedules, matrix ones where
+  # the width allows, with the scratch sized for the full batch.
+  def test_matrix_prefill_records_tail_schedules
+    with_model(matrix_type: 'Q4_K') do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
+      graph = Citron::MuseGlimmer.graphs(model, spec, 4096, batch: 512).first
+      assert_equal [[256, 2], [128, 3], [32, 4], [16, 5], [8, 6]], graph.tail_modes
+      tails = graph.instance_variable_get(:@tails)
+      names = graph.instance_variable_get(:@prompt_kernels).invert
+      kernels = ->(dispatches) { dispatches.map { |kernel, *| names.fetch(kernel, [kernel]).first }.tally }
+      assert_equal 7 * LAYERS, kernels.(tails.fetch(3).last)['qwen4_backbone_wmma']
+      # Q/gate, K, V, output, fused FFN gate and up, FFN down.
+      assert_equal 6 * LAYERS, kernels.(tails.fetch(4).last)['tile_prompt']
+      base = graph.instance_variable_get(:@prompt_base)
+      graph.instance_variable_get(:@swiglu).each { |scratch| assert_operator scratch + 512*FFN, :<=, base }
+      assert_empty Citron::MuseGlimmer.graphs(model, spec, 4096, batch: 32).first.tail_modes
+    end
+  end
+
+  # From 16 rows, attention runs on matrix tiles of 128 keys, with each
+  # layer's window (0 for the global layer) after Graph's push constants.
+  def test_matrix_attention_passes_each_layers_window
+    with_model do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
+      graph = Citron::MuseGlimmer.graphs(model, spec, 512, batch: 32).first
+      kernel = graph.instance_variable_get(:@prompt_kernels).fetch(['prompt_attention_muse', nil, nil])
+      windows = graph.instance_variable_get(:@prompt_dispatches).select { |k, *| k == kernel }.map { |_, params, *| params.unpack('L16')[9] }
+      # One dispatch per layer here: 32 rows and four splits of 128 keys.
+      assert_equal [WINDOW]*3 + [0], windows
+      scratch = graph.instance_variable_get(:@matrix_scratch)
+      assert_equal 1, graph.instance_variable_get(:@matrix_partials).values.map { |entry| entry[0, 1] + entry[3, 2] }.uniq.size
+      assert_equal scratch, graph.instance_variable_get(:@matrix_partials).values.first.values_at(0, 3, 4)
+    end
+  end
+
+  def test_sliding_layers_dispatch_only_their_window_tiles
+    with_model do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
+      dispatches = Citron::MuseGlimmer.graphs(model, spec, 4096).first.instance_variable_get(:@dispatches)
+      tiles = dispatches.select { |kernel, _, _| kernel == 1 }.map { |_, _, args| args[8] }
+      assert_equal [WINDOW/16 + 1]*3 + [4096/16], tiles
     end
   end
 

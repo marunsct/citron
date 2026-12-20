@@ -57,7 +57,10 @@ build/tile_prompt.spv: shaders/tile_matvec.comp | build
 
 build/attention_tile.spv build/prepare.spv: shaders/token_dispatch.glsl
 
-all: build/prompt_attention.spv
+all: build/prompt_attention.spv build/prompt_attention_muse.spv
+
+build/prompt_attention_muse.spv: shaders/prompt_attention.comp | build
+	$(GLSLC) --target-env=vulkan1.3 -DHEAD_DIM=128 -DSLIDING_WINDOW -O $< -o $@
 
 build/prompt_attention.spv: shaders/prompt_attention.comp | build
 	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@
@@ -76,6 +79,14 @@ build/decode_muse.spv: shaders/decode.comp shaders/token_dispatch.glsl | build
 
 build/attention_window.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build
 	$(GLSLC) --target-env=vulkan1.3 -DSLIDING_WINDOW -O $< -o $@
+
+all: build/decode_muse_prompt.spv build/attention_window_prompt.spv
+
+build/decode_muse_prompt.spv: shaders/decode.comp shaders/token_dispatch.glsl | build
+	$(GLSLC) --target-env=vulkan1.3 -DMUSE -DPROMPT -O $< -o $@
+
+build/attention_window_prompt.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build
+	$(GLSLC) --target-env=vulkan1.3 -DSLIDING_WINDOW -DPROMPT -O $< -o $@
 
 all: build/qwen4_attention.spv
 

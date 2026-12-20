@@ -7,7 +7,13 @@
 #   bin/citron-muse-logits MODEL.gguf tokens.bin > actual.f32
 #   diagnostics/compare-logits 202048 expected.f32 actual.f32
 #
+# To check prefill, run with --batch 32 --logits-from P and drop the first P
+# rows of the reference: tail -c +$((P*202048*4+1)) expected.f32.
+#
 # --generate N reads a prompt on stdin and prints N greedy tokens instead.
+# --batch B runs the prompt B tokens at a time (logits mode: up to position
+# --logits-from P, writing logits only from P on); a remainder runs on
+# narrower schedules. --profile reports GPU time per prompt kernel.
 require 'optparse'
 require_relative '../lib/citron/generation'
 require_relative '../lib/citron/muse_glimmer_graph'
@@ -16,6 +22,9 @@ gpu_index = nil
 context = nil
 mode = :logits
 generate = nil
+batch = 1
+logits_from = 0
+profile = false
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [--gpu N] [--context N] MODEL.gguf TOKENS.bin > LOGITS.f32\n" \
                 "       #{$0} --tokenize MODEL.gguf < TEXT > TOKENS.bin\n" \
@@ -24,6 +33,9 @@ parser = OptionParser.new do |opts|
   opts.on('--context N', Integer, 'Context size (default: the token count)') { |n| context = n }
   opts.on('--tokenize', 'Write the prompt read from stdin as int32 tokens') { mode = :tokenize }
   opts.on('--generate N', Integer, 'Print N greedy tokens after the prompt read from stdin') { |n| mode, generate = :generate, n }
+  opts.on('--batch B', Integer, 'Prompt tokens per prefill step: 1 through 32, 128, 256 or 512 (default 1)') { |n| batch = n }
+  opts.on('--profile', 'Report GPU time per prompt kernel at the full batch width') { profile = true; ENV['CITRON_PROFILE_PROMPT'] = '1' }
+  opts.on('--logits-from P', Integer, 'Prefill positions before P; write logits from P on') { |n| logits_from = n }
 end
 parser.parse!
 path = ARGV.shift or abort parser.to_s
@@ -52,7 +64,8 @@ problems = spec.problems
 abort problems.join("\n") unless problems.empty?
 spec.install_layout!
 capacity = context || ids.size + (generate || 0)
-graphs = Citron::MuseGlimmer.graphs(model, spec, capacity, greedy: mode == :generate)
+abort '--logits-from must be within the tokens' unless logits_from.between?(0, ids.size-1)
+graphs = Citron::MuseGlimmer.graphs(model, spec, capacity, greedy: mode == :generate, batch: batch)
 embedding = Citron::Weights::MappedRows.new(model.path, model.tensors.fetch('token_embd.weight'))
 out = $stdout.binmode
 clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
@@ -70,13 +83,39 @@ begin
       Citron::Compute.check(Citron::Compute.run_chain(chain, logits ? active.size : active.size-1, 0))
       pos += 1
     end
+    # Prompt rows, `batch` at a time, without the head.
+    # The remainder runs on narrower schedules (Decoder#tail_modes).
+    widths = batch > 1 ? [[batch, 1]] + active.first[0].tail_modes : []
+    times = Hash.new(0.0) if profile
+    prefill = lambda do |count|
+      widths.each do |width, run_mode|
+        while pos + width <= count
+          rows = ids.slice(pos, width)
+          first = active.first
+          embedding.gather(rows) { |bytes| first[2].pointer(first[0].input*4, bytes) }
+          positions = (pos...pos+width).to_a.pack('L<*')
+          active[0...-1].each { |g, _, arena| arena[g.position*4, positions.bytesize] = positions }
+          Citron::Compute.check(Citron::Compute.run_chain(chain, active.size-1, run_mode))
+          Citron::Generation.send(:collect_gpu_times, active[0...-1], :prompt_times, times) if profile && run_mode == 1
+          pos += width
+        end
+      end
+      single, remainder = clock.call, count - pos
+      ids[pos...count].each { |id| step.call(id, false) }
+      if profile
+        warn format('prompt: %d single steps in %.2f s', remainder, clock.call - single)
+        Citron::Generation.send(:report_gpu_times, times, "batch #{batch}")
+      end
+    end
     if mode == :logits
-      ids.each do |id|
+      prefill.call(logits_from)
+      ids.drop(logits_from).each do |id|
         step.call(id, true)
         out.write(head[2][head[0].output*4, spec.vocab*4])
       end
     else
-      ids.each_with_index { |id, i| step.call(id, i == ids.size-1) }
+      prefill.call(ids.size-1)
+      step.call(ids.last, true)
       prompt_seconds = clock.call - started
       started = clock.call
       generate.times do |n|

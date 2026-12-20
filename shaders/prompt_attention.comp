@@ -11,10 +11,32 @@ layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(binding=0,std430) buffer FloatArena { float values[]; };
 layout(binding=0,std430) readonly buffer HalfArena { float16_t cache16[]; };
+// HEAD_DIM 128 with SLIDING_WINDOW is Muse Glimmer's variant: a sliding
+// layer sees keys pos+1-window..pos.
+#ifndef HEAD_DIM
+#define HEAD_DIM 256
+#endif
+#if HEAD_DIM == 256
+#define SCALE (1.0/16.0)
+#else
+#define SCALE 0.08838834764831845
+#endif
+#ifdef SLIDING_WINDOW
+// A partial with no visible key gets this finite maximum (and a zero sum):
+// the merges (ops 15 and 13) then weigh it as zero even when every partial
+// they combine is empty, where -inf would give exp(-inf + inf) = NaN.
+#define EMPTY_MAX (-3.0e38)
+#define VISIBLE(key) ((key)<=pos && (p.window==0 || (key)+p.window>pos))
+#else
+#define VISIBLE(key) ((key)<=pos)
+#endif
 layout(push_constant) uniform Params {
     uint q,k,v,outvec,position,heads,kvheads,splits,first_split;
+#ifdef SLIDING_WINDOW
+    uint window;
+#endif
 } p;
-shared float16_t query[16*256], probability[16*128];
+shared float16_t query[16*HEAD_DIM], probability[16*128];
 shared float scores[16*128];
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 void main() {
@@ -25,21 +47,34 @@ void main() {
     uint split=(linear/(ny*repeat))%nx, start=(split+p.first_split)*128;
     uint basepos=w[p.position+group];
     if(start>basepos+15) return;
-    for(uint i=lid;i<4096;i+=128) {
-        uint r=i/256,d=i%256;
-        query[(d/16)*256+r*16+d%16]=float16_t(uintBitsToFloat(w[p.q+((group+r)*p.heads+head)*256+d]));
+#ifdef SLIDING_WINDOW
+    // Keys of this split are all before every row's window: an empty
+    // partial, which the merge weighs as zero.
+    if(p.window!=0 && start+128+p.window<=basepos+1) {
+        uint stride=p.heads*p.splits*(HEAD_DIM+2);
+        uint dst=p.outvec+((group*p.heads+head)*p.splits+split)*(HEAD_DIM+2);
+        for(uint i=lid;i<16*(HEAD_DIM+2);i+=128) {
+            uint r=i/(HEAD_DIM+2),d=i%(HEAD_DIM+2);
+            values[dst+r*stride+d]=d==HEAD_DIM ? EMPTY_MAX : 0.0;
+        }
+        return;
+    }
+#endif
+    for(uint i=lid;i<16*HEAD_DIM;i+=128) {
+        uint r=i/HEAD_DIM,d=i%HEAD_DIM;
+        query[(d/16)*256+r*16+d%16]=float16_t(uintBitsToFloat(w[p.q+((group+r)*p.heads+head)*HEAD_DIM+d]));
     }
     barrier();
-    uint base=(split*8*p.kvheads+kvhead)*4096;
+    uint base=(split*8*p.kvheads+kvhead)*(16*HEAD_DIM);
     MAT(float,gl_MatrixUseAccumulator) score[4];
     for(uint c=gl_SubgroupID;c<8;c+=gl_NumSubgroups)
         score[c/gl_NumSubgroups]=MAT(float,gl_MatrixUseAccumulator)(0.0);
-    for(uint d=0;d<16;d++) {
+    for(uint d=0;d<HEAD_DIM/16;d++) {
         MAT(float16_t,gl_MatrixUseA) a;
         coopMatLoad(a,query,d*256,16,gl_CooperativeMatrixLayoutRowMajor);
         for(uint c=gl_SubgroupID;c<8;c+=gl_NumSubgroups) {
             MAT(float16_t,gl_MatrixUseB) b;
-            coopMatLoad(b,cache16,2*p.k+base+c*p.kvheads*4096+d*256,16,gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b,cache16,2*p.k+base+c*p.kvheads*(16*HEAD_DIM)+d*256,16,gl_CooperativeMatrixLayoutColumnMajor);
             score[c/gl_NumSubgroups]=coopMatMulAdd(a,b,score[c/gl_NumSubgroups]);
         }
     }
@@ -50,32 +85,35 @@ void main() {
     float mx=-1.0/0.0;
     uint pos=w[p.position+group+row];
     for(uint c=lane;c<128;c+=8)
-        if(start+c<=pos) mx=max(mx,scores[(c/16)*256+row*16+c%16]*(1.0/16.0));
+        if(VISIBLE(start+c)) mx=max(mx,scores[(c/16)*256+row*16+c%16]*SCALE);
     mx=subgroupClusteredMax(mx,8);
+#ifdef SLIDING_WINDOW
+    mx=max(mx,EMPTY_MAX);
+#endif
     float sum=0;
     for(uint c=lane;c<128;c+=8) {
         uint i=(c/16)*256+row*16+c%16;
-        float v=start+c<=pos ? exp(scores[i]*(1.0/16.0)-mx) : 0;
+        float v=VISIBLE(start+c) ? exp(scores[i]*SCALE-mx) : 0;
         probability[i]=float16_t(v);
         sum+=v;
     }
     sum=subgroupClusteredAdd(sum,8);
-    uint dst=p.outvec+((group*p.heads+head)*p.splits+split)*258;
-    uint stride=p.heads*p.splits*258;
-    if(lane==0) { values[dst+row*stride+256]=mx; values[dst+row*stride+257]=sum; }
+    uint dst=p.outvec+((group*p.heads+head)*p.splits+split)*(HEAD_DIM+2);
+    uint stride=p.heads*p.splits*(HEAD_DIM+2);
+    if(lane==0) { values[dst+row*stride+HEAD_DIM]=mx; values[dst+row*stride+(HEAD_DIM+1)]=sum; }
     barrier();
     MAT(float,gl_MatrixUseAccumulator) output_tile[8];
-    for(uint d=gl_SubgroupID;d<16;d+=gl_NumSubgroups)
+    for(uint d=gl_SubgroupID;d<HEAD_DIM/16;d+=gl_NumSubgroups)
         output_tile[d/gl_NumSubgroups]=MAT(float,gl_MatrixUseAccumulator)(0.0);
     for(uint c=0;c<8;c++) {
         MAT(float16_t,gl_MatrixUseA) a;
         coopMatLoad(a,probability,c*256,16,gl_CooperativeMatrixLayoutRowMajor);
-        for(uint d=gl_SubgroupID;d<16;d+=gl_NumSubgroups) {
+        for(uint d=gl_SubgroupID;d<HEAD_DIM/16;d+=gl_NumSubgroups) {
             MAT(float16_t,gl_MatrixUseB) b;
-            coopMatLoad(b,cache16,2*p.v+base+c*p.kvheads*4096+d*256,16,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b,cache16,2*p.v+base+c*p.kvheads*(16*HEAD_DIM)+d*256,16,gl_CooperativeMatrixLayoutRowMajor);
             output_tile[d/gl_NumSubgroups]=coopMatMulAdd(a,b,output_tile[d/gl_NumSubgroups]);
         }
     }
-    for(uint d=gl_SubgroupID;d<16;d+=gl_NumSubgroups)
+    for(uint d=gl_SubgroupID;d<HEAD_DIM/16;d+=gl_NumSubgroups)
         coopMatStore(output_tile[d/gl_NumSubgroups],values,dst+d*16,stride,gl_CooperativeMatrixLayoutRowMajor);
 }
