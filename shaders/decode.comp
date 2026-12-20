@@ -189,11 +189,20 @@ void cache_write() {
     }
 }
 // Stage one window of Q8 K/V in contiguous 16-position x 16-channel tiles.
+// Muse Glimmer's heads are 128 wide: half the lanes stage one head row.
+#ifdef MUSE
+#define STAGE_DIM 128
+#else
+#define STAGE_DIM 256
+#endif
 void stage_cache() {
     uint pos = row/p.f, head=row%p.f, last=w[p.e];
     if(p.g+(pos/128)*128>last) return;
-    uint dst=((pos/16*p.f+head)*16+lane/4)*128+(pos%16)*8+(lane%4)*2;
-    uint block=((p.g+pos)*p.f+head)*8+lane/8;
+#ifdef MUSE
+    if(lane>=STAGE_DIM/4) return;
+#endif
+    uint dst=((pos/16*p.f+head)*(STAGE_DIM/16)+lane/4)*128+(pos%16)*8+(lane%4)*2;
+    uint block=((p.g+pos)*p.f+head)*(STAGE_DIM/32)+lane/8;
     for(uint pass=0;pass<2;pass++) {
         uint at=(pass==0?p.a:p.b)+block*9;
         int bytes=0;

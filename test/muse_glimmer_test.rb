@@ -210,7 +210,9 @@ class MuseGlimmerTest < Minitest::Test
       spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
       graph = Citron::MuseGlimmer.graphs(model, spec, 64, batch: 32).first
       shaders = graph.instance_variable_get(:@prompt_kernels).keys.map(&:first).uniq
-      assert_equal %w[attention_window_prompt decode_muse_prompt prepare_prompt tile_prompt], shaders.sort
+      assert_equal %w[decode_muse_prompt prepare_prompt prompt_attention_muse tile_prompt], shaders.sort
+      narrow = Citron::MuseGlimmer.graphs(model, spec, 64, batch: 8).first
+      assert_includes narrow.instance_variable_get(:@prompt_kernels).keys.map(&:first), 'attention_window_prompt'
       assert_raises(ArgumentError) { Citron::MuseGlimmer::Decoder.new(model, spec, [0], 64, batch: 64) }
       assert_raises(ArgumentError) { Citron::MuseGlimmer::Decoder.new(model, spec, [0], 64, batch: 96) }
     end
@@ -250,6 +252,22 @@ class MuseGlimmerTest < Minitest::Test
       base = graph.instance_variable_get(:@prompt_base)
       graph.instance_variable_get(:@swiglu).each { |scratch| assert_operator scratch + 512*FFN, :<=, base }
       assert_empty Citron::MuseGlimmer.graphs(model, spec, 4096, batch: 32).first.tail_modes
+    end
+  end
+
+  # From 16 rows, attention runs on matrix tiles of 128 keys, with each
+  # layer's window (0 for the global layer) after Graph's push constants.
+  def test_matrix_attention_passes_each_layers_window
+    with_model do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
+      graph = Citron::MuseGlimmer.graphs(model, spec, 512, batch: 32).first
+      kernel = graph.instance_variable_get(:@prompt_kernels).fetch(['prompt_attention_muse', nil, nil])
+      windows = graph.instance_variable_get(:@prompt_dispatches).select { |k, *| k == kernel }.map { |_, params, *| params.unpack('L16')[9] }
+      # One dispatch per layer here: 32 rows and four splits of 128 keys.
+      assert_equal [WINDOW]*3 + [0], windows
+      scratch = graph.instance_variable_get(:@matrix_scratch)
+      assert_equal 1, graph.instance_variable_get(:@matrix_partials).values.map { |entry| entry[0, 1] + entry[3, 2] }.uniq.size
+      assert_equal scratch, graph.instance_variable_get(:@matrix_partials).values.first.values_at(0, 3, 4)
     end
   end
 

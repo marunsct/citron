@@ -101,11 +101,15 @@ module Citron
       end
     end
 
+    # The matrix attention shader and push constants after Graph's own.
+    def matrix_attention_shader = 'prompt_attention'
+    def matrix_attention_extra(_args) = []
+
     def schedule_matrix_attention(args, merge)
       dest, splits, window, keys, values, merged = @matrix_partials.fetch(args[3])
       q, k, v, _, pos, dim, kvheads, repeats = args
       nh = kvheads * repeats
-      matrix_kernel = prompt_kernel('prompt_attention')
+      matrix_kernel = prompt_kernel(matrix_attention_shader)
       windows = (splits+window-1)/window
       (0...splits).step(window) do |first_split|
         n = [window, splits-first_split].min
@@ -114,7 +118,7 @@ module Citron
         lanes = @partial_slots.fetch(dest)
         (0...@batch).step(lanes) do |first|
           count = [lanes,@batch-first].min
-          params = [q+first*dim*nh,keys,values,dest,pos+first,nh,kvheads,window,first_split]
+          params = [q+first*dim*nh,keys,values,dest,pos+first,nh,kvheads,window,first_split] + matrix_attention_extra(args)
           @prompt_dispatches << [matrix_kernel, params.pack('L*').ljust(64, "\0"), [n,nh], count/16]
           if windows > 1
             collect = [15,dest,0,merged,dim,pos,window,128,first_split*128,windows,first_split/window] + [0]*5

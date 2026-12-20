@@ -57,7 +57,10 @@ build/tile_prompt.spv: shaders/tile_matvec.comp | build
 
 build/attention_tile.spv build/prepare.spv: shaders/token_dispatch.glsl
 
-all: build/prompt_attention.spv
+all: build/prompt_attention.spv build/prompt_attention_muse.spv
+
+build/prompt_attention_muse.spv: shaders/prompt_attention.comp | build
+	$(GLSLC) --target-env=vulkan1.3 -DHEAD_DIM=128 -DSLIDING_WINDOW -O $< -o $@
 
 build/prompt_attention.spv: shaders/prompt_attention.comp | build
 	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@

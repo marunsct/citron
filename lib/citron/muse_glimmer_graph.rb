@@ -186,6 +186,7 @@ module Citron
         partial = attention_workspace(stride, slots)
         @strides[partial] = stride
         @partial_slots[partial] = slots
+        matrix_attention(partial, dim, heads, kvheads) if @batch >= 16 && (@batch % 16).zero?
         out = alloc(dim * heads)
         record(1, [tiles, heads], q, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles, 0, window)
         if tiles >= 64
@@ -195,6 +196,32 @@ module Citron
         end
         matrix('attn_output', out)
       end
+
+      # Prompt rows from 16 on run attention on cooperative-matrix tiles of
+      # 16 queries by 128 keys (prompt_attention_muse.spv), with Graph's
+      # staging and merge ops. Every layer of a graph runs its attention in
+      # turn, so they share one set of partials and staged keys and values.
+      def matrix_attention(partial, dim, heads, kvheads)
+        splits = (@capacity + 127) / 128
+        window = [32, splits].min
+        stride = heads * window * (dim + 2)
+        lanes = [64, @batch].min
+        @matrix_scratch ||= begin
+          dest = reserve(stride * lanes)
+          @strides[dest] = stride
+          @partial_slots[dest] = lanes
+          @words = (@words + 15) & ~15
+          cache_words = window * 128 * kvheads * dim / 2
+          [dest, reserve(cache_words), reserve(cache_words)]
+        end
+        dest, keys, values = @matrix_scratch
+        merged = alloc(heads * ((splits + window - 1) / window) * (dim + 2)) if window < splits
+        @matrix_partials[partial] = [dest, splits, window, keys, values, merged]
+      end
+
+      def matrix_attention_shader = 'prompt_attention_muse'
+      # The window of a sliding layer (0 for a global one), from its tile op.
+      def matrix_attention_extra(args) = [args[10]]
 
       def head_input(x) = norm(x, 'output_norm', @emb)
 
