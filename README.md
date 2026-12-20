@@ -142,3 +142,7 @@ echo 'What is the purpose of HTTP caching?' | bin/citron --model /path/to/Qwen4-
 No. But you can fork the repository and have an AI agent adjust the code. Forks are listed on the [wiki](https://github.com/kazuho/citron/wiki).
 
 Citron takes a minimalist approach. It is easy for the agents to vibe code support for new models or GLSL shaders optimized for each deployment.
+
+### Serving Muse Glimmer (first version)
+
+`bin/citron-muse-serve --port 2010 --context 32768 --gpu 1 $model` serves `/v1/chat/completions` (streaming too), `/v1/models` and `/health` for Muse Glimmer on one GPU. It renders Muse's chat format as llama.cpp's `muse-glimmer.jinja` does, returns reasoning as `reasoning_content` and `<atem:function_calls>` blocks as `tool_calls`, and maps `reasoning_effort` (low, medium, high, xhigh) to Muse's reasoning strength. This first version runs one request at a time with greedy decoding and no prompt cache.

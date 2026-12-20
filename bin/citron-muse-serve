@@ -1,0 +1,152 @@
+#!/usr/bin/env ruby
+# A minimal OpenAI-compatible server for Muse Glimmer: POST
+# /v1/chat/completions (with "stream": true too), GET /v1/models and
+# /health. One request at a time on one GPU, greedy decoding, no prompt
+# cache; reasoning comes back as reasoning_content and tool calls as
+# tool_calls. reasoning_effort (low, medium, high, xhigh) sets Muse's
+# reasoning strength.
+#
+#   bin/citron-muse-serve --port 2010 --context 32768 --gpu 1 MODEL.gguf
+require 'json'
+require 'optparse'
+require 'securerandom'
+require 'webrick'
+require_relative '../lib/citron/muse_session'
+require_relative '../lib/citron/muse_chat'
+
+port = 2010
+host = '127.0.0.1'
+context = 32768
+batch = 512
+gpu_index = nil
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [--port N] [--host H] [--context N] [--batch B] [--gpu N] MODEL.gguf"
+  opts.on('--port N', Integer) { |n| port = n }
+  opts.on('--host H') { |h| host = h }
+  opts.on('--context N', Integer, 'Context size (default 32768)') { |n| context = n }
+  opts.on('--batch B', Integer, 'Prompt tokens per prefill step (default 512)') { |n| batch = n }
+  opts.on('--gpu N', Integer, 'Vulkan device index') { |n| gpu_index = n }
+end
+parser.parse!
+path = ARGV.shift or abort parser.to_s
+name = File.basename(path, '.gguf')
+
+vocab = Citron::Vocab.open(path)
+specials = Citron::Vocab.specials(vocab).sort_by { |_, text, _| -text.bytesize }
+special = ->(text) { Citron::Vocab.tokens(vocab, text, true, false).fetch(0) }
+EOT, EOM, START, MESSAGE = %w[<|eot|> <|eom|> <|start|> <|message|>].map(&special)
+MARKS = { EOT => '<|eot|>', EOM => '<|eom|>', START => '<|start|>', MESSAGE => '<|message|>' }.freeze
+
+jobs = Queue.new
+server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, AccessLog: [], Logger: WEBrick::Log.new($stderr, WEBrick::Log::WARN))
+json = ->(res, status, body) { res.status = status; res['Content-Type'] = 'application/json'; res.body = JSON.generate(body) }
+server.mount_proc('/health') { |_, res| json.(res, 200, { status: 'ok' }) }
+server.mount_proc('/v1/models') { |_, res| json.(res, 200, { object: 'list', data: [{ id: name, object: 'model', owned_by: 'citron' }] }) }
+server.mount_proc('/v1/chat/completions') do |req, res|
+  next json.(res, 405, { error: { message: 'POST only' } }) unless req.request_method == 'POST'
+  data = JSON.parse(req.body || '')
+  chat = Citron::MuseChat.new(data['messages'], data.fetch('tools', []) || [], reasoning: data.fetch('reasoning_effort', 'high'))
+  limit = Integer(data['max_completion_tokens'] || data['max_tokens'] || 4096)
+  events = Queue.new
+  jobs << [chat, limit, events]
+  id = "chatcmpl-#{SecureRandom.hex(12)}"
+  created = Time.now.to_i
+  chunk = ->(delta, finish = nil, extra = {}) do
+    { id: id, object: 'chat.completion.chunk', created: created, model: name,
+      choices: [{ index: 0, delta: delta, finish_reason: finish }] }.merge(extra)
+  end
+  if data['stream']
+    res['Content-Type'] = 'text/event-stream'
+    res.chunked = true
+    res.body = proc do |out|
+      out.write "data: #{JSON.generate(chunk.({ role: 'assistant' }))}\n\n"
+      loop do
+        kind, value = events.pop
+        case kind
+        when :delta then out.write "data: #{JSON.generate(chunk.(value))}\n\n"
+        when :error then out.write "data: #{JSON.generate({ error: { message: value } })}\n\n"; break
+        when :done
+          result, finish, usage = value
+          unless result[:tool_calls].empty?
+            calls = result[:tool_calls].each_with_index.map do |c, i|
+              { index: i, id: "call_#{SecureRandom.hex(8)}", type: 'function', function: { name: c['name'], arguments: JSON.generate(c['arguments']) } }
+            end
+            out.write "data: #{JSON.generate(chunk.({ tool_calls: calls }))}\n\n"
+          end
+          out.write "data: #{JSON.generate(chunk.({}, finish, usage: usage))}\n\n"
+          break
+        end
+      end
+      out.write "data: [DONE]\n\n"
+    end
+  else
+    kind = value = nil
+    loop do
+      kind, value = events.pop
+      break unless kind == :delta
+    end
+    next json.(res, 400, { error: { message: value } }) if kind == :error
+    result, finish, usage = value
+    message = { role: 'assistant', content: result[:content] }
+    message[:reasoning_content] = result[:reasoning] unless result[:reasoning].empty?
+    unless result[:tool_calls].empty?
+      message[:tool_calls] = result[:tool_calls].map do |c|
+        { id: "call_#{SecureRandom.hex(8)}", type: 'function', function: { name: c['name'], arguments: JSON.generate(c['arguments']) } }
+      end
+    end
+    json.(res, 200, { id: id, object: 'chat.completion', created: created, model: name,
+                      choices: [{ index: 0, message: message, finish_reason: finish }], usage: usage })
+  end
+rescue ArgumentError, JSON::ParserError, TypeError => e
+  json.(res, 400, { error: { message: e.message } })
+end
+
+trap('INT') { server.shutdown; jobs.close }
+trap('TERM') { server.shutdown; jobs.close }
+
+Citron::MuseGlimmer::Session.open(path, capacity: context, batch: batch, gpu_index: gpu_index) do |session|
+  Thread.new { server.start }
+  warn "citron-muse-serve: #{name} on http://#{host}:#{port}, context #{context}"
+  while (job = jobs.pop)
+    chat, limit, events = job
+    begin
+      ids = chat.tokens(vocab, specials)
+      text = +''.b
+      shown = { reasoning: 0, content: 0 }
+      finish = 'length'
+      count = 0
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      prompt_seconds = session.generate(ids, limit) do |token|
+        count += 1
+        text << (MARKS[token] || Citron::Vocab.piece(vocab, token).b)
+        head = ('<|start|>assistant' + text).split('<|start|>assistant').last.to_s.split('<|message|>').first.to_s
+        recipient = head[/to=([^\s<]+)/, 1] || 'user'
+        parsed = Citron::MuseChat.parse('<|start|>assistant' + text.dup.force_encoding(Encoding::UTF_8).scrub)
+        { reasoning: :reasoning_content, content: :content }.each do |key, field|
+          fresh = parsed[key][shown[key]..]
+          next if fresh.nil? || fresh.empty?
+          shown[key] = parsed[key].size
+          events << [:delta, { field => fresh }]
+        end
+        if token == EOT || (token == EOM && recipient != 'self') || (Citron::Vocab.eog?(vocab, token) && token != EOM)
+          finish = recipient == 'user' || recipient == 'self' ? 'stop' : 'tool_calls'
+          :stop
+        end
+      end
+      decode_seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started - prompt_seconds
+      result = Citron::MuseChat.parse('<|start|>assistant' + text.dup.force_encoding(Encoding::UTF_8).scrub)
+      result[:tool_calls].each { |call| call['name'] = chat.function_name(call['name']) }
+      finish = 'tool_calls' unless result[:tool_calls].empty?
+      usage = { prompt_tokens: ids.size, completion_tokens: count, total_tokens: ids.size + count }
+      warn format('prompt %d tokens in %.2f s, %d tokens at %.1f tokens/s, %s', ids.size, prompt_seconds, count,
+                  count / [decode_seconds, 1e-9].max, finish)
+      events << [:done, [result, finish, usage]]
+    rescue StandardError => e
+      warn "citron-muse-serve: #{e.class}: #{e.message}"
+      events << [:error, e.message]
+    end
+  end
+ensure
+  server.shutdown
+  Citron::Vocab.close(vocab)
+end
