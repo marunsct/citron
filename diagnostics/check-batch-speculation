@@ -10,7 +10,7 @@
 # conversation keeps a different number of rows and decodes --tokens greedy
 # steps alone, which must match too (this checks the commit).
 #
-#   diagnostics/check-batch-speculation [--gpu INDEX] [--tokens K] [--context-size N] [--draft FILE] MODEL.gguf
+#   diagnostics/check-batch-speculation [--gpu INDEX] [--penalties] [--tokens K] [--context-size N] [--draft FILE] MODEL.gguf
 require_relative '../lib/citron/qwen4_verifier'
 require_relative '../lib/citron/draft_graph'
 require 'optparse'
@@ -19,11 +19,13 @@ tokens = 8
 capacity = 32_768
 draft = nil
 gpu = nil
+penalties = false
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options] MODEL.gguf"
   opts.on('--tokens K', Integer, 'Greedy steps after the commit (default 8)') { |n| tokens = n }
   opts.on('--context-size N', Integer, 'Context capacity per slot (default 32768)') { |n| capacity = n }
   opts.on('--gpu INDEX', Integer, 'Vulkan GPU index, as citron --gpu (default: citron\'s choice)') { |n| gpu = n }
+  opts.on('--penalties', 'Open the graphs with penalties, as the server does, and give each conversation its own presence and repetition penalties') { penalties = true }
   opts.on('--draft FILE', 'Tap the verifier groups for this DFlash2 drafter, as the server does') { |f| draft = f }
 end
 parser.parse!
@@ -47,13 +49,17 @@ batch = [Citron::Qwen4.prefill_batch(prompts.map(&:size).max,model:model,capacit
 taps = draft ? Citron::DraftGraph.new(draft,8,target:model).taps : []
 open = lambda do |&work|
   Citron::Qwen4Verifier.open(model,capacity,gpu_index:gpu,batch:batch,slots:slots,batched:true,ordinary:false,taps:taps,device_features:!!draft,
-                             candidates:20,&work)
+                             candidates:penalties ? Citron::Sampling::MAX_TOP_K : 20,penalties:penalties,&work)
 end
 prepare = lambda do |v,n|
   (n-1).downto(0) do |i|
     v.prefill(prompts[i][0...-1])
     v.swap_slot(i) if i.positive?
   end
+end
+# Conversation i: presence 0.5+0.5*i, repetition 1.1 for odd i.
+samplings = Array.new(slots) do |i|
+  Citron::Sampling.new(temperature: 0, presence_penalty: 0.5+0.5*i, repetition_penalty: i.odd? ? 1.1 : 1.0) if penalties
 end
 # Each conversation keeps a different prefix: all rows, one, two, ...
 keep = ->(i,width) { [width, 1, 2, width-1][i] .clamp(1,width) }
@@ -70,6 +76,7 @@ layouts.each do |n,width|
     # Decode alone from each conversation's committed prefix.
     Array.new(n) do |i|
       v.swap_slot(i)
+      v.sampling = samplings[i]
       id = greedy.call(rows[i][counts[i]-1])
       out = Array.new(tokens) { row = v.step(id); id = greedy.call(row); row }
       v.swap_slot(i)
@@ -82,6 +89,7 @@ layouts.each do |n,width|
     prepare.call(v,n)
     alone = Array.new(n) do |i|
       v.swap_slot(i)
+      v.sampling = samplings[i]
       start = clock.call
       rows = v.verify(blocks[i],minimum_keep:1)
       alone_ms << 1000*(clock.call-start)
@@ -97,7 +105,7 @@ layouts.each do |n,width|
     open.call do |v|
       prepare.call(v,n)
       start = clock.call
-      segments = v.verify_segments(blocks.each_index.map { |i| [i,blocks[i],nil] })
+      segments = v.verify_segments(blocks.each_index.map { |i| [i,blocks[i],samplings[i]] })
       ms = 1000*(clock.call-start)
       v.commit_segments(counts)
       segments_after = follow.call(v,segments)
