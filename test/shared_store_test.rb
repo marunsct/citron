@@ -466,4 +466,72 @@ class SharedStoreTest < Minitest::Test
       assert_empty store.pins
     end
   end
+
+  # Two requests take turns on one cache at their prefill pauses, as
+  # SlotScheduler runs them: each pin holds its own prompt's rows.
+  def test_pins_hold_their_own_rows_when_requests_interleave
+    with_caches(pins: 8) do |(_, b), _, store|
+      shared = (1..17_000).to_a
+      other = (100_001..117_050).to_a
+      warm(b, shared + [1]*50, 'C') # Sights the opening once.
+      pause = ->(_ = nil) { Fiber.yield }
+      fibers = [[other, 'A'], [shared + [2]*50, 'B']].map do |ids, key|
+        Fiber.new { b.generate(ids, 0, sampling: Citron::Sampling.new, seed: 1, reuse: true, key: key, pause: pause); :done }
+      end
+      until fibers.empty?
+        fiber = fibers.shift
+        fibers << fiber unless fiber.resume == :done
+      end
+      refute_empty store.pins
+      store.pins.each { |pin| assert_equal pin.tokens, pin.kv, "pin of #{pin.tokens.size}" }
+    end
+  end
+
+  # An error from the caller's block leaves the device state whole.
+  def test_a_failing_caller_block_keeps_the_resident_conversations
+    with_caches do |(a, _), (ta, _), _|
+      warm(a, (1..300).to_a, 'K')
+      ta.define_singleton_method(:step) { |_| [[0], [0.0]] }
+      sampling = Object.new
+      def sampling.for_generation(*) = self
+      def sampling.sample(*) = 5
+      def sampling.after_token(*) = self
+      assert_raises(TypeError) do
+        Citron::Vocab.stub(:eog?, false) do
+          a.generate([9]*50, 4, sampling: sampling, seed: 1, reuse: true, key: 'other') { raise TypeError, 'bad reply' }
+        end
+      end
+      assert_includes a.residents.map(&:key), 'K'
+      assert_equal 299, a.residents.find { |r| r.key == 'K' }.size
+    end
+  end
+
+  def test_agents_sharing_a_key_and_an_opening_are_separate_branches
+    main = (1..30_000).to_a
+    subagent = main.first(20_000) + [-1]*10_000
+    refute Citron::SessionStore.same_branch?(main, subagent)
+    refute Citron::SessionStore.same_branch?(subagent, main)
+    assert Citron::SessionStore.same_branch?(main, main + [1]*500)
+    assert Citron::SessionStore.same_branch?(main, main.first(28_000) + [-1]*4000)
+  end
+
+  def test_the_budget_counts_the_checkpoints_of_idle_slots
+    store = Citron::SessionStore.new(ram_mib: 4)
+    with_caches(store: store) do |(a, _), targets, _|
+      targets.each { |t| def t.state_bytes = 200_000 }
+      ['A', 'B', 'C', 'D'].each_with_index do |key, i|
+        warm(a, ((i*100_000)...(i*100_000+30_000)).to_a, key)
+        assert_operator store.held_bytes, :<=, store.budget, "after #{key}"
+      end
+    end
+  end
+
+  def test_trimming_to_the_limit_is_not_blamed_on_host_memory
+    store = Citron::SessionStore.new(ram_mib: 1)
+    store.add(Citron::PromptCache::Parked.new('k', [1], [], nil, nil, {}, 2*1024**2, false, nil))
+    _, err = capture_io { store.relieve }
+    assert_match(/over its limit/, err)
+  ensure
+    store.close
+  end
 end

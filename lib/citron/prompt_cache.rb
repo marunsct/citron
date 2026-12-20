@@ -137,6 +137,9 @@ module Citron
       0
     end
 
+    # Those of the live slot, and those of the other slots' conversations.
+    def live_checkpoint_bytes = @target ? @checkpoints.size*state_bytes : 0
+
     # The entry's recurrent-state strings may fill this cache's next snapshot.
     def recycle_parked(entry)
       recycle(entry.target.first) if entry.owned && entry.target.is_a?(Array)
@@ -265,7 +268,8 @@ module Citron
     end
 
     # Checkpoints held by sequences in idle slots share the host budget.
-    private def idle_checkpoint_bytes
+    def idle_checkpoint_bytes
+      return 0 unless @target
       @idle.sum { |entry| entry ? entry.checkpoints.size : 0 } * state_bytes
     end
 
@@ -330,12 +334,21 @@ module Citron
       slot = acquire(key,ids,reuse)
       Profile.time('turn/activate') { activate(slot) }
       @target.sampling = sampling
+      # A failure of the caller's block says nothing about the device state.
+      caller_error = nil
+      deliver = emit
+      emit = lambda do |id|
+        deliver.call(id)
+      rescue StandardError => e
+        caller_error = e
+        raise
+      end
       yield_gpu = lambda do
         next unless pause
         # Others' batched steps overwrite the features a deferred
         # injection reads; they do not make this slot live first.
         @drafter&.flush_injection
-        pause.call
+        Profile.away { pause.call }
         # Another request's failure rebuilds the graphs and empties every slot.
         raise Stale, 'GPU state was reset by another request' unless @lifetime.equal?(graphs)
         activate(slot)
@@ -343,10 +356,11 @@ module Citron
         @target.sampling = sampling
       end
       boundary = ids.size - 1
-      @prompt_ids = ids
       @rewritten = false
       position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse,busy:busy_key,header:header) }
       mark_dirty(slot, @rewritten ? 0 : position)
+      # Other requests plan their own during this one's pauses.
+      opening = @opening
       Profile.time('turn/rewind') do
         unless position == @target.position
           target_state, draft_state = saved_state(@checkpoints[position])
@@ -372,7 +386,7 @@ module Citron
           fine = (pos / FINE_SPACING + 1) * FINE_SPACING
           stop = fine if fine < stop && fine >= boundary - FINE_WINDOW
           # Where this prompt parts from another key's conversation (#maybe_pin).
-          stop = @opening if @opening && @opening > pos && @opening < stop
+          stop = opening if opening && opening > pos && opening < stop
         end
         # Everything before the window falls out of the drafter's sliding
         # window. With a grid the drafter takes every token instead, so that
@@ -390,8 +404,8 @@ module Citron
             end
           end
         end
-        if checkpoint?(stop, boundary, limit)
-          Profile.time('turn/checkpoint') { checkpoint(stop) }
+        if checkpoint?(stop, boundary, limit, opening)
+          Profile.time('turn/checkpoint') { checkpoint(stop, ids, opening) }
         end
         yield_gpu.call if @target.position < boundary
       end
@@ -440,9 +454,9 @@ module Citron
       # Both happen only at a pause, where the device state is whole (or
       # already belongs to newer graphs).
       raise
-    rescue StandardError
+    rescue StandardError => e
       # A failed dispatch may already have changed part of the device state.
-      release_graph
+      release_graph unless e.equal?(caller_error)
       raise
     ensure
       if slot && @lifetime.equal?(graphs)
@@ -454,14 +468,14 @@ module Citron
     end
 
     # Whether prefill saves a checkpoint where it stopped.
-    private def checkpoint?(stop, boundary, limit)
+    private def checkpoint?(stop, boundary, limit, opening)
       unless @grid
-        return limit.zero? || stop % FINE_SPACING == 0 || stop == @opening || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
+        return limit.zero? || stop % FINE_SPACING == 0 || stop == opening || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
       end
       # Only grid points are resumed from: the last one before the prompt's
       # end, those near it, every SPACING tokens and a shared opening.
       (stop % @grid).zero? &&
-        (stop % SPACING == 0 || stop == @opening || stop + @grid > boundary ||
+        (stop % SPACING == 0 || stop == opening || stop + @grid > boundary ||
          (stop % FINE_SPACING == 0 && stop >= boundary - FINE_WINDOW))
     end
 
@@ -915,12 +929,13 @@ module Citron
     #
     # An opening where this prompt parts from another key's conversation
     # (#plan_opening) is pinned at once: two conversations already share it.
-    private def maybe_pin(position)
-      ids = @prompt_ids
-      opening = position == @opening
+    private def maybe_pin(position, ids, planned)
+      opening = position == planned
       return unless @pin_limit.positive? && ids && position.positive? && (opening || position % SPACING == 0) && ids.size > position
       return unless @target.tokens.size == position && @target.respond_to?(:kv_bytes)
       prefix = ids[0,position]
+      # The rows saved must be this prompt's own.
+      return unless @target.tokens == prefix
       # Image placeholders are equal for different images.
       return if prefix.any?(&:negative?)
       # The rest of the prompt tells conversations apart. (One conversation
@@ -1128,7 +1143,7 @@ module Citron
     end
     public :sync_step, :synced?, :persist_residents
 
-    def checkpoint(position)
+    def checkpoint(position, ids = nil, opening = nil)
       kept = @checkpoints.select { |n,_| n % SPACING == 0 || n >= position - FINE_WINDOW }
       bytes = state_bytes
       budget = @store.budget
@@ -1141,7 +1156,7 @@ module Citron
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = snapshot
-      maybe_pin(position)
+      maybe_pin(position, ids, opening)
     end
   end
 end

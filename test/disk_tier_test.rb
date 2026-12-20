@@ -166,4 +166,15 @@ class DiskTierTest < Minitest::Test
       assert_equal [16_384, 'pin'], [n, o.path]
     end
   end
+
+  # A shutdown writes the newest entry first.
+  def test_saving_a_shorter_history_keeps_the_longer_one
+    tier = disk
+    entry = ->(tokens) { Citron::PromptCache::Parked.new('K', tokens, [], nil, nil, {}, 100, true, nil) }
+    tier.save(entry.call((1..5000).to_a))
+    tier.save(entry.call((1..3000).to_a))
+    assert_equal 2, tier.occupancy[:disk_entries]
+    tier.save(entry.call((1..6000).to_a))
+    assert_equal 1, tier.occupancy[:disk_entries]
+  end
 end

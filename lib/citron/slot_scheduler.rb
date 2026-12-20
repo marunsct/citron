@@ -19,6 +19,8 @@ module Citron
   class SlotScheduler
     Cancelled = PromptCache::Cancelled
     Job = Struct.new(:work, :configuration, :events, :fiber, :cancelled, :prepare, :step)
+    # Seconds between a waiting request's cancellation checks.
+    POLL = 0.25
 
     # idle, when given, is called on the GPU thread while no request is
     # admitted or waiting, again as long as it returns true: short pieces of
@@ -58,7 +60,10 @@ module Citron
     #
     # prepare, when given, runs on the GPU thread before the request's fiber
     # starts: recording graphs needs a deeper stack than a fiber has.
-    def run(configuration, work, prepare: nil, &deliver)
+    # cancelled, when given, is polled on the calling thread: once true (the
+    # client went away without any output to fail on), the request is
+    # cancelled as above.
+    def run(configuration, work, prepare: nil, cancelled: nil, &deliver)
       job = Job.new(work, configuration, Queue.new, nil, false, prepare)
       @mutex.synchronize do
         raise IOError, 'scheduler closed' if @closed
@@ -67,8 +72,13 @@ module Citron
         @ready.signal
       end
       finished = false
+      checked = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       loop do
-        kind, value = job.events.pop
+        if cancelled && (now = Process.clock_gettime(Process::CLOCK_MONOTONIC)) - checked >= POLL
+          checked = now
+          raise Cancelled, 'request cancelled' if cancelled.call
+        end
+        kind, value = job.events.pop(timeout: POLL)
         case kind
         when :emit then deliver.call(*value)
         when :done

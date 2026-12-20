@@ -2,8 +2,8 @@ module Citron
   class Sampling
     EFFORTS = %w[off low high xhigh].freeze
     DEFAULT_EFFORT = 'high'.freeze
-    # Other clients' names for these efforts: OpenAI's none and minimal.
-    EFFORT_ALIASES = {'none' => 'off', 'minimal' => 'low'}.freeze
+    # Other clients' names for these efforts: OpenAI's none, minimal and medium.
+    EFFORT_ALIASES = {'none' => 'off', 'minimal' => 'low', 'medium' => 'high'}.freeze
     HISTORY = 64
     MAX_TOP_K = 64
     attr_reader :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
