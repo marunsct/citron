@@ -81,9 +81,18 @@ module Citron
     # sync: copy idle resident conversations to the store in the background
     # (#sync_step), so that parking or moving one later costs little.
     # pins: how many shared openings to keep (#maybe_pin); 0 keeps none.
+    # stable: a grid in tokens (a divisor of FINE_SPACING), or nil. With a grid,
+    # prefill stops only on it (and at the prompt's end) and the cache
+    # resumes only on it, so the dispatches that compute a prompt prefix, and
+    # with them the output's rounding, do not depend on what was cached.
+    # Tokens past the last grid point, earlier replies among them, are
+    # computed again.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil, sync: false,
-                   draft_batch_adapt: false, pins: 0, share: true)
+                   draft_batch_adapt: false, pins: 0, share: true, stable: nil)
+      # The drafter's features only reach back FINE_SPACING rows of a dispatch.
+      raise ArgumentError, "stable grid must divide #{FINE_SPACING}" unless !stable || (stable.positive? && (FINE_SPACING % stable).zero?)
+      @grid = stable
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
@@ -356,27 +365,32 @@ module Citron
       @drafter&.flush_injection
       while @target.position < boundary
         pos = @target.position
-        stop = [boundary, (pos / SPACING + 1) * SPACING].min
-        fine = (pos / FINE_SPACING + 1) * FINE_SPACING
-        stop = fine if fine < stop && fine >= boundary - FINE_WINDOW
-        # Where this prompt parts from another key's conversation (#maybe_pin).
-        stop = @opening if @opening && @opening > pos && @opening < stop
-        if @drafter && stop-pos > 2048
-          # Everything before this suffix falls out of the drafter's sliding window.
-          @drafter.rewind(nil)
+        if @grid
+          stop = [boundary, (pos / @grid + 1) * @grid].min
+        else
+          stop = [boundary, (pos / SPACING + 1) * SPACING].min
+          fine = (pos / FINE_SPACING + 1) * FINE_SPACING
+          stop = fine if fine < stop && fine >= boundary - FINE_WINDOW
+          # Where this prompt parts from another key's conversation (#maybe_pin).
+          stop = @opening if @opening && @opening > pos && @opening < stop
         end
+        # Everything before the window falls out of the drafter's sliding
+        # window. With a grid the drafter takes every token instead, so that
+        # what a checkpoint saves does not depend on this prompt's length.
+        window = @grid ? 0 : stop - 2048
+        @drafter.rewind(nil) if @drafter && pos < window
         Profile.time('turn/prefill') do
           @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
             timings&.advance_prompt(n)
             next unless @drafter
-            offset = [stop-2048-first,0].max
+            offset = [window-first,0].max
             retained = [n-2048,0].max
             (offset...n).step(32) do |i|
               @drafter.inject(first+i,[32,n-i].min,source_row:i-retained)
             end
           end
         end
-        if limit.zero? || stop % FINE_SPACING == 0 || stop == @opening || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
+        if checkpoint?(stop, boundary, limit)
           Profile.time('turn/checkpoint') { checkpoint(stop) }
         end
         yield_gpu.call if @target.position < boundary
@@ -437,6 +451,18 @@ module Citron
       end
       stats&.end_key(key)
       publish
+    end
+
+    # Whether prefill saves a checkpoint where it stopped.
+    private def checkpoint?(stop, boundary, limit)
+      unless @grid
+        return limit.zero? || stop % FINE_SPACING == 0 || stop == @opening || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
+      end
+      # Only grid points are resumed from: the last one before the prompt's
+      # end, those near it, every SPACING tokens and a shared opening.
+      (stop % @grid).zero? &&
+        (stop % SPACING == 0 || stop == @opening || stop + @grid > boundary ||
+         (stop % FINE_SPACING == 0 && stop >= boundary - FINE_WINDOW))
     end
 
     private def publish
@@ -655,6 +681,8 @@ module Citron
       batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
       key = [batch]
       return if key == @configuration
+      # One of the graphs' tail widths comes from the prompt that records them.
+      prompt_tokens = 0 if @grid
       park_all if @target
       release_graph
       @lifetime = Compute::Lifetime.new
@@ -686,7 +714,9 @@ module Citron
       n = 0
       max = [tokens.size,boundary].min
       n += 1 while n < max && ids[n] == tokens[n]
-      return [n,n] if n == tokens.size
+      # With a grid, even a whole match resumes from a checkpoint: the rows
+      # past it may come from decode steps or shorter dispatches.
+      return [n,n] if n == tokens.size && !@grid
       [n, checkpoints.keys.select { |pos| pos <= n }.max || 0]
     end
 
@@ -768,7 +798,7 @@ module Citron
       elsif pin
         @rewritten = true
         return restore_pin(pin, key, active, keep_live:fork)
-      elsif !live.empty? && (key != @key || fork || (reuse && !key && active*2 < live.size))
+      elsif !live.empty? && (key != @key || fork || (reuse && !key && (@grid ? common : active)*2 < live.size))
         park
       end
       @store.stats.count(:branches) if fork
@@ -853,6 +883,7 @@ module Citron
     # prefill stops where the two part, and that opening is pinned
     # (#maybe_pin) for the next conversation that opens the same way.
     private def plan_opening(key, ids, boundary, opening, start)
+      opening -= opening % @grid if @grid
       return unless @pin_limit.positive? && opening >= OPENING_MIN && opening - start >= SHARE_MIN && opening < boundary
       return if ids[0, opening].any?(&:negative?)
       @opening = opening
@@ -928,7 +959,8 @@ module Citron
 
     # Sizes a parked entry's bytes depend on; nil for stand-in targets.
     def layout
-      [state_bytes, @target.kv_bytes(4096)] if @target.respond_to?(:kv_bytes)
+      # The grid keeps out entries computed with other dispatches.
+      [state_bytes, @target.kv_bytes(4096), *@grid] if @target.respond_to?(:kv_bytes)
     end
 
     def discard(entry) = @store.discard(entry, self)
