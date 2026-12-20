@@ -41,6 +41,18 @@ The `muse-glimmer` branch is adding support for Meta's Muse Glimmer 30B. It cann
 bin/citron-muse-check --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
 ```
 
+To compare its decoder with llama.cpp token by token (build the reference with `rake reference`):
+
+```sh
+model=Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+bin/citron-muse-logits --tokenize $model < prompt.txt > tokens.bin
+build/reference-logits $model tokens.bin > expected.f32
+bin/citron-muse-logits $model tokens.bin > actual.f32
+diagnostics/compare-logits 202048 expected.f32 actual.f32
+```
+
+`bin/citron-muse-logits --generate 200 $model < prompt.txt` prints greedy tokens.
+
 ## Using Citron
 
 Start the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1`. Pass the first shard with `--model`; Citron finds the second shard in the same directory.

@@ -67,6 +67,16 @@ all: build/decode_qwen4.spv
 build/decode_qwen4.spv: shaders/decode.comp shaders/qwen4_ops.glsl shaders/qwen4_pool.glsl shaders/token_dispatch.glsl | build
 	$(GLSLC) --target-env=vulkan1.3 -DQWEN4 -O $< -o $@
 
+# Muse Glimmer: the plain decode ops plus its logit cap, and tile attention
+# with a sliding window.
+all: build/decode_muse.spv build/attention_window.spv
+
+build/decode_muse.spv: shaders/decode.comp shaders/token_dispatch.glsl | build
+	$(GLSLC) --target-env=vulkan1.3 -DMUSE -O $< -o $@
+
+build/attention_window.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build
+	$(GLSLC) --target-env=vulkan1.3 -DSLIDING_WINDOW -O $< -o $@
+
 all: build/qwen4_attention.spv
 
 build/qwen4_attention.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build

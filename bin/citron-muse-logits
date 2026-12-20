@@ -1,0 +1,95 @@
+#!/usr/bin/env ruby
+# Run Muse Glimmer one token at a time and write its logits, to compare with
+# llama.cpp's build/reference-logits through diagnostics/compare-logits:
+#
+#   bin/citron-muse-logits --tokenize MODEL.gguf < prompt.txt > tokens.bin
+#   build/reference-logits MODEL.gguf tokens.bin > expected.f32
+#   bin/citron-muse-logits MODEL.gguf tokens.bin > actual.f32
+#   diagnostics/compare-logits 202048 expected.f32 actual.f32
+#
+# --generate N reads a prompt on stdin and prints N greedy tokens instead.
+require 'optparse'
+require_relative '../lib/citron/generation'
+require_relative '../lib/citron/muse_glimmer_graph'
+
+gpu_index = nil
+context = nil
+mode = :logits
+generate = nil
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [--gpu N] [--context N] MODEL.gguf TOKENS.bin > LOGITS.f32\n" \
+                "       #{$0} --tokenize MODEL.gguf < TEXT > TOKENS.bin\n" \
+                "       #{$0} [--gpu N] --generate N MODEL.gguf < TEXT"
+  opts.on('--gpu N', Integer, 'Vulkan device index') { |n| gpu_index = n }
+  opts.on('--context N', Integer, 'Context size (default: the token count)') { |n| context = n }
+  opts.on('--tokenize', 'Write the prompt read from stdin as int32 tokens') { mode = :tokenize }
+  opts.on('--generate N', Integer, 'Print N greedy tokens after the prompt read from stdin') { |n| mode, generate = :generate, n }
+end
+parser.parse!
+path = ARGV.shift or abort parser.to_s
+
+if mode == :tokenize
+  abort parser.to_s unless ARGV.empty?
+  vocab = Citron::Vocab.open(path)
+  $stdout.binmode.write(Citron::Vocab.tokens(vocab, $stdin.read).pack('l<*'))
+  Citron::Vocab.close(vocab)
+  exit
+end
+
+vocab = Citron::Vocab.open(path) if mode == :generate
+ids = if mode == :generate
+        abort parser.to_s unless ARGV.empty? && generate.positive?
+        Citron::Vocab.tokens(vocab, $stdin.read)
+      else
+        abort parser.to_s unless ARGV.size == 1
+        File.binread(ARGV.first).unpack('l<*')
+      end
+abort 'no tokens' if ids.empty?
+
+model = Citron::GGUF.new(path)
+spec = Citron::MuseGlimmer::Spec.new(model)
+problems = spec.problems
+abort problems.join("\n") unless problems.empty?
+spec.install_layout!
+capacity = context || ids.size + (generate || 0)
+graphs = Citron::MuseGlimmer.graphs(model, spec, capacity, greedy: mode == :generate)
+embedding = Citron::Weights::MappedRows.new(model.path, model.tensors.fetch('token_embd.weight'))
+out = $stdout.binmode
+clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+begin
+  Citron::Generation.send(:with_groups, graphs, gpu_index) do |active|
+    chain = active.map { |_, ctx, _| ctx }
+    head = active.last
+    started = clock.call
+    pos = 0
+    step = lambda do |id, logits|
+      first = active.first
+      embedding.gather([id]) { |bytes| first[2].pointer(first[0].input*4, bytes) }
+      position = [pos].pack('L<')
+      active.each { |g, _, arena| arena[g.position*4, 4] = position }
+      Citron::Compute.check(Citron::Compute.run_chain(chain, logits ? active.size : active.size-1, 0))
+      pos += 1
+    end
+    if mode == :logits
+      ids.each do |id|
+        step.call(id, true)
+        out.write(head[2][head[0].output*4, spec.vocab*4])
+      end
+    else
+      ids.each_with_index { |id, i| step.call(id, i == ids.size-1) }
+      prompt_seconds = clock.call - started
+      started = clock.call
+      generate.times do |n|
+        id = head[2][head[0].output*4, 4].unpack1('L<')
+        break if Citron::Vocab.eog?(vocab, id)
+        out.write(Citron::Vocab.piece(vocab, id))
+        out.flush
+        step.call(id, true) if n < generate-1
+      end
+      warn format("\nprompt %d tokens in %.2f s, then %.1f tokens/s", ids.size, prompt_seconds, (generate-1) / (clock.call - started))
+    end
+  end
+ensure
+  embedding.close
+  Citron::Vocab.close(vocab) if vocab
+end
