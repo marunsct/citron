@@ -51,7 +51,7 @@ bin/citron-muse-logits $model tokens.bin > actual.f32
 diagnostics/compare-logits 202048 expected.f32 actual.f32
 ```
 
-`bin/citron-muse-logits --generate 200 $model < prompt.txt` prints greedy tokens.
+`bin/citron-muse-logits --generate 200 $model < prompt.txt` prints greedy tokens. Add `--batch 32` to run the prompt 32 tokens at a time; with `--logits-from P` the logits mode prefills positions before P that way and writes logits from P on.
 
 ## Using Citron
 

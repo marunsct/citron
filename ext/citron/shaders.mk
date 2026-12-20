@@ -77,6 +77,14 @@ build/decode_muse.spv: shaders/decode.comp shaders/token_dispatch.glsl | build
 build/attention_window.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build
 	$(GLSLC) --target-env=vulkan1.3 -DSLIDING_WINDOW -O $< -o $@
 
+all: build/decode_muse_prompt.spv build/attention_window_prompt.spv
+
+build/decode_muse_prompt.spv: shaders/decode.comp shaders/token_dispatch.glsl | build
+	$(GLSLC) --target-env=vulkan1.3 -DMUSE -DPROMPT -O $< -o $@
+
+build/attention_window_prompt.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build
+	$(GLSLC) --target-env=vulkan1.3 -DSLIDING_WINDOW -DPROMPT -O $< -o $@
+
 all: build/qwen4_attention.spv
 
 build/qwen4_attention.spv: shaders/attention_tile.comp shaders/token_dispatch.glsl | build

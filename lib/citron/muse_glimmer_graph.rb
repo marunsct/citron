@@ -16,11 +16,14 @@ module Citron
     # with a weightless RMS norm on the embedding before layer 0, and
     # logits = cap * tanh(scale * output(output_norm(x)) / cap) at the end.
     class Decoder < Graph
-      def initialize(model, spec, layers, capacity, logits: false, greedy: false)
+      # batch > 1 also records a prompt schedule that runs `batch` prompt
+      # tokens per step (Graph#build_prompt_schedule); decode still runs one.
+      def initialize(model, spec, layers, capacity, logits: false, greedy: false, batch: 1)
         raise ArgumentError, "context size must be between 1 and #{spec.context}" unless capacity.between?(1, spec.context)
+        raise ArgumentError, 'Muse prefill batches are 1 through 32' unless batch.between?(1, 32)
         @spec = spec
         @post_eps = bits(POST_NORM_EPS)
-        super(model, layers, capacity, logits: logits, greedy: greedy)
+        super(model, layers, capacity, logits: logits, greedy: greedy, batch: batch)
       end
 
       def input_width = @spec.width
@@ -33,6 +36,14 @@ module Citron
       def attention_shader = 'attention_window'
       def tile_formats = Qwen4::TILES
       def variant_loader(shader) = shader == 'tile_matvec' ? :add_wave32_variant : super
+
+      PROMPT_SHADERS = { 0 => 'decode_muse_prompt', 1 => 'attention_window_prompt' }.freeze
+      def prompt_shader(kernel) = PROMPT_SHADERS.fetch(kernel) { super }
+      # Prompt operands that differ per token: elementwise sums (op 4) and
+      # the logit cap (op 10) on top of the generic ones.
+      MUSE_TOKEN_ARGS = { 4 => [1,2,3], 10 => [1,3] }.freeze
+      def token_fields(op) = MUSE_TOKEN_ARGS.fetch(op) { super }
+      def prepare_prompt_workspace; end
 
       def weight_row_bytes(t, expand)
         raise "unsupported weight format #{t.type} in #{t.name}" if expand
@@ -82,7 +93,12 @@ module Citron
         kc, vc = [key, v].map { |vec| write_attention_cache(vec, blocks, dim) }
         window = @spec.sliding?(@layer) ? @spec.window : 0
         tiles = (@capacity + 15) / 16
-        partial = reserve(heads * tiles * (dim + 2))
+        # As in Graph#attention: prompt rows reuse the partials in groups.
+        stride = heads * tiles * (dim + 2)
+        slots = (32 * 1024**2 / (stride * 4)).clamp(1, @batch)
+        partial = attention_workspace(stride, slots)
+        @strides[partial] = stride
+        @partial_slots[partial] = slots
         out = alloc(dim * heads)
         record(1, [tiles, heads], q, kc, vc, partial, @position, dim, kvheads, heads/kvheads, tiles, 0, window)
         if tiles >= 64
@@ -105,8 +121,8 @@ module Citron
 
     # Layer groups of at most GROUP layers, then the head.
     GROUP = 8
-    def self.graphs(model, spec, capacity, greedy: false)
-      groups = (0...spec.layers).each_slice(GROUP).map { |layers| Decoder.new(model, spec, layers, capacity) }
+    def self.graphs(model, spec, capacity, greedy: false, batch: 1)
+      groups = (0...spec.layers).each_slice(GROUP).map { |layers| Decoder.new(model, spec, layers, capacity, batch: batch) }
       groups << Decoder.new(model, spec, [], capacity, logits: true, greedy: greedy)
     end
   end

@@ -204,6 +204,16 @@ class MuseGlimmerTest < Minitest::Test
     end
   end
 
+  def test_prefill_graphs_record_a_prompt_schedule
+    with_model do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
+      graph = Citron::MuseGlimmer.graphs(model, spec, 64, batch: 32).first
+      shaders = graph.instance_variable_get(:@prompt_kernels).keys.map(&:first).uniq
+      assert_equal %w[attention_window_prompt decode_muse_prompt prepare_prompt tile_prompt], shaders.sort
+      assert_raises(ArgumentError) { Citron::MuseGlimmer::Decoder.new(model, spec, [0], 64, batch: 64) }
+    end
+  end
+
   def test_generation_refuses_to_run_muse_for_now
     with_model do |model|
       error = assert_raises(ArgumentError) { Citron::Generation.validate_model(model, 4096) }
