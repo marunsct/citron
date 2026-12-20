@@ -22,13 +22,26 @@ module Citron
         return yield unless ENABLED
         totals = current
         started = clock
+        away = Thread.current[:citron_away].to_f
         totals.busy_since ||= started
         begin
           yield
         ensure
           entry = totals.sections[name]
           entry[0] += 1
-          entry[1] += clock-started
+          entry[1] += clock-started-(Thread.current[:citron_away].to_f-away)
+        end
+      end
+
+      # Keep the block's time, spent on other requests, out of the sections
+      # open around it. Thread.current[] is per fiber, and so per request.
+      def away
+        return yield unless ENABLED
+        started = clock
+        begin
+          yield
+        ensure
+          Thread.current[:citron_away] = Thread.current[:citron_away].to_f + clock - started
         end
       end
 

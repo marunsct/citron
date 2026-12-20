@@ -35,7 +35,8 @@ class ServerTest < Minitest::Test
     @server.instance_variable_get(:@slot_scheduler).close
   end
 
-  def request(data, path = '/v1/chat/completions', pieces: [])
+  # tokens: the ids the reply is made of, by default one of each piece.
+  def request(data, path = '/v1/chat/completions', pieces: [], tokens: nil)
     res = Response.new(200)
     req = Request.new(path, 'POST', JSON.generate(data))
     Citron::Vocab.stub(:tokens,[11,12]) do
@@ -44,7 +45,7 @@ class ServerTest < Minitest::Test
           yield sampling, seed, limit if block_given?
           timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
           timings.finish_prompt
-          pieces.each_index(&emit) unless limit.zero?
+          (tokens || pieces.each_index).each(&emit) unless limit.zero?
         end
         @cache.stub(:generate, generate) do
           @server.handle(req,res)
@@ -317,7 +318,7 @@ class ServerTest < Minitest::Test
     request({messages: messages, chat_template_kwargs: {enable_thinking: false}}, pieces: ['x']) do |sampling, _, _|
       assert_equal 'off', sampling.header_effort
     end
-    status, _ = request({messages: messages, reasoning_effort: 'medium'}, pieces: ['x'])
+    status, _ = request({messages: messages, reasoning_effort: 'huge'}, pieces: ['x'])
     assert_equal 400, status
   end
 
@@ -395,5 +396,132 @@ class ServerTest < Minitest::Test
     line = @server.send(:request_line, 'x', nil, 0, {prompt_n: 1, prompt_per_second: 0, cache_n: 0, predicted_n: 0,
                                                      predicted_per_second: 0}, Citron::Server::Timings.new, nil, nil, {}, ids)
     assert_match(/opening 2k \h{8} 4k \h{8}\z/, line)
+  end
+
+  LOOKUP = {type: 'function', function: {name: 'lookup'}}.freeze
+
+  # The reply made of these pieces, one token each.
+  def reasoning_reply(reply, **extra)
+    pieces = reply.uniq
+    @server.instance_variable_set(:@reasoning, 'high')
+    ids = {tool_start: '<tool_call>', tool_end: '</tool_call>', end_thinking: '</think>'}
+    ids.each { |name, piece| @server.instance_variable_set(:"@#{name}", pieces.index(piece) || 1000) }
+    status, body = request({messages: [{role: 'user', content: 'Hi'}], tools: [LOOKUP]}.merge(extra), pieces: pieces,
+                           tokens: reply.map { |piece| pieces.index(piece) })
+    assert_equal 200, status, body
+    choice = JSON.parse(body).fetch('choices').first
+    [choice['message'], choice['finish_reason']]
+  end
+
+  def test_a_call_that_ends_the_reasoning_is_a_call
+    call = ['<tool_call>', "<function=lookup>\n</function>", '</tool_call>']
+    message, reason = reasoning_reply(['Looking. ', *call, "\n", *call])
+    assert_equal ['Looking. ', 'tool_calls'], [message['reasoning_content'], reason]
+    assert_equal %w[lookup lookup], message['tool_calls'].map { |c| c.dig('function', 'name') }
+    assert_nil message['content']
+  end
+
+  def test_a_call_the_reasoning_goes_on_from_is_only_text
+    text = "<tool_call><function=lookup>\n</function></tool_call>"
+    call = ['<tool_call>', "<function=lookup>\n</function>", '</tool_call>']
+    message, reason = reasoning_reply([*call, ' or not', '</think>', 'No.'])
+    assert_equal ["#{text} or not", 'No.', 'stop', nil], [message['reasoning_content'], message['content'], reason, message['tool_calls']]
+    # A mention of the tag alone.
+    message, reason = reasoning_reply(['The ', '<tool_call>', ' tag opens a call', '</think>', 'Yes.'])
+    assert_equal ['The <tool_call> tag opens a call', 'Yes.', 'stop'],
+                 [message['reasoning_content'], message['content'], reason]
+    message, = reasoning_reply(['<tool_call>', '<function=', '</think>', 'x'])
+    assert_equal ['<tool_call><function=', 'x'], [message['reasoning_content'], message['content']]
+  end
+
+  def test_a_held_call_survives_the_end_of_the_reasoning_and_a_broken_call
+    call = ['<tool_call>', "<function=lookup>\n</function>", '</tool_call>']
+    [[*call, '</think>'], [*call, '</think>', "\n\n"], [*call, '<tool_call>', "<function=lookup>\n"],
+     [*call, '<tool_call>', '<function=nope></function>', '</tool_call>']].each do |reply|
+      message, reason = reasoning_reply(['x', *reply])
+      assert_equal ['lookup'], message['tool_calls']&.map { |c| c.dig('function', 'name') }, reply.inspect
+      assert_equal 'tool_calls', reason
+      assert message['reasoning_content'].start_with?('x'), reply.inspect
+    end
+    # A call after </think> is the real one; the one before it was a draft.
+    message, = reasoning_reply([*call, '</think>', "\n", *call])
+    assert_equal 1, message['tool_calls'].size
+    assert_includes message['reasoning_content'], '<function=lookup>'
+    message, = reasoning_reply([*call, '</think>', "\n", 'Done.'])
+    assert_equal ["\nDone.", nil], [message['content'], message['tool_calls']]
+  end
+
+  def test_mixed_schema_types_still_parse
+    properties = {files: {type: %w[string array]}, n: {type: %w[string integer]}, s: {type: %w[string integer]}}
+    tool = JSON.parse(JSON.generate(type: 'function', function: {name: 'f', parameters: {properties: properties}}))
+    chat = Citron::Chat.new([{'role' => 'user', 'content' => 'x'}], [tool], 'auto')
+    values = {files: '["a","b"]', n: '5', s: 'true'}
+    text = "<function=f>\n#{values.map { |k, v| "<parameter=#{k}>\n#{v}\n</parameter>\n" }.join}</function>"
+    assert_equal({'files' => %w[a b], 'n' => 5, 's' => 'true'}, JSON.parse(chat.parse_call(text).dig(:function, :arguments)))
+  end
+
+  def test_stop_strings_apply_to_the_answer_only
+    message, reason = reasoning_reply(['say END here', '</think>', 'done END not this'], stop: ['END'])
+    assert_equal ['say END here', 'done ', 'stop'], [message['reasoning_content'], message['content'], reason]
+  end
+
+  def test_null_and_empty_fields_are_accepted
+    turns = [{role: 'user', content: 'Hi'},
+             {role: 'assistant', content: nil, reasoning_content: nil, tool_calls: nil},
+             {role: 'assistant', content: nil, tool_calls: [{type: 'function', function: {name: 'lookup', arguments: ''}}]},
+             {role: 'tool', content: 'ok'}]
+    nulls = {stream: nil, max_tokens: nil, temperature: nil, top_p: nil, stop: nil, tools: nil, tool_choice: nil,
+             stream_options: nil, n: nil, seed: nil, cache_prompt: nil, reasoning_effort: nil}
+    status, body = request({messages: turns}.merge(nulls), pieces: ['x'])
+    assert_equal 200, status, body
+    [0, -1, 100].each do |top_k|
+      status, body = request({messages: turns, top_k: top_k}, pieces: ['x']) do |sampling, _, _|
+        assert_equal 64, sampling.top_k
+      end
+      assert_equal 200, status, body
+    end
+    status, = request({messages: turns, reasoning_effort: 'medium'}, pieces: ['x']) do |sampling, _, _|
+      assert_equal 'high', sampling.header_effort
+    end
+    assert_equal 200, status
+  end
+
+  def test_call_arguments_follow_the_schema_types
+    properties = {n: {type: 'integer'}, s: {type: %w[string null]}, t: {type: %w[string null]}, x: {type: 'number'},
+                  code: {type: 'string'}}
+    tool = JSON.parse(JSON.generate(type: 'function', function: {name: 'f', parameters: {properties: properties}}))
+    chat = Citron::Chat.new([{'role' => 'user', 'content' => 'x'}], [tool], 'auto')
+    values = {n: '4', s: '123', t: 'null', x: '1e999', code: "a </parameter> b\n</parameter> c"}
+    text = "<function=f>\n#{values.map { |k, v| "<parameter=#{k}>\n#{v}\n</parameter>\n" }.join}</function>"
+    args = JSON.parse(chat.parse_call(text).dig(:function, :arguments))
+    assert_equal({'n' => 4, 's' => '123', 't' => nil, 'x' => '1e999', 'code' => "a </parameter> b\n</parameter> c"}, args)
+  end
+
+  def test_bad_text_and_large_bodies_are_refused_not_failed
+    tool = '{"type":"function","function":{"name":"f","description":"\ud800"}}'
+    body = %({"messages":[{"role":"user","content":"x"}],"tools":[#{tool}]})
+    res = Response.new(200)
+    Citron::Vocab.stub(:tokens, [11, 12]) { @server.handle(Request.new('/v1/chat/completions', 'POST', body), res) }
+    assert_equal 400, res.status, res.body
+    large = Request.new('/v1/chat/completions', 'POST', ' ' * (Citron::Server::MAX_BODY + 1))
+    res = Response.new(200)
+    @server.handle(large, res)
+    assert_equal 413, res.status
+  end
+
+  # No output to fail on: the scheduler asks whether the client is still there.
+  def test_a_silent_request_is_cancelled_once_its_client_is_gone
+    scheduler = Citron::SlotScheduler.new(1)
+    paused = 0
+    work = ->(pause, _out) do
+      2000.times { pause.call; paused += 1; sleep 0.005 }
+      :finished
+    end
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_raises(Citron::SlotScheduler::Cancelled) { scheduler.run(:c, work, cancelled: -> { paused > 5 }) }
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 3
+    assert_equal 0, scheduler.processing
+  ensure
+    scheduler.close
   end
 end

@@ -183,11 +183,12 @@ module Citron
         @pins.delete_if { |pin| pin.tokens == entry.tokens }
         @pins << entry
         @sightings.delete([entry.tokens.size, entry.tokens.hash])
+        live = cache.respond_to?(:live_checkpoint_bytes) ? cache.live_checkpoint_bytes : 0
         while @pins.size > limit
           @released += @pins.shift.bytes
           @stats.evicted('pin')
         end
-        trim(Float::INFINITY, 0, cache)
+        trim(Float::INFINITY, live, cache)
         @pins.include?(entry)
       end
     end
@@ -287,8 +288,17 @@ module Citron
       n
     end
 
-    # Whether newer continues old's conversation: it keeps at least half of old.
-    def self.same_branch?(old, newer) = !old.empty? && common_prefix(old, newer)*2 >= old.size
+    # A newer history replaces an older one only if it loses at most this
+    # much of it (and at most half): what a resume would then recompute.
+    BRANCH_TAIL = 8192
+
+    # Whether newer continues old's conversation. Agents that share a key
+    # and a long opening are branches of their own.
+    def self.same_branch?(old, newer)
+      return false if old.empty?
+      common = common_prefix(old, newer)
+      common*2 >= old.size && old.size - common <= BRANCH_TAIL
+    end
 
     def add(entry) = @lock.synchronize { @entries << entry }
 
@@ -317,7 +327,9 @@ module Citron
     def trim(count, reserved, cache)
       @lock.synchronize do
         limit = budget
+        # reserved covers the live slot of cache, not its other slots.
         others = checkpoint_bytes(except: cache)
+        others += cache.idle_checkpoint_bytes if cache.respond_to?(:idle_checkpoint_bytes)
         held = -> { @entries.sum(&:bytes) + @shadows.each_key.sum(&:bytes) + @pins.sum(&:bytes) + reserved + others }
         while !@shadows.empty? && held.call > limit
           drop_shadow(@shadows.first.first, cache)
@@ -500,8 +512,10 @@ module Citron
       now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       return if @reported_at && now - @reported_at < 60
       @reported_at = now
-      warn format('citron: host memory is low; prompt cache trimmed from %.1f to %.1f GiB (budget now %.1f GiB, limit %.1f GiB)',
-                  before/1024.0**3, after/1024.0**3, limit/1024.0**3, @hard/1024.0**3)
+      # The budget is below the limit only when host memory is what binds.
+      why = limit < @hard ? 'host memory is low' : 'prompt cache over its limit'
+      warn format('citron: %s; prompt cache trimmed from %.1f to %.1f GiB (budget now %.1f GiB, limit %.1f GiB)',
+                  why, before/1024.0**3, after/1024.0**3, limit/1024.0**3, @hard/1024.0**3)
     end
   end
 end

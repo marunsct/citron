@@ -136,6 +136,9 @@ module Citron
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
     DEFAULT_QUEUE_DEPTH = 8
+    # Largest request body read, images included.
+    MAX_BODY = 64*1024**2
+    class TooLarge < StandardError; end
     # Prompt cache budget in MiB: one GPU, and several (one store shared by
     # them, which may grow to the limit while the host has memory to spare).
     DEFAULT_CACHE_MIB = 8192
@@ -420,7 +423,7 @@ module Citron
                when '/v1/chat/completions', '/v1/completions'
                  return error(res, 405, 'Use POST') unless method == 'POST'
                  return error(res, 415, 'Expected application/json') unless req['content-type'].to_s.split(';').first == 'application/json'
-                 data = JSON.parse(req.body.to_s)
+                 data = JSON.parse(request_body(req))
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
                  return completion(req, res, data, route == '/v1/chat/completions', req['x-conversation-id'])
@@ -428,6 +431,11 @@ module Citron
                end
       return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
       res.body = JSON.generate(result)
+    rescue TooLarge
+      # WEBrick reads and discards a body of known length, so that the client
+      # gets this reply rather than a reset; a chunked one is cut off.
+      res.keep_alive = false if req['transfer-encoding'] && res.respond_to?(:keep_alive=)
+      error(res, 413, 'Request body is too large')
     rescue JSON::ParserError
       error(res, 400, 'Invalid JSON')
     rescue Scheduler::Closed
@@ -449,6 +457,20 @@ module Citron
     end
 
     private
+
+    # The request body as UTF-8, invalid bytes replaced.
+    def request_body(req)
+      raise TooLarge if req['content-length'].to_i > MAX_BODY
+      read = +''.b
+      # WEBrick passes the body to the block; a whole body is also accepted.
+      whole = req.body do |chunk|
+        read << chunk
+        raise TooLarge if read.bytesize > MAX_BODY
+      end
+      text = read.empty? ? whole.to_s.dup : read
+      raise TooLarge if text.bytesize > MAX_BODY
+      text.force_encoding(Encoding::UTF_8).scrub
+    end
 
     # The store (and CacheStats) shared by every replica, if there is one.
     def cache_store
@@ -511,6 +533,8 @@ module Citron
     end
 
     def completion(req, res, data, chat, conversation_id)
+      # Many clients send null for a field they leave unset.
+      data = data.compact
       raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
       if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
         raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
@@ -530,6 +554,9 @@ module Citron
       options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
       raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
       raise ArgumentError, 'top_k must be an integer' if options.key?(:top_k) && !options[:top_k].is_a?(Integer)
+      # As llama.cpp reads it, 0 or less means no limit; the most candidates
+      # the graphs return is the nearest to that.
+      options[:top_k] = Sampling::MAX_TOP_K if options.key?(:top_k) && !options[:top_k].between?(1, Sampling::MAX_TOP_K)
       effort, header_effort = efforts(data) if chat
       sampling = Sampling.new(reasoning: effort, header_effort: header_effort, draft: @draft, **@sampling_options.merge(options))
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), keep_tools: stable_header?) if chat
@@ -601,7 +628,7 @@ module Citron
                               usage, ids, ended)
             [reason, usage, stats]
           end
-          replica.run(sampling, ids, work, &deliver)
+          replica.run(sampling, ids, work, cancelled: -> { Server.disconnected?(socket) }, &deliver)
         end
       rescue Exception => e
         failure = e
@@ -862,16 +889,85 @@ module Citron
     def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil, cache: @cache, header: nil)
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
-      output = Output.new(stops, &emit)
+      # Stop strings end the answer, not the reasoning before it.
+      output = Output.new(thinking ? [] : stops, &emit)
       call_bytes = nil
+      # Calls made inside the reasoning, with their text (no call: a broken
+      # one after them). They count if the reply ends on them, </think> or
+      # not; anything else after one makes it a draft.
+      held = []
+      # The whitespace after a </think> that left calls held.
+      closed = nil
+      release = lambda do |rest = ''.b|
+        text = held.map(&:last).join.b + rest
+        held.clear
+        throw :stop, 'stop' unless text.empty? || output.write(text)
+      end
       calls = 0
       reasoning_tokens = 0
       reason = catch(:stop) do
+        answer = lambda do
+          release.call
+          output.finish
+          field = :content
+          thinking = false
+          output = Output.new(stops, &emit)
+        end
         cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
                         pause: pause, quantum: @quantum, header: header) do |id|
           timings.record_token
-          reasoning_tokens += 1 if thinking
-          if call_bytes && id == @tool_end
+          reasoning_tokens += 1 if thinking && !closed
+          if closed
+            piece = Vocab.piece(@vocab,id).b
+            if id != @tool_start && piece.strip.empty?
+              closed << piece
+              next
+            end
+            # The reply goes on: the held calls were drafts.
+            answer.call
+            throw :stop, 'stop' unless closed.empty? || output.write(closed)
+            closed = nil
+          end
+          if thinking
+            if call_bytes && id == @tool_end
+              body = call_bytes.force_encoding('UTF-8').scrub
+              call_bytes = nil
+              if (call = conversation.parse_call(body))
+                held << [call, "<tool_call>#{body}</tool_call>".b]
+              elsif held.empty?
+                release.call("<tool_call>#{body}</tool_call>".b)
+              else
+                held << [nil, "<tool_call>#{body}</tool_call>".b]
+              end
+              next
+            elsif call_bytes && id != @end_thinking
+              call_bytes << Vocab.piece(@vocab,id)
+              # A mention of the tag, not a call: back into the reasoning.
+              start = call_bytes.lstrip
+              if start.bytesize >= 10 && !start.start_with?('<function=')
+                release.call('<tool_call>'.b + call_bytes)
+                call_bytes = nil
+              end
+              next
+            elsif id == @tool_start && conversation&.callable?
+              call_bytes = +''.b
+              next
+            elsif !held.empty? && id != @end_thinking && (piece = Vocab.piece(@vocab,id)).b.strip.empty?
+              held.last[1] << piece.b
+              next
+            end
+            if id == @end_thinking && !call_bytes && !held.empty?
+              closed = ''.b
+              next
+            end
+            release.call(call_bytes ? '<tool_call>'.b + call_bytes : ''.b)
+            call_bytes = nil
+            if id == @end_thinking
+              answer.call
+            else
+              throw :stop, 'stop' unless output.write(Vocab.piece(@vocab,id))
+            end
+          elsif call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub
             if (call = conversation.parse_call(body))
               yield :tool_calls, [call.merge(index: calls)]
@@ -882,19 +978,26 @@ module Citron
             call_bytes = nil
           elsif call_bytes
             call_bytes << Vocab.piece(@vocab,id)
-          elsif id == @tool_start && !thinking && conversation&.callable?
+          elsif id == @tool_start && conversation&.callable?
             output.finish
             output = Output.new(stops, &emit)
             call_bytes = +''.b
-          elsif thinking && id == @end_thinking
-            output.finish
-            field = :content
-            thinking = false
-            output = Output.new(stops, &emit)
           else
             throw :stop, 'stop' unless output.write(Vocab.piece(@vocab,id))
           end
         end
+        # The reply ended on the calls its reasoning made.
+        if thinking && !held.empty? && timings.predicted_n < limit
+          held.each do |call,text|
+            next output.write(text) unless call
+            yield :tool_calls, [call.merge(index: calls)]
+            calls += 1
+          end
+          held.clear
+          output.write('<tool_call>'.b + call_bytes) if call_bytes
+          call_bytes = nil
+        end
+        release.call unless held.empty?
         throw :stop, 'stop' if call_bytes && !output.write('<tool_call>'.b + call_bytes)
         output.finish
         if timings.predicted_n == limit

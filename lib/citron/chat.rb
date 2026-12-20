@@ -61,7 +61,7 @@ module Citron
       unless @tools.empty?
         header << "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
         header << "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
-        @tools.each { |tool| header << "#{plain(JSON.generate(tool))}\n" }
+        @tools.each { |tool| header << "#{plain(json(tool))}\n" }
         header << "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
         header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
       end
@@ -78,14 +78,14 @@ module Citron
             IMAGE
           end.join
         end
-        content = '' if content.nil? && role == 'assistant' && msg['tool_calls'].is_a?(Array)
+        content = '' if content.nil? && role == 'assistant'
         unless msg['content'].is_a?(Array)
           checked(content)
           content = plain(role == 'assistant' ? content.strip : content)
         end
         if role == 'assistant'
-          content = "<think>#{plain(checked(msg.fetch('reasoning_content','')).strip)}</think>#{content}"
-          calls = msg.fetch('tool_calls', [])
+          content = "<think>#{plain(checked(msg['reasoning_content'] || '').strip)}</think>#{content}"
+          calls = msg['tool_calls'] || []
           raise ArgumentError, 'tool_calls must be an array' unless calls.is_a?(Array)
           calls.each { |call| content << render_call(call) }
         elsif role == 'tool'
@@ -157,16 +157,19 @@ module Citron
       args = {}
       rest = match[2]
       until rest.empty?
-        param = /\A<parameter=([^>\n]+)>\n?(.*?)\n?<\/parameter>\s*/m.match(rest)
+        # A value may itself mention </parameter>: only one that ends the
+        # call or leads to the next parameter closes it.
+        param = /\A<parameter=([^>\n]+)>\n?(.*?)\n?<\/parameter>(?=\s*(?:<parameter=|\z))\s*/m.match(rest)
         return unless param
         key, val = param.captures
         schema = properties[key]
-        if schema.is_a?(Hash) && schema['type'] && schema['type'] != 'string'
-          begin
-            val = JSON.parse(val)
-          rescue JSON::ParserError
-            # Some schemas allow either strings or other JSON values.
-          end
+        types = schema.is_a?(Hash) ? Array(schema['type']) : []
+        if types.include?('string') && (types - %w[string null]).empty?
+          val = nil if val == 'null' && types.include?('null')
+        elsif !types.empty?
+          # Where a string is allowed too, only a listed type replaces it.
+          parsed = typed(val)
+          val = parsed if !types.include?('string') || json_type?(parsed, types)
         end
         args[key] = val
         rest = param.post_match
@@ -175,6 +178,36 @@ module Citron
     end
 
     private
+
+    # val as the JSON value it spells, or val itself when it spells none or
+    # one that cannot be written back (1e999 reads as Infinity).
+    def typed(val)
+      parsed = JSON.parse(val)
+      JSON.generate([[parsed]])
+      parsed
+    rescue JSON::ParserError, JSON::GeneratorError
+      val
+    end
+
+    def json_type?(value, types)
+      names = case value
+              when Integer then %w[integer number]
+              when Float then %w[number]
+              when true, false then %w[boolean]
+              when Array then %w[array]
+              when Hash then %w[object]
+              when nil then %w[null]
+              else %w[string]
+              end
+      !(names & types).empty?
+    end
+
+    # JSON of a part of the request.
+    def json(value)
+      JSON.generate(value)
+    rescue JSON::GeneratorError, JSON::NestingError
+      raise ArgumentError, 'the request holds invalid text or a number out of range'
+    end
 
     def identifier?(s) = s.is_a?(String) && !s.empty? && !s.match?(/[<>\r\n]/)
 
@@ -202,12 +235,13 @@ module Citron
       f = call['function'] if call.is_a?(Hash) && call['type'] == 'function'
       raise ArgumentError, 'invalid assistant tool call' unless f.is_a?(Hash) && identifier?(f['name'])
       args = f['arguments']
+      args = {} if args.nil? || (args.is_a?(String) && args.strip.empty?)
       args = JSON.parse(args) if args.is_a?(String)
       raise ArgumentError, 'function arguments must be a JSON object' unless args.is_a?(Hash)
       result = "<tool_call>\n<function=#{plain(f['name'])}>\n"
       args.each do |key,value|
         raise ArgumentError, 'invalid parameter name' unless identifier?(key)
-        result << "<parameter=#{plain(key)}>\n#{plain(checked(value.is_a?(String) ? value : JSON.generate(value)))}\n</parameter>\n"
+        result << "<parameter=#{plain(key)}>\n#{plain(checked(value.is_a?(String) ? value : json(value)))}\n</parameter>\n"
       end
       result + "</function>\n</tool_call>"
     end

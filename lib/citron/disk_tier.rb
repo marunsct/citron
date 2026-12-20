@@ -14,7 +14,8 @@ module Citron
   # only used by a server with the same fingerprint (the model and drafter
   # files and the cache format), and for the same layout (PromptCache#layout).
   class DiskTier
-    FORMAT = 2
+    # 3: entries saved before could hold another request's rows (pins).
+    FORMAT = 3
 
     # Large strings (KV rows, recurrent states) are written as they are
     # after a Marshal header that holds the rest, so that saving a
@@ -86,8 +87,10 @@ module Citron
       meta.checkpoints = meta.checkpoints.to_h { |n| [n, nil] }
       @lock.synchronize do
         if kind == 'parked' && entry.key
-          @index.values.select { |m| m.kind == kind && m.key == entry.key && SessionStore.same_branch?(m.tokens, meta.tokens) }
-                .each { |m| remove(m) }
+          # A shutdown saves the newest first: never drop a longer history.
+          @index.values.select do |m|
+            m.kind == kind && m.key == entry.key && m.tokens.size <= meta.tokens.size && SessionStore.same_branch?(m.tokens, meta.tokens)
+          end.each { |m| remove(m) }
         end
         if kind == 'pin'
           @index.values.select { |m| m.kind == 'pin' && m.tokens == meta.tokens }.each { |m| remove(m) }

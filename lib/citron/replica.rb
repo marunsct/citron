@@ -21,8 +21,9 @@ module Citron
     def label = @gpu_index ? "GPU #{@gpu_index}" : 'GPU'
 
     # Run a request on this replica's GPU thread (see SlotScheduler#run).
-    def run(sampling, ids, work, &deliver)
-      @slot_scheduler.run(@cache.configuration(sampling, ids), work, prepare: -> { @cache.prepare(sampling, ids) }, &deliver)
+    def run(sampling, ids, work, cancelled: nil, &deliver)
+      @slot_scheduler.run(@cache.configuration(sampling, ids), work, prepare: -> { @cache.prepare(sampling, ids) },
+                          cancelled: cancelled, &deliver)
     end
 
     # Load the weights and record the graphs now, on the GPU thread, rather
