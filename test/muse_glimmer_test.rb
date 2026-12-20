@@ -11,7 +11,7 @@ class MuseGlimmerTest < Minitest::Test
   # A small GGUF v3 file in the muse-glimmer layout. Every Q8_0 row is filled
   # with a byte pattern that names its tensor and row, so reordered reads can
   # be traced back to their source.
-  def write_model(path, overrides = {}, pattern: [1, 1, 1, 0], gate_type: 'Q8_0')
+  def write_model(path, overrides = {}, pattern: [1, 1, 1, 0], gate_type: nil, matrix_type: 'Q8_0')
     meta = {
       'general.architecture' => [8, 'muse-glimmer'], 'general.alignment' => [4, 32],
       'muse-glimmer.block_count' => [4, LAYERS], 'muse-glimmer.context_length' => [4, 1_048_576],
@@ -23,14 +23,15 @@ class MuseGlimmerTest < Minitest::Test
       'muse-glimmer.final_logit_softcapping' => [6, 20.0],
       'muse-glimmer.attention.sliding_window_pattern' => [9, pattern]
     }.merge(overrides)
+    gate_type ||= matrix_type
     tensors = [['token_embd.weight', [WIDTH, VOCAB], 'Q8_0'], ['output_norm.weight', [WIDTH], 'F32'],
                ['output.weight', [WIDTH, VOCAB], 'Q8_0']]
     LAYERS.times do |l|
       b = "blk.#{l}."
-      tensors.concat([["#{b}attn_q.weight", [WIDTH, HEADS*HEAD_DIM], 'Q8_0'], ["#{b}attn_k.weight", [WIDTH, KV_HEADS*HEAD_DIM], 'Q8_0'],
-                      ["#{b}attn_v.weight", [WIDTH, KV_HEADS*HEAD_DIM], 'Q8_0'], ["#{b}attn_gate.weight", [WIDTH, HEADS*HEAD_DIM], gate_type],
-                      ["#{b}attn_output.weight", [HEADS*HEAD_DIM, WIDTH], 'Q8_0'], ["#{b}ffn_gate.weight", [WIDTH, FFN], 'Q8_0'],
-                      ["#{b}ffn_up.weight", [WIDTH, FFN], 'Q8_0'], ["#{b}ffn_down.weight", [FFN, WIDTH], 'Q8_0']])
+      tensors.concat([["#{b}attn_q.weight", [WIDTH, HEADS*HEAD_DIM], matrix_type], ["#{b}attn_k.weight", [WIDTH, KV_HEADS*HEAD_DIM], matrix_type],
+                      ["#{b}attn_v.weight", [WIDTH, KV_HEADS*HEAD_DIM], matrix_type], ["#{b}attn_gate.weight", [WIDTH, HEADS*HEAD_DIM], gate_type],
+                      ["#{b}attn_output.weight", [HEADS*HEAD_DIM, WIDTH], matrix_type], ["#{b}ffn_gate.weight", [WIDTH, FFN], matrix_type],
+                      ["#{b}ffn_up.weight", [WIDTH, FFN], matrix_type], ["#{b}ffn_down.weight", [FFN, WIDTH], matrix_type]])
       %w[attn_norm post_attention_norm ffn_norm post_ffw_norm].each { |n| tensors << ["#{b}#{n}.weight", [WIDTH], 'F32'] }
       %w[attn_q_norm attn_k_norm].each { |n| tensors << ["#{b}#{n}.weight", [HEAD_DIM], 'F32'] }
     end
@@ -211,6 +212,30 @@ class MuseGlimmerTest < Minitest::Test
       shaders = graph.instance_variable_get(:@prompt_kernels).keys.map(&:first).uniq
       assert_equal %w[attention_window_prompt decode_muse_prompt prepare_prompt tile_prompt], shaders.sort
       assert_raises(ArgumentError) { Citron::MuseGlimmer::Decoder.new(model, spec, [0], 64, batch: 64) }
+      assert_raises(ArgumentError) { Citron::MuseGlimmer::Decoder.new(model, spec, [0], 64, batch: 96) }
+    end
+  end
+
+  # From 128 rows, Q4_K projections run on the cooperative-matrix kernel,
+  # the fused SwiGLU as two matrix dispatches and one silu-product op.
+  def test_matrix_prefill_splits_the_swiglu_projection
+    with_model(matrix_type: 'Q4_K') do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
+      graph = Citron::MuseGlimmer.graphs(model, spec, 4096, batch: 128).first
+      names = graph.instance_variable_get(:@prompt_kernels).invert
+      counts = graph.instance_variable_get(:@prompt_dispatches).map { |kernel, *| names.fetch(kernel, [kernel]).first }.tally
+      # Per layer: Q/gate, K, V, output, FFN gate, FFN up, FFN down.
+      assert_equal 7 * LAYERS, counts['qwen4_backbone_wmma']
+      refute counts.key?('tile_prompt')
+    end
+  end
+
+  def test_sliding_layers_dispatch_only_their_window_tiles
+    with_model do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
+      dispatches = Citron::MuseGlimmer.graphs(model, spec, 4096).first.instance_variable_get(:@dispatches)
+      tiles = dispatches.select { |kernel, _, _| kernel == 1 }.map { |_, _, args| args[8] }
+      assert_equal [WINDOW/16 + 1]*3 + [4096/16], tiles
     end
   end
 

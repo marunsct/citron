@@ -51,7 +51,7 @@ bin/citron-muse-logits $model tokens.bin > actual.f32
 diagnostics/compare-logits 202048 expected.f32 actual.f32
 ```
 
-`bin/citron-muse-logits --generate 200 $model < prompt.txt` prints greedy tokens. Add `--batch 32` to run the prompt 32 tokens at a time; with `--logits-from P` the logits mode prefills positions before P that way and writes logits from P on.
+`bin/citron-muse-logits --generate 200 $model < prompt.txt` prints greedy tokens. Add `--batch 512` (or 1 to 32, 128, 256) to run the prompt that many tokens at a time; from 128 the projections use the cooperative-matrix kernels, and the last partial batch runs one token per step; with `--logits-from P` the logits mode prefills positions before P that way and writes logits from P on.
 
 ## Using Citron
 

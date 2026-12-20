@@ -31,7 +31,7 @@ parser = OptionParser.new do |opts|
   opts.on('--context N', Integer, 'Context size (default: the token count)') { |n| context = n }
   opts.on('--tokenize', 'Write the prompt read from stdin as int32 tokens') { mode = :tokenize }
   opts.on('--generate N', Integer, 'Print N greedy tokens after the prompt read from stdin') { |n| mode, generate = :generate, n }
-  opts.on('--batch B', Integer, 'Prompt tokens per prefill step, 1 through 32 (default 1)') { |n| batch = n }
+  opts.on('--batch B', Integer, 'Prompt tokens per prefill step: 1 through 32, 128, 256 or 512 (default 1)') { |n| batch = n }
   opts.on('--logits-from P', Integer, 'Prefill positions before P; write logits from P on') { |n| logits_from = n }
 end
 parser.parse!

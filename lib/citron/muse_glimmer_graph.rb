@@ -20,7 +20,7 @@ module Citron
       # tokens per step (Graph#build_prompt_schedule); decode still runs one.
       def initialize(model, spec, layers, capacity, logits: false, greedy: false, batch: 1)
         raise ArgumentError, "context size must be between 1 and #{spec.context}" unless capacity.between?(1, spec.context)
-        raise ArgumentError, 'Muse prefill batches are 1 through 32' unless batch.between?(1, 32)
+        raise ArgumentError, "Muse prefill batches are 1 through 32 or #{MATRIX_BATCHES.join(', ')}" unless batch.between?(1, 32) || MATRIX_BATCHES.include?(batch)
         @spec = spec
         @post_eps = bits(POST_NORM_EPS)
         super(model, layers, capacity, logits: logits, greedy: greedy, batch: batch)
@@ -35,7 +35,42 @@ module Citron
       def decode_shader = 'decode_muse'
       def attention_shader = 'attention_window'
       def tile_formats = Qwen4::TILES
-      def variant_loader(shader) = shader == 'tile_matvec' ? :add_wave32_variant : super
+      def variant_loader(shader) = %w[tile_matvec qwen4_backbone_wmma].include?(shader) ? :add_wave32_variant : super
+
+      def matrix_projection?(formats, args)
+        (@batch % 128).zero? && formats.all? { |f| f.zero? || MATRIX_FORMATS.include?(f) } &&
+          (args[3] % 64).zero? && (args[9] % 128).zero?
+      end
+
+      # A matrix dispatch over all prompt rows: tiles of 128 output rows by
+      # 128 tokens.
+      def matrix_dispatch(format, args)
+        @prompt_dispatches << [prompt_kernel('qwen4_backbone_wmma', [format, 0]), args.pack('L16'), args[9]/128, @batch/128]
+      end
+
+      def schedule_projection(kernel, groups, args)
+        first, second = @variants.key(kernel)
+        return super unless !groups.is_a?(Array) && matrix_projection?([first, second], args)
+        return matrix_dispatch(first, args) if second.zero?
+        # The fused SwiGLU projection: gate and up separately, then
+        # silu(gate) * up (decode op 3) over every row at once.
+        raise 'a fused projection with a residual needs its own op' unless args[6].zero?
+        rows = args[9]
+        @swiglu ||= [reserve(@batch*rows), reserve(@batch*rows)]
+        raise 'SwiGLU scratch is sized for one FFN width' unless @swiglu_rows.nil? || @swiglu_rows == rows
+        @swiglu_rows = rows
+        gate, up = @swiglu
+        matrix_dispatch(first, args.dup.tap { |a| a[2], a[5], a[6] = gate, 0, 0 })
+        matrix_dispatch(second, args.dup.tap { |a| a[2], a[4], a[5], a[6] = up, args[5], 0, 0 })
+        size = @batch * rows
+        @strides[gate] = @strides[up] = size
+        prompt_op(0, (size + 63) / 64, [3, gate, up, args[2], size] + [0]*11, 0, 1)
+      end
+
+      # From 128 prompt rows, projections run on the cooperative-matrix
+      # kernel that Qwen4's backbone uses (qwen4_backbone_wmma).
+      MATRIX_BATCHES = [128, 256, 512].freeze
+      MATRIX_FORMATS = Qwen4::BACKBONE_MATRIX_FORMATS
 
       PROMPT_SHADERS = { 0 => 'decode_muse_prompt', 1 => 'attention_window_prompt' }.freeze
       def prompt_shader(kernel) = PROMPT_SHADERS.fetch(kernel) { super }
@@ -44,6 +79,7 @@ module Citron
       MUSE_TOKEN_ARGS = { 4 => [1,2,3], 10 => [1,3] }.freeze
       def token_fields(op) = MUSE_TOKEN_ARGS.fetch(op) { super }
       def prepare_prompt_workspace; end
+      def relocate_extra_inputs(_resolve); end
 
       def weight_row_bytes(t, expand)
         raise "unsupported weight format #{t.type} in #{t.name}" if expand
@@ -92,7 +128,9 @@ module Citron
         blocks = kvheads * dim / 32
         kc, vc = [key, v].map { |vec| write_attention_cache(vec, blocks, dim) }
         window = @spec.sliding?(@layer) ? @spec.window : 0
+        # A sliding layer's tiles start at its window (attention_window.spv).
         tiles = (@capacity + 15) / 16
+        tiles = [tiles, window / 16 + 1].min if window.positive?
         # As in Graph#attention: prompt rows reuse the partials in groups.
         stride = heads * tiles * (dim + 2)
         slots = (32 * 1024**2 / (stride * 4)).clamp(1, @batch)
