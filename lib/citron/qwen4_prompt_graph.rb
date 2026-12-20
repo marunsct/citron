@@ -330,7 +330,7 @@ module Citron
       end
       @dispatches.each { |op| bind.call(op,op[2]) }
       schedules = [@prompt_dispatches,*(@tails || {}).values.map(&:last),*(@verify || {}).values.map(&:last),
-                   *(@batch_rows || {}).values.map(&:last)]
+                   *(@batch_rows || {}).values.map(&:last),*(@segment_rows || {}).values.map(&:last)]
       schedules.compact.each do |schedule|
         schedule.each { |op| bind.call(op,op[1].unpack('L16')) }
       end
