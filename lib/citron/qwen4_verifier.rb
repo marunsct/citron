@@ -488,6 +488,8 @@ module Citron
 
     def rewind(position, snapshot)
       raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
+      # A deferred segment commit also keeps other regions' tokens.
+      flush_deferred if @deferred_restore == Qwen4VerifierGraph::SEGMENT_COMMIT
       states, history = snapshot
       if states
         reader = states.each
@@ -643,7 +645,9 @@ module Citron
       raise ArgumentError, 'segments need distinct regions' unless regions.uniq.size == regions.size
       raise ArgumentError, 'invalid region' unless regions.all? { |r| r.between?(0,slots-1) }
       raise ArgumentError, 'batch speculation takes token ids, not image tokens' if blocks.flatten.any?(&:negative?)
-      flush_deferred
+      # A deferred segment commit of the same segments runs with this pass:
+      # it reads only its own segment table, which nothing below rewrites.
+      flush_deferred unless @deferred_restore == Qwen4VerifierGraph::SEGMENT_COMMIT && @segment_regions == [layout,regions]
       @slot_contexts ||= Array.new(slots) { empty_context }
       contexts = regions.map { |r| r.zero? ? live_context : @slot_contexts[r] }
       raise RangeError, 'verification exceeds context' if contexts.any? { |c| c.position+width > @capacity }
@@ -687,7 +691,8 @@ module Citron
     end
 
     # Keep counts[s] (at least one) of each segment's verified inputs.
-    def commit_segments(counts)
+    # defer: run the commit with the next target pass, as #commit does.
+    def commit_segments(counts, defer: false)
       raise 'no pending segments' unless @pending_segments
       regions, contexts, blocks = @pending_segments
       width = blocks.first.size
@@ -695,7 +700,11 @@ module Citron
       raise RangeError, 'invalid accepted prefix' unless counts.all? { |n| n.between?(1,width) }
       table = regions.each_with_index.map { |r,s| [r,s*width,counts[s]] }
       @active[0...-1].each { |g,_,arena| g.write_segment_commit(arena,table) }
-      run(Qwen4VerifierGraph::SEGMENT_COMMIT,false)
+      if defer
+        @deferred_restore = Qwen4VerifierGraph::SEGMENT_COMMIT
+      else
+        run(Qwen4VerifierGraph::SEGMENT_COMMIT,false)
+      end
       contexts.each_with_index do |c,s|
         kept = blocks[s].first(counts[s])
         c.position += kept.size

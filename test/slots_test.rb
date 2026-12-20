@@ -452,19 +452,33 @@ class SlotsTest < Minitest::Test
         ids.each_index.map { |i| row(tokens + ids.first(i+1)) }
       end
     end
-    def commit_segments(counts)
+    def commit_segments(counts, defer: false)
       @pending_segments.zip(counts) { |(region,ids,_),n| @regions[region][0].concat(ids.first(n)) }
       @pending_segments = nil
     end
   end
 
   class SegmentDrafter < Drafter
-    attr_reader :segment_rows
-    def inject_segment(region, pos, count, source_row)
+    attr_reader :segment_rows, :forecasts
+    # Each segment's "lattice" names what it was drafted from.
+    def lattice_segments(segments, rows)
+      flush_injection
+      raise 'segments need distinct regions' unless segments.map(&:first).uniq.size == segments.size
+      raise 'segments overflow the forecast' if segments.size*rows > 8
+      (@forecasts ||= []) << [segments.size,rows]
+      segments.map do |region,pos,anchor|
+        raise "region #{region} drafts at #{pos} with features to #{@next[region]}" unless @next[region] == pos
+        [region,pos,anchor]
+      end
+    end
+    def inject_segments(segments)
       raise 'unconsumed draft features' if @pending
-      (@segment_rows ||= []) << source_row
-      raise "region #{region} expects #{@next[region]}, got #{pos}" unless @next[region].nil? || @next[region] == pos
-      @next[region] = pos+count
+      raise 'too many feature rows' if segments.sum { |_,_,count,_| count } > 8
+      segments.each do |region,pos,count,source_row|
+        (@segment_rows ||= []) << source_row
+        raise "region #{region} expects #{@next[region]}, got #{pos}" unless @next[region].nil? || @next[region] == pos
+        @next[region] = pos+count
+      end
     end
   end
 
@@ -480,9 +494,10 @@ class SlotsTest < Minitest::Test
     limits = [9,17,30]
     calls = []
     # The drafter guesses the sequence's next tokens, all but the last right,
-    # from the live region, whose features must be current.
-    propose = lambda do |handle,pos,anchor,width,_,_,_,_,history: nil|
-      region = (0...slots).find { |r| target.slot_position(r) == pos && handle.next[0] == pos } or raise 'drafting a region that is not live'
+    # from the forecast of its own region, whose features must be current.
+    propose = lambda do |raw,anchor,width,_,_,_,_,history: nil|
+      region,pos,drafted = raw
+      raise 'lattice of another anchor' unless drafted == anchor && target.slot_position(region) == pos
       sequence = target.slot_tokens(region) + [anchor]
       guesses = Array.new(width-1) { sequence << BatchTarget.next_token(sequence); sequence.last }
       guesses[-1] += 1000
@@ -491,7 +506,7 @@ class SlotsTest < Minitest::Test
     outputs = Citron::Qwen4Verifier.stub(:open, open) do
       Citron::DraftGraph.stub(:new, ->(*, slots:, **) { drafter }) do
         Citron::DFlash2.stub(:decode, fake_speculation(calls)) do
-          Citron::DFlash2.stub(:propose, propose) do
+          Citron::DFlash2.stub(:propose_lattice, propose) do
             Citron::Vocab.stub(:eog?, ->(_,_) { false }) do
               prompts.each_with_index.map do |ids,i|
                 Thread.new do
@@ -515,6 +530,7 @@ class SlotsTest < Minitest::Test
     target.segments.each do |segments|
       assert_includes target.segment_layouts, [segments.size, segments.first.last]
     end
+    assert_equal target.segments.map { |segments| [segments.size, segments.first.last] }, drafter.forecasts
     # Every drafter ring holds features up to its sequence's position.
     assert_equal target.region_sizes, drafter.next
     refute cache.pending?

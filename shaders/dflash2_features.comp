@@ -13,7 +13,9 @@ void main() {
     if (row>=w[p.params+1]) return;
     uint tap=gl_WorkGroupID.z;
     uint col=gl_GlobalInvocationID.x;
-    uint src=p.tap[tap]+(w[p.params+3]+row)*2048+col;
+    // Word 5 = 2: each row names its own source row (word 24+row).
+    uint source=w[p.params+5]==2u ? w[p.params+24+row] : w[p.params+3]+row;
+    uint src=p.tap[tap]+source*2048+col;
     uint value;
     switch(tap) {
         case 0: value=a[src]; break;

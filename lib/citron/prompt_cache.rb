@@ -652,20 +652,15 @@ module Citron
 
     def speculate_blocks(rows, width)
       regions = rows.map { |row| @region[row.slot] }
+      positions = regions.map { |region| @target.slot_position(region) }
       proposals = Profile.time("speculate #{rows.size}x#{width}/draft") do
-        rows.zip(regions).map do |row,region|
-          # The drafter forecasts the live region: bring the slot there.
-          @drafter.swap_slot(region)
-          begin
-            pos = @target.slot_position(region)
-            history = @target.slot_penalty_history(region) if row.sampling.penalties?
-            DFlash2.propose(@drafter,pos,row.anchor,width,row.sampling,row.draft_rng,0.0,nil,history:history)
-          ensure
-            @drafter.swap_slot(region)
-          end
+        # One forecast drafts every request's block, each from its own ring.
+        lattices = @drafter.lattice_segments(rows.zip(regions,positions).map { |row,region,pos| [region,pos,row.anchor] },width)
+        rows.zip(regions,lattices).map do |row,region,raw|
+          history = @target.slot_penalty_history(region) if row.sampling.penalties?
+          DFlash2.propose_lattice(raw,row.anchor,width,row.sampling,row.draft_rng,0.0,nil,history:history)
         end
       end
-      positions = regions.map { |region| @target.slot_position(region) }
       blocks = rows.zip(proposals).map do |row,props|
         block = [row.anchor] + props.map(&:first)
         # Short blocks repeat their last input; only real proposals count.
@@ -678,9 +673,10 @@ module Citron
         DFlash2.accept(props,out.first(1+props.size),row.sampling,row.rng)
       end
       counts = decided.map { |good,_,_| 1+good }
-      Profile.time("speculate #{rows.size}x#{width}/commit") { @target.commit_segments(counts) }
+      # The commit runs with the next target pass.
+      Profile.time("speculate #{rows.size}x#{width}/commit") { @target.commit_segments(counts,defer:true) }
       Profile.time("speculate #{rows.size}x#{width}/draft features") do
-        regions.each_with_index { |region,s| @drafter.inject_segment(region,positions[s],counts[s],s*width) }
+        @drafter.inject_segments(regions.each_with_index.map { |region,s| [region,positions[s],counts[s],s*width] })
       end
       rows.zip(proposals,decided).each do |row,props,(good,next_id,sampling)|
         row.result = [props.first(good).map(&:first) + [next_id], sampling, props.size, good]
