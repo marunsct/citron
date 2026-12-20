@@ -176,7 +176,7 @@ module Citron
                    cache_limit: nil,
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
                    queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2, draft_batch_adapt: false,
-                   cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
+                   batch_speculate: false, cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
                    cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true,
                    share_prefixes: true, stable_prefill: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS, **sampling_options)
       # A directory, or a RequestLog that Server.listen made.
@@ -223,8 +223,8 @@ module Citron
         # --cache-sessions counts per GPU: the store is shared.
         cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:cache_sessions*gpus.size,
                                 store:@store,images:@images,slots:parallel,batched:batch_decode,draft_batch_min:draft_batch_min,
-                                draft_batch_adapt:draft_batch_adapt,sync:cache_sync,pins:pin_prefixes,share:share_prefixes,
-                                stable:(PromptCache::FINE_SPACING if stable_prefill))
+                                draft_batch_adapt:draft_batch_adapt,batch_speculate:batch_speculate,sync:cache_sync,
+                                pins:pin_prefixes,share:share_prefixes,stable:(PromptCache::FINE_SPACING if stable_prefill))
         idle = -> { cache.sync_step } if cache_sync
         # One GPU loads lazily on its first request, as before.
         Replica.new(i, cache, SlotScheduler.new(parallel, quantum: quantum, name: multi ? "citron-gpu#{gpu}" : 'citron-gpu', idle: idle),

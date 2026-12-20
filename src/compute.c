@@ -5,7 +5,7 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 38  /* modes 2..39: wide prompt tails, batched decode widths 2-8 (31-37), cached short tails 8 and 4 (38-39) */
+#define EXTRA_COMMANDS 42  /* modes 2..43: wide prompt tails, batched decode widths 2-8 (31-37), cached short tails 8 and 4 (38-39), batch speculation layouts (40-42) and their commit (43) */
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 

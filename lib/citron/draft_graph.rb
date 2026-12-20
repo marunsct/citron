@@ -194,6 +194,28 @@ module Citron
       load_live
     end
 
+    # Feed count rows of one batch speculation pass (Qwen4Verifier#
+    # verify_segments) to the drafter of the sequence in region: the target
+    # feature rows from source_row on, at positions pos... Runs at once,
+    # before the next target pass overwrites the feature taps.
+    def inject_segment(region, pos, count, source_row)
+      raise 'unconsumed draft features' if @pending_injection
+      raise ArgumentError, 'invalid feature rows' unless count.between?(1,8) && source_row >= 0
+      raise ArgumentError, "invalid region #{region}" unless region.between?(0,@slots-1)
+      raise 'batched draft injection needs resident feature taps' unless @buffers
+      store_live
+      _,next_pos = @regions[region]
+      raise 'nonconsecutive draft features' if next_pos && pos != next_pos
+      positions = (pos...pos+count).to_a.fill(0,count...8)
+      rings = [region*RING_WORDS]*count + [0]*(8-count)
+      @host[@inject_params*4,INJECT_WORDS*4] = ([0,count,0,source_row,0,1,0,0] + positions + rings).pack('L*')
+      Compute.check(Compute.run_chain(@chain,1,2))
+      state = @regions[region]
+      state[0] ||= pos
+      state[1] = pos+count
+      load_live
+    end
+
     # Exchange the live sequence's ring (region 0) with region other's, in VRAM.
     def swap_slot(other)
       return if other.zero?

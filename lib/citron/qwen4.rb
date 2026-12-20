@@ -261,7 +261,7 @@ module Citron
     def attention_shader = @sparse ? 'qwen4_attention' : super
 
     def prompt_shader(kernel)
-      return @batching ? 'decode_qwen4_prompt_rows' : 'decode_qwen4_prompt' if kernel.zero?
+      return @batching || @segments ? 'decode_qwen4_prompt_rows' : 'decode_qwen4_prompt' if kernel.zero?
       return 'qwen4_attention_prompt' if kernel == 1 && @sparse
       super
     end
@@ -534,7 +534,7 @@ module Citron
         row_unit(tile_op, merge_op) do |stride, rows|
           raise 'unsupported verification attention layout' if rows > 1 && (@partial_slots.fetch(partial) < rows || @strides.fetch(last) != 1)
           kernel, grid, params, merged = sparse_tiles_dispatch(tile_op[2], merge_op[2], [q,partial,selected].map(&stride))
-          if @batching && rows > 1
+          if (@batching || @segments) && rows > 1
             k, v = tile_op[2][1,2]
             raise 'batch rows need equal K and V slot strides' unless slot_stride(k) == slot_stride(v)
             kernel = prompt_kernel('qwen4_sparse_tiles_rows')
@@ -804,6 +804,8 @@ module Citron
       row_unit(key_op, key_op) do |stride, rows|
         args = key_op[2].dup
         args[0], args[9], args[13] = 45, stride.(k), prefix_state(ring) if rows > 1 && !@batching
+        # Batch speculation: each segment of @segments rows is one sequence.
+        args[11] = @segments if rows > 1 && @segments
         [[0, 1, args]]
       end
       slots = [64,@batch].min
@@ -830,7 +832,7 @@ module Citron
       row_unit(score_op, @dispatches.last) do |_stride, rows|
         # Not `slots`: that would assign this method's variable above, which
         # every later call of this block (decode, tails, verification) sees.
-        table = [slot_table, slot_stride(pooled)] if @batching && rows > 1
+        table = [slot_table, slot_stride(pooled)] if (@batching || @segments) && rows > 1
         select_dispatches(score_op[2], cutoff_op[2], scratch, tiles256, score_stride, table)
       end
       [selected,last,budget+pool-1]
@@ -953,6 +955,8 @@ module Citron
 
     # Verification rows (one sequence) and batch rows (one sequence each,
     # see Qwen4PromptGraph#build_batch_schedules) share the 2-8 row kernels.
+    # Segment rows (batch speculation) are verification rows of several
+    # sequences: @saving_prefix with @segments rows per sequence.
     def row_schedule? = @saving_prefix || @batching
 
     # Batch rows: one slot region per row, written by the host.
@@ -1050,6 +1054,18 @@ module Citron
             params[8], params[9] = slot_table, slot_stride(delta_state)
             params[13], params[14], params[15] = stride.(conv), stride.(beta_alpha), stride.(core)
             [[0, conv_op[1], conv_op[2]], [prompt_kernel('qwen4_delta_scalar_rows'), delta_op[1]/16, params]]
+          elsif @segments
+            # Batch speculation: one workgroup row per segment of @segments
+            # rows, each segment on its own slot's history and state (see
+            # qwen4_delta_input.comp; alpha's field carries the slot table).
+            raise 'alpha must follow beta by vh words' unless alpha == beta_alpha+vh
+            conv_saved = prefix_state(history)
+            segments = rows/@segments
+            input = [qkvz,filter,history,inputs,conv_saved,@segments,slot_table,beta_alpha,dt_bias,ssm_a,coefficients,
+                     kh,vh,eps,stride.(qkvz),stride.(conv_saved)]
+            update = [inputs,coefficients,delta_state,core,kh,vh,@segments,@position,slot_table,slot_stride(delta_state)]
+            [[prompt_kernel('qwen4_delta_input_segments'),kh+vh*width/256,input,segments],
+             [prompt_kernel('qwen4_verify_delta_segments'),delta_op[1]/2,update,segments]]
           else
             conv_saved = prefix_state(history)
             input = [qkvz,filter,history,inputs,conv_saved,rows,alpha,beta_alpha,dt_bias,ssm_a,coefficients,
@@ -1257,6 +1273,17 @@ module Citron
       [packed,rows]
     end
     private :ple_rows
+
+    # The PLE history after ids follow history; the embedding's own history
+    # is left as it was.
+    def history_after(history, ids)
+      own = checkpoint
+      restore(history.dup)
+      ids.each { |id| advance_history(id) }
+      checkpoint
+    ensure
+      restore(own)
+    end
 
     def advance_history(id)
       id = Images::TOKEN if id.negative?

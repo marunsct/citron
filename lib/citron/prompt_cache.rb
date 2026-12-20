@@ -87,9 +87,12 @@ module Citron
     # with them the output's rounding, do not depend on what was cached.
     # Tokens past the last grid point, earlier replies among them, are
     # computed again.
+    # batch_speculate: with a drafter, while 2 to 4 requests decode in
+    # batched steps, each drafts a block and one pass verifies all blocks
+    # (Qwen4Verifier#verify_segments) instead of stepping one token each.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil, sync: false,
-                   draft_batch_adapt: false, pins: 0, share: true, stable: nil)
+                   draft_batch_adapt: false, batch_speculate: false, pins: 0, share: true, stable: nil)
       # The drafter's features only reach back FINE_SPACING rows of a dispatch.
       raise ArgumentError, "stable grid must divide #{FINE_SPACING}" unless !stable || (stable.positive? && (FINE_SPACING % stable).zero?)
       @grid = stable
@@ -99,6 +102,7 @@ module Citron
       @slots = slots
       @draft_batch_min = draft_batch_min
       @draft_batch_adapt = draft_batch_adapt
+      @batch_speculate = batch_speculate
       @batched = batched && slots > 1 && !ENV.key?('CITRON_SPLIT_FFN')
       @pending = []
       @state_pool = []
@@ -532,11 +536,16 @@ module Citron
     # a row left alone steps its slot by itself. Called by the scheduler on
     # the GPU thread, outside every request, before it resumes them.
     def call
-      rows, @pending = @pending, []
-      stale, rows = rows.partition { |row| !row.graphs.equal?(@lifetime) }
+      all, @pending = @pending, []
+      stale, rows = all.partition { |row| !row.graphs.equal?(@lifetime) }
       stale.each { |row| row.error = Stale.new('GPU state was reset by another request') }
+      speculating, rows = rows.partition { |row| row.is_a?(SpecRow) }
+      # Blocks no segment layout takes decode one token in the batched steps.
+      fallback = speculate_together(speculating).map do |row|
+        [row, Row.new(row.slot, row.anchor, row.sampling, row.graphs)].tap { |_,plain| rows << plain }
+      end
       widths = @target ? @target.batch_widths : []
-      if @drafter && rows.size == @decoding.count(true) && widths.include?(rows.size)
+      if @drafter && speculating.empty? && rows.size == @decoding.count(true) && widths.include?(rows.size)
         measure_batch(rows.size)
       else
         @last_batch = nil
@@ -563,11 +572,14 @@ module Citron
           end
         end
       end
+      fallback.each do |row,plain|
+        row.result = [[Profile.time('step resumes/sample') { row.sampling.sample(plain.result,row.rng) }], row.sampling, 0, 0]
+      end
     rescue StandardError => e
       # A failed dispatch may already have changed part of the device state.
       release_graph
-      rows.each { |row| row.error ||= e unless row.result }
-      rows.each { |row| row.error = Stale.new('GPU state was reset by another request') if row.result }
+      all.each { |row| row.error ||= e unless row.result }
+      all.each { |row| row.error = Stale.new('GPU state was reset by another request') if row.result }
     end
 
     # True while a decode step waits for #call.
@@ -581,6 +593,99 @@ module Citron
     private
 
     Row = Struct.new(:slot, :token, :sampling, :graphs, :result, :error)
+    # A batch speculation round of one request (#speculative_step): its
+    # block's width, and the result [tokens, sampling, proposed, accepted],
+    # the accepted draft tokens followed by the target's correction or bonus.
+    SpecRow = Struct.new(:slot, :anchor, :sampling, :rng, :draft_rng, :width, :graphs, :result, :error)
+
+    # The block width of a batch speculation round for this slot, or nil
+    # when its decoding requests do not fill a segment layout.
+    def speculation_width(slot)
+      return unless @batch_speculate && @drafter
+      layouts = @target.segment_layouts
+      if layouts.empty?
+        warn 'citron: --batch-speculate has no segment schedules on this graph; decoding one token per batched step' unless @speculation_warned
+        @speculation_warned = true
+        return
+      end
+      n = @decoding.count(true)
+      _, width = layouts.find { |count,_| count == n }
+      width if width && @target.slot_position(@region[slot]) + width <= @capacity
+    end
+
+    # Queue one round and wait at a pause for #call; sampling is already
+    # past the anchor, as for #batched_step.
+    def speculative_step(slot, anchor, sampling, rng, draft_rng, width, graphs, pause)
+      row = SpecRow.new(slot, anchor, sampling, rng, draft_rng, width, graphs)
+      @pending << row
+      begin
+        pause.call(self)
+      ensure
+        @pending.delete(row)
+      end
+      raise row.error if row.error
+      row.result or raise Stale, 'speculation round did not run'
+    end
+
+    # Run the rounds of #speculative_step in segment layouts of equal
+    # width; returns the rows no layout takes.
+    def speculate_together(rows)
+      layouts = rows.empty? ? [] : @target.segment_layouts
+      rows.group_by(&:width).flat_map do |width,group|
+        counts = layouts.filter_map { |count,w| count if w == width }.sort.reverse
+        left = group
+        counts.each do |count|
+          left.each_slice(count).select { |chunk| chunk.size == count }.each { |chunk| speculate_round(chunk,width) }
+          left = left.size % count == 0 ? [] : left.last(left.size % count)
+        end
+        left
+      end
+    end
+
+    # One verification pass for the drafted blocks of several requests:
+    # each slot's drafter proposes width-1 tokens after its anchor, the
+    # target verifies every block in one pass, and each request keeps its
+    # accepted prefix as DFlash2.decode would.
+    def speculate_round(rows, width)
+      Profile.time("speculate #{rows.size}x#{width}") { speculate_blocks(rows,width) }
+    end
+
+    def speculate_blocks(rows, width)
+      regions = rows.map { |row| @region[row.slot] }
+      proposals = Profile.time("speculate #{rows.size}x#{width}/draft") do
+        rows.zip(regions).map do |row,region|
+          # The drafter forecasts the live region: bring the slot there.
+          @drafter.swap_slot(region)
+          begin
+            pos = @target.slot_position(region)
+            history = @target.slot_penalty_history(region) if row.sampling.penalties?
+            DFlash2.propose(@drafter,pos,row.anchor,width,row.sampling,row.draft_rng,0.0,nil,history:history)
+          ensure
+            @drafter.swap_slot(region)
+          end
+        end
+      end
+      positions = regions.map { |region| @target.slot_position(region) }
+      blocks = rows.zip(proposals).map do |row,props|
+        block = [row.anchor] + props.map(&:first)
+        # Short blocks repeat their last input; only real proposals count.
+        block + [block.last]*(width-block.size)
+      end
+      verified = Profile.time("speculate #{rows.size}x#{width}/verify") do
+        @target.verify_segments(rows.zip(regions,blocks).map { |row,region,block| [region,block,row.sampling] })
+      end
+      decided = rows.zip(proposals,verified).map do |row,props,out|
+        DFlash2.accept(props,out.first(1+props.size),row.sampling,row.rng)
+      end
+      counts = decided.map { |good,_,_| 1+good }
+      Profile.time("speculate #{rows.size}x#{width}/commit") { @target.commit_segments(counts) }
+      Profile.time("speculate #{rows.size}x#{width}/draft features") do
+        regions.each_with_index { |region,s| @drafter.inject_segment(region,positions[s],counts[s],s*width) }
+      end
+      rows.zip(proposals,decided).each do |row,props,(good,next_id,sampling)|
+        row.result = [props.first(good).map(&:first) + [next_id], sampling, props.size, good]
+      end
+    end
 
     # With this many requests or fewer, a drafter that is accepted often can
     # beat batched steps; above it one batched step always wins.
@@ -662,6 +767,19 @@ module Citron
         loop do
           return if emitted >= limit
           sampling = sampling.after_token(anchor)
+          if (width = speculation_width(slot))
+            tokens, sampling, proposed, good = speculative_step(slot,anchor,sampling,rng,draft_rng,width,graphs,pause)
+            timings.record_draft(1,proposed,good) if proposed.positive? && timings.respond_to?(:record_draft)
+            tokens.each do |id|
+              return if Vocab.eog?(@vocab,id)
+              Profile.time('step resumes/emit') { emit.call(id) }
+              emitted += 1
+              return if emitted >= limit
+            end
+            anchor = tokens.last
+            break unless crowded?
+            next
+          end
           row = batched_step(slot,anchor,sampling,graphs,pause)
           anchor = Profile.time('step resumes/sample') { sampling.sample(row,rng) }
           return if Vocab.eog?(@vocab,anchor)

@@ -1,0 +1,20 @@
+#version 460
+// Commit of batch speculation, the part of Qwen4VerifierGraph's COMMIT modes
+// that copies snapshots: segment s (gl_WorkGroupID.y) of the segment table
+// p.segments (region, first row, accepted rows) takes each small state's
+// snapshot after its last accepted row. Entry e (gl_WorkGroupID.x) of
+// p.copies is (live state, snapshots, words). Both are slot-major: a live
+// state's region r starts r*words in, its snapshots' 8*r*words in, one
+// snapshot per verification row.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint copies,segments; } p;
+
+void main() {
+    uint entry=p.copies+3*gl_WorkGroupID.x, segment=p.segments+3*gl_WorkGroupID.y;
+    uint region=w[segment], first=w[segment+1], count=w[segment+2];
+    if(count==0) return;
+    uint live=w[entry], saved=w[entry+1], words=w[entry+2];
+    uint src=saved+(8*region+first+count-1)*words, dst=live+region*words;
+    for(uint i=gl_LocalInvocationID.x;i<words;i+=256) w[dst+i]=w[src+i];
+}
