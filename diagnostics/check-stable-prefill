@@ -1,0 +1,100 @@
+#!/usr/bin/env ruby
+# Are the logits at the end of a prompt the same, bit for bit, whatever the
+# prompt cache restored? Compares the 64 top logits bit for bit: for each way of reusing the cache, prefills the
+# prompt after that history and then cold (cache_prompt false) and compares.
+# With --grids off,2048 the first run shows the dependence, the second must
+# not. --speed instead times cold prefills with each grid.
+#
+#   diagnostics/check-stable-prefill [--gpu N] [--draft D] [--grids off,2048] [--speed] MODEL.gguf
+require 'optparse'
+require_relative '../lib/citron/prompt_cache'
+
+gpu, draft, grids, speed = 1, nil, 'off,2048', false
+OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf"
+  opts.on('--gpu N', Integer) { |v| gpu = v }
+  opts.on('--draft FILE') { |v| draft = v }
+  opts.on('--grids LIST') { |v| grids = v }
+  opts.on('--speed') { speed = true }
+end.parse!
+path = ARGV.shift or abort 'model required'
+grids = grids.split(',').map { |g| g == 'off' ? nil : Integer(g) }
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+source = Citron::Vocab.tokens(vocab, Dir[File.expand_path('../lib/citron/*.rb', __dir__)].sort.map { |f| File.read(f) }.join)
+abort "need 30000 tokens of text, have #{source.size}" if source.size < 30_000
+sampling = Citron::Sampling.new(temperature: 0)
+$stdout.sync = true
+
+# Text that shares nothing but a few tokens with another tag's.
+text = lambda do |tag, from, n|
+  Citron::Vocab.tokens(vocab, "Case #{tag}.\n") + source[from, n]
+end
+
+open_cache = lambda do |grid, pins|
+  Citron::PromptCache.new(model, vocab, 40_960, draft: draft, gpu_index: gpu, sessions: 8, ram_mib: 8192, pins: pins, stable: grid)
+end
+
+prefill = lambda do |cache, ids, key, reuse = true|
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  cache.generate(ids, 0, sampling: sampling, seed: 1, reuse: reuse, key: key)
+  seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  target = cache.instance_variable_get(:@target)
+  # The 64 likeliest next tokens, as (id, logit) pairs.
+  row = target.step(ids.last)
+  cache.instance_variable_get(:@drafter)&.inject(ids.size-1, 1)
+  [row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_h, cache.cached_tokens, seconds, cache.outcome.path]
+end
+
+if speed
+  grids.each do |grid|
+    cache = open_cache.(grid, 0)
+    prefill.(cache, text.(0, 0, 4000), 'warm')
+    times = [1, 2].map { |i| prefill.(cache, text.(i, 0, 24_000), "s#{i}", false)[2] }
+    puts format('grid %-4s cold prefill of 24k tokens: %.2f s, %.2f s', grid || 'off', *times)
+    cache.close
+  end
+  exit
+end
+
+failed = false
+
+grids.each do |grid|
+  cache = open_cache.(grid, 8)
+  check = lambda do |name, history, prompt, key|
+    history.call
+    warm, cached, _, from = prefill.(cache, prompt, key)
+    cold, = prefill.(cache, prompt, "cold-#{name}", false)
+    worst = warm.filter_map { |id, logit| (logit-cold[id]).abs if cold[id] }.max
+    same = warm.to_a == cold.to_a
+    failed ||= !same && !grid.nil?
+    puts format('grid %-4s %-28s cached %6d of %6d (%-6s) %s  worst logit difference %.3g, top token %s', grid || 'off', name,
+                cached, prompt.size, from, same ? 'SAME     ' : 'DIFFERENT', worst,
+                warm.max_by(&:last)[0] == cold.max_by(&:last)[0] ? 'same' : 'DIFFERENT')
+  end
+
+  [4163, 8192, 11_000].each_with_index do |at, i|
+    p = text.(10+i, 0, 20_000)
+    check.("diverged at #{at}", -> { prefill.(cache, p.first(at) + source[21_000, 700], "d#{at}") }, p, "d#{at}")
+  end
+  p = text.(20, 2000, 20_000)
+  check.('extends an earlier prompt', -> { prefill.(cache, p.first(9000), 'e') }, p, 'e')
+
+  turn = text.(30, 4000, 9000)
+  reply = []
+  history = lambda do
+    cache.generate(turn, 64, sampling: sampling, seed: 1, reuse: true, key: 't') { |id| reply << id }
+  end
+  second = -> { turn + reply + source[14_000, 2000] }
+  history.call
+  check.("next turn after a reply", -> {}, second.(), 't')
+
+  opening = text.(40, 6000, 4163)
+  sharers = -> { %w[b c].each_with_index { |k, i| prefill.(cache, opening + source[18_000+i*3000, 3000], k) } }
+  check.('opening shared with others', sharers, opening + source[25_000, 3000], 'f')
+
+  long = text.(50, 1000, 24_000)
+  check.('prefix of a longer prompt', -> { prefill.(cache, long, 'g') }, long.first(14_000) + source[500, 100], 'g')
+  cache.close
+end
+exit(failed ? 1 : 0)
