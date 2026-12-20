@@ -432,8 +432,7 @@ module Citron
       return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
       res.body = JSON.generate(result)
     rescue TooLarge
-      # WEBrick reads and discards a body of known length, so that the client
-      # gets this reply rather than a reset; a chunked one is cut off.
+      # A chunked body is cut off where it passed the limit.
       res.keep_alive = false if req['transfer-encoding'] && res.respond_to?(:keep_alive=)
       error(res, 413, 'Request body is too large')
     rescue JSON::ParserError
@@ -460,7 +459,13 @@ module Citron
 
     # The request body as UTF-8, invalid bytes replaced.
     def request_body(req)
-      raise TooLarge if req['content-length'].to_i > MAX_BODY
+      length = req['content-length'].to_i
+      if length > MAX_BODY
+        # Read and dropped first: a client still sending gets the reply, not
+        # a reset. One far over the limit is not worth the wait.
+        req.body { |_| } if length <= 4*MAX_BODY
+        raise TooLarge
+      end
       read = +''.b
       # WEBrick passes the body to the block; a whole body is also accepted.
       whole = req.body do |chunk|
