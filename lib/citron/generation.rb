@@ -26,6 +26,9 @@ module Citron
     end
 
     def validate_model(model, capacity)
+      if model.metadata['general.architecture'] == 'muse-glimmer'
+        raise ArgumentError, 'Muse Glimmer cannot run yet: this branch checks the file only (bin/citron-muse-check)'
+      end
       raise ArgumentError, 'expected a qwen4exp checkpoint' unless model.metadata['general.architecture'] == 'qwen4exp'
       maximum = model.metadata.fetch('qwen4exp.context_length')
       raise ArgumentError, "context size must be between 1 and #{maximum}" unless capacity.between?(1,maximum)

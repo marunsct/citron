@@ -1,0 +1,192 @@
+require 'minitest/autorun'
+require 'tmpdir'
+require_relative '../lib/citron/muse_glimmer'
+require_relative '../lib/citron/generation'
+
+class MuseGlimmerTest < Minitest::Test
+  WIDTH, HEADS, KV_HEADS, HEAD_DIM, FFN, LAYERS, VOCAB, WINDOW = 64, 4, 2, 32, 128, 4, 32, 8
+  Q8_ROW = WIDTH / 32 * 34
+
+  # A small GGUF v3 file in the muse-glimmer layout. Every Q8_0 row is filled
+  # with a byte pattern that names its tensor and row, so reordered reads can
+  # be traced back to their source.
+  def write_model(path, overrides = {}, pattern: [1, 1, 1, 0], gate_type: 'Q8_0')
+    meta = {
+      'general.architecture' => [8, 'muse-glimmer'], 'general.alignment' => [4, 32],
+      'muse-glimmer.block_count' => [4, LAYERS], 'muse-glimmer.context_length' => [4, 1_048_576],
+      'muse-glimmer.embedding_length' => [4, WIDTH], 'muse-glimmer.feed_forward_length' => [4, FFN],
+      'muse-glimmer.attention.head_count' => [4, HEADS], 'muse-glimmer.attention.head_count_kv' => [4, KV_HEADS],
+      'muse-glimmer.attention.key_length' => [4, HEAD_DIM], 'muse-glimmer.attention.value_length' => [4, HEAD_DIM],
+      'muse-glimmer.attention.sliding_window' => [4, WINDOW], 'muse-glimmer.rope.freq_base' => [6, 500_000.0],
+      'muse-glimmer.attention.layer_norm_rms_epsilon' => [6, 1e-5], 'muse-glimmer.logit_scale' => [6, 0.19611613],
+      'muse-glimmer.final_logit_softcapping' => [6, 20.0],
+      'muse-glimmer.attention.sliding_window_pattern' => [9, pattern]
+    }.merge(overrides)
+    tensors = [['token_embd.weight', [WIDTH, VOCAB], 'Q8_0'], ['output_norm.weight', [WIDTH], 'F32'],
+               ['output.weight', [WIDTH, VOCAB], 'Q8_0']]
+    LAYERS.times do |l|
+      b = "blk.#{l}."
+      tensors.concat([["#{b}attn_q.weight", [WIDTH, HEADS*HEAD_DIM], 'Q8_0'], ["#{b}attn_k.weight", [WIDTH, KV_HEADS*HEAD_DIM], 'Q8_0'],
+                      ["#{b}attn_v.weight", [WIDTH, KV_HEADS*HEAD_DIM], 'Q8_0'], ["#{b}attn_gate.weight", [WIDTH, HEADS*HEAD_DIM], gate_type],
+                      ["#{b}attn_output.weight", [HEADS*HEAD_DIM, WIDTH], 'Q8_0'], ["#{b}ffn_gate.weight", [WIDTH, FFN], 'Q8_0'],
+                      ["#{b}ffn_up.weight", [WIDTH, FFN], 'Q8_0'], ["#{b}ffn_down.weight", [FFN, WIDTH], 'Q8_0']])
+      %w[attn_norm post_attention_norm ffn_norm post_ffw_norm].each { |n| tensors << ["#{b}#{n}.weight", [WIDTH], 'F32'] }
+      %w[attn_q_norm attn_k_norm].each { |n| tensors << ["#{b}#{n}.weight", [HEAD_DIM], 'F32'] }
+    end
+    blobs = tensors.each_with_index.map do |(name, dims, type), id|
+      rows = dims.drop(1).reduce(1, :*)
+      if type == 'F32'
+        [1.0].pack('e') * dims.first
+      else
+        stride = Citron::Weights.ggml_row_size(Citron::GGUF::TYPES.index(type), dims.first)
+        (0...rows).map { |r| [id, r].pack('S<S<') * (stride / 4) + "\0" * (stride % 4) }.join
+      end
+    end
+    File.open(path, 'wb') do |f|
+      f.write('GGUF', [3, tensors.size, meta.size].pack('L<Q<Q<'))
+      meta.each do |key, (type, value)|
+        f.write([key.bytesize].pack('Q<'), key, [type].pack('L<'))
+        case type
+        when 4 then f.write([value].pack('L<'))
+        when 6 then f.write([value].pack('e'))
+        when 8 then f.write([value.bytesize].pack('Q<'), value)
+        when 9 then f.write([7, value.size].pack('L<Q<'), value.pack('C*'))
+        end
+      end
+      offset = 0
+      tensors.zip(blobs).each do |(name, dims, type), blob|
+        f.write([name.bytesize].pack('Q<'), name, [dims.size].pack('L<'), dims.pack('Q<*'),
+                [Citron::GGUF::TYPES.index(type), offset].pack('L<Q<'))
+        offset += (blob.bytesize + 31) / 32 * 32
+      end
+      f.write("\0" * ((32 - f.pos % 32) % 32))
+      blobs.each { |blob| f.write(blob, "\0" * ((32 - blob.bytesize % 32) % 32)) }
+    end
+    path
+  end
+
+  def with_model(*args, **options)
+    Dir.mktmpdir do |dir|
+      yield Citron::GGUF.new(write_model(File.join(dir, 'muse.gguf'), *args, **options))
+    end
+  end
+
+  def test_neox_rows_invert_the_converters_interleaving
+    # The converter maps transformers row s*half+i of each head to file row 2i+s.
+    heads, dim = 3, 8
+    half = dim / 2
+    file_of = {}
+    heads.times { |h| 2.times { |s| half.times { |i| file_of[h*dim + s*half + i] = h*dim + 2*i + s } } }
+    assert_equal (0...heads*dim).map { |r| file_of.fetch(r) }, Citron::MuseGlimmer.neox_rows(heads, dim)
+    assert_equal (0...heads*dim).to_a, Citron::MuseGlimmer.neox_rows(heads, dim).sort
+  end
+
+  # Rotating the file's rows in interleaved pairs and then reordering gives
+  # the same query as reordering first and rotating channel i with i+half,
+  # which is what Citron's RoPE kernel does.
+  def test_reordered_rows_turn_interleaved_rope_into_neox_rope
+    dim, base, position = 16, 500_000.0, 37
+    half = dim / 2
+    q = Array.new(dim) { |i| Math.sin(i * 1.7) + 0.1 * i }
+    theta = ->(i) { position * base**(-2.0 * i / dim) }
+    interleaved = q.dup
+    half.times do |i|
+      a, b = q[2*i], q[2*i+1]
+      interleaved[2*i] = a * Math.cos(theta[i]) - b * Math.sin(theta[i])
+      interleaved[2*i+1] = b * Math.cos(theta[i]) + a * Math.sin(theta[i])
+    end
+    order = Citron::MuseGlimmer.neox_rows(1, dim)
+    reordered = order.map { |r| q[r] }
+    neox = reordered.each_with_index.map do |x, t|
+      pair = t % half
+      other = t < half ? reordered[t+half] : reordered[t-half]
+      x * Math.cos(theta[pair]) + (t < half ? -other : other) * Math.sin(theta[pair])
+    end
+    order.each_with_index { |r, t| assert_in_delta interleaved[r], neox[t], 1e-12 }
+  end
+
+  def test_spec_reads_the_shape_and_layer_pattern
+    with_model do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model)
+      assert_equal [LAYERS, WIDTH, FFN, HEADS, KV_HEADS, HEAD_DIM, WINDOW, VOCAB],
+                   [spec.layers, spec.width, spec.ffn, spec.heads, spec.kv_heads, spec.head_dim, spec.window, spec.vocab]
+      assert_equal [3], spec.global_layers
+      assert_equal [HEAD_DIM, HEAD_DIM, HEAD_DIM, 0], (0...LAYERS).map { |l| spec.rotary_dims(l) }
+      assert_in_delta 20.0, spec.softcap
+      assert_empty spec.problems
+      # Two Q8 blocks of 32 values for each of K and V per layer and token.
+      assert_equal 2 * (KV_HEADS*HEAD_DIM/32) * 36, spec.kv_bytes_per_token
+    end
+  end
+
+  def test_a_period_pattern_marks_every_fourth_layer_global
+    with_model({ 'muse-glimmer.attention.sliding_window_pattern' => [4, 4] }) do |model|
+      assert_equal [3], Citron::MuseGlimmer::Spec.new(model).global_layers
+    end
+  end
+
+  def test_problems_name_unreadable_tensors
+    with_model(gate_type: 'Q4_0') do |model|
+      problems = Citron::MuseGlimmer::Spec.new(model).problems
+      assert problems.any? { |line| line.include?('blk.0.attn_gate.weight has type Q4_0') }
+      assert problems.any? { |line| line.include?('attn_q is Q8_0 but attn_gate is Q4_0') }
+    end
+  end
+
+  def test_install_layout_interleaves_query_and_gate_rows_per_head
+    with_model do |model|
+      spec = Citron::MuseGlimmer::Spec.new(model).install_layout!
+      qg = model.tensors.fetch('blk.2.attn_qg.weight')
+      kr = model.tensors.fetch('blk.2.attn_kr.weight')
+      assert_equal [WIDTH, 2*HEADS*HEAD_DIM], qg.dims
+      assert_equal [WIDTH, KV_HEADS*HEAD_DIM], kr.dims
+      q, gate, k = %w[attn_q attn_gate attn_k].map { |n| model.tensors.fetch("blk.2.#{n}.weight") }
+      order = Citron::MuseGlimmer.neox_rows(HEADS, HEAD_DIM)
+      expected = (0...HEADS).flat_map do |h|
+        head = (h*HEAD_DIM...(h+1)*HEAD_DIM)
+        order[head].map { |r| q.offset + r*Q8_ROW } + head.map { |r| gate.offset + r*Q8_ROW }
+      end
+      assert_equal expected, qg.row_offsets
+      assert_equal Citron::MuseGlimmer.neox_rows(KV_HEADS, HEAD_DIM).map { |r| k.offset + r*Q8_ROW }, kr.row_offsets
+      assert_equal 2 * LAYERS, model.tensors.keys.count { |n| n.end_with?('attn_qg.weight', 'attn_kr.weight') }
+      assert_same spec.model, model
+    end
+  end
+
+  # Weights.load fills the GPU arena from a virtual tensor as from a file tensor.
+  def test_weights_load_reads_virtual_rows_in_order
+    with_model do |model|
+      Citron::MuseGlimmer::Spec.new(model).install_layout!
+      qg = model.tensors.fetch('blk.1.attn_qg.weight')
+      dest = "\0".b * (Q8_ROW * qg.dims[1])
+      File.open(model.path, 'rb') { |io| Citron::Weights.load(qg.source_io(io), qg, dest, false) }
+      File.open(model.path, 'rb') do |io|
+        qg.row_offsets.each_with_index do |off, r|
+          io.seek(off)
+          assert_equal io.read(Q8_ROW), dest.byteslice(r*Q8_ROW, Q8_ROW), "row #{r}"
+        end
+      end
+    end
+  end
+
+  def test_row_source_refuses_partial_rows
+    with_model do |model|
+      Citron::MuseGlimmer::Spec.new(model).install_layout!
+      kr = model.tensors.fetch('blk.0.attn_kr.weight')
+      File.open(model.path, 'rb') do |io|
+        source = kr.source_io(io)
+        source.seek(1)
+        assert_raises(ArgumentError) { source.read(Q8_ROW) }
+        source.seek(0)
+        assert_nil source.read(Q8_ROW * (kr.dims[1] + 1))
+      end
+    end
+  end
+
+  def test_generation_refuses_to_run_muse_for_now
+    with_model do |model|
+      error = assert_raises(ArgumentError) { Citron::Generation.validate_model(model, 4096) }
+      assert_match(/citron-muse-check/, error.message)
+    end
+  end
+end
