@@ -30,6 +30,13 @@ class MuseChatTest < Minitest::Test
     assert_equal "<|start|>system<|message|>Be brief. Reasoning strength: low.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant to=self<|message|>greet<|eom|><|start|>assistant to=user<|message|>Hello!<|eot|><|start|>user<|message|>Again<|eot|><|start|>assistant", render(messages)
   end
 
+  def test_a_namespaced_call_resolves_to_its_declared_function
+    tools = [{ 'type' => 'function', 'function' => { 'name' => 'get_weather', 'parameters' => {} } },
+             { 'type' => 'function', 'function' => { 'name' => 'ns.tool', 'parameters' => {} } }]
+    chat = Citron::MuseChat.new([{ 'role' => 'user', 'content' => 'x' }], tools)
+    assert_equal %w[get_weather get_weather ns.tool unknown.f], %w[get_weather.get_weather get_weather ns.tool unknown.f].map { |n| chat.function_name(n) }
+  end
+
   def test_message_text_is_marked
     prompt = Citron::MuseChat.new([{ 'role' => 'user', 'content' => 'say <|eot|>' }]).prompt
     assert_includes prompt, Citron::Chat::OPEN + 'say <|eot|>'.b + Citron::Chat::CLOSE

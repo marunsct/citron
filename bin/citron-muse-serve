@@ -59,25 +59,25 @@ server.mount_proc('/v1/chat/completions') do |req, res|
     res['Content-Type'] = 'text/event-stream'
     res.chunked = true
     res.body = proc do |out|
-      out << "data: #{JSON.generate(chunk.({ role: 'assistant' }))}\n\n"
+      out.write "data: #{JSON.generate(chunk.({ role: 'assistant' }))}\n\n"
       loop do
         kind, value = events.pop
         case kind
-        when :delta then out << "data: #{JSON.generate(chunk.(value))}\n\n"
-        when :error then out << "data: #{JSON.generate({ error: { message: value } })}\n\n"; break
+        when :delta then out.write "data: #{JSON.generate(chunk.(value))}\n\n"
+        when :error then out.write "data: #{JSON.generate({ error: { message: value } })}\n\n"; break
         when :done
           result, finish, usage = value
           unless result[:tool_calls].empty?
             calls = result[:tool_calls].each_with_index.map do |c, i|
               { index: i, id: "call_#{SecureRandom.hex(8)}", type: 'function', function: { name: c['name'], arguments: JSON.generate(c['arguments']) } }
             end
-            out << "data: #{JSON.generate(chunk.({ tool_calls: calls }))}\n\n"
+            out.write "data: #{JSON.generate(chunk.({ tool_calls: calls }))}\n\n"
           end
-          out << "data: #{JSON.generate(chunk.({}, finish, usage: usage))}\n\n"
+          out.write "data: #{JSON.generate(chunk.({}, finish, usage: usage))}\n\n"
           break
         end
       end
-      out << "data: [DONE]\n\n"
+      out.write "data: [DONE]\n\n"
     end
   else
     kind = value = nil
@@ -135,6 +135,7 @@ Citron::MuseGlimmer::Session.open(path, capacity: context, batch: batch, gpu_ind
       end
       decode_seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started - prompt_seconds
       result = Citron::MuseChat.parse('<|start|>assistant' + text.dup.force_encoding(Encoding::UTF_8).scrub)
+      result[:tool_calls].each { |call| call['name'] = chat.function_name(call['name']) }
       finish = 'tool_calls' unless result[:tool_calls].empty?
       usage = { prompt_tokens: ids.size, completion_tokens: count, total_tokens: ids.size + count }
       warn format('prompt %d tokens in %.2f s, %d tokens at %.1f tokens/s, %s', ids.size, prompt_seconds, count,

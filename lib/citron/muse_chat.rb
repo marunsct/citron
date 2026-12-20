@@ -76,6 +76,16 @@ module Citron
 
     def tokens(vocab, specials) = Chat.tokens(vocab, specials, prompt)
 
+    # The declared function a called name means. The recipient list offers
+    # "get_weather.*" for a function without a namespace, and Muse may call
+    # it as get_weather.get_weather.
+    def function_name(name)
+      names = @tools.map { |t| function(t)['name'] }
+      return name if names.include?(name)
+      namespace, rest = name.split('.', 2)
+      [rest, namespace].find { |candidate| candidate && names.include?(candidate) } || name
+    end
+
     # The reply text after the generation prompt, read as llama.cpp's
     # muse-glimmer parser reads it: reasoning (to=self), then a reply to the
     # user or tool calls. Works on partial text too.
