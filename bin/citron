@@ -97,7 +97,7 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-size-max must be nonnegative' if v.negative?
     server_options[:cache_limit] = v
   end
-  opts.on('--pin-prefixes N', Integer, 'Keep up to N prompt openings that several conversations share (such as a long system prompt), every 8192 tokens, for any conversation on any GPU to start from (default 0)') do |v|
+  opts.on('--pin-prefixes N', Integer, 'Keep up to N prompt openings that several conversations share (such as a long system prompt), every 8192 tokens, and up to 3N shorter ones (2048, 4096 or 6144 tokens), for any conversation on any GPU to start from (default 0)') do |v|
     raise OptionParser::InvalidArgument, 'pin-prefixes must be nonnegative' if v.negative?
     server_options[:pin_prefixes] = v
   end

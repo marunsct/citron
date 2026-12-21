@@ -55,6 +55,9 @@ module Citron
     # Two conversations of different keys that share at least OPENING_MIN
     # tokens: prefill stops where they part, and that opening is pinned.
     OPENING_MIN = 2048
+    # Openings shorter than SPACING that are pinned once conversations of
+    # two keys that go on differently have both started with them (#plan_sighted_opening).
+    SMALL_OPENINGS = [2048, 4096, 6144].freeze
 
     # Cumulative hashes of tokens, one per whole block: equal leading
     # entries mean equal prefixes (barring hash collisions), so a router can
@@ -914,6 +917,7 @@ module Citron
         end
         start = from if donor
         plan_opening(key, ids, boundary, [opening, resident_opening(key, ids, boundary)].max, start)
+        plan_sighted_opening(ids, boundary, start)
       end
       path = from_disk ? 'disk' : best ? 'parked' : donor ? 'shared' : pin ? 'pin' : position.positive? ? 'live' : 'none'
       @outcome = explain(reuse, key, history, donor ? from : pin && !best ? pin.tokens.size : position, path, busy, header)
@@ -1017,6 +1021,25 @@ module Citron
       return unless @pin_limit.positive? && opening >= OPENING_MIN && opening - start >= SHARE_MIN && opening < boundary
       return if ids[0, opening].any?(&:negative?)
       @opening = opening
+    end
+
+    # With pins on and no opening planned: the longest of SMALL_OPENINGS
+    # that this prompt starts with, past what the cache serves, which a
+    # conversation of another key that went on differently started with
+    # too (SessionStore#sighted, counted here for every such opening the
+    # prompt passes). Prefill stops there and the opening is pinned, so
+    # that openings shorter than SPACING, such as a stage's instructions
+    # and tool list, are shared across keys as longer ones are.
+    private def plan_sighted_opening(ids, boundary, start)
+      return if @opening || !@pin_limit.positive?
+      found = nil
+      SMALL_OPENINGS.each do |n|
+        next if n - start < SHARE_MIN || n >= boundary || (@grid && n % @grid != 0)
+        prefix = ids[0, n]
+        next if prefix.any?(&:negative?)
+        found = n if @store.sighted(prefix, ids[n..].hash, @pin_limit)
+      end
+      @opening = found
     end
 
     # Start this request from a pinned opening (SessionStore#pin_for). The

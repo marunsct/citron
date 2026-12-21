@@ -98,7 +98,12 @@ module Citron
     # Seconds between the watcher's checks.
     WATCH_SECONDS = 1.0
     # Openings remembered while waiting for a second conversation to share one.
-    SIGHTINGS = 256
+    SIGHTINGS = 1024
+    # Pins shorter than this are counted apart from longer ones, and up to
+    # SMALL_PINS times the pin limit of them are kept: short openings (a
+    # stage's instructions and tool list) are many and cheap.
+    SMALL_PIN = 8192
+    SMALL_PINS = 3
 
     attr_reader :entries, :file_backed
     # DiskTier that keeps entries across restarts (--cache-disk), or nil.
@@ -184,12 +189,22 @@ module Citron
         @pins << entry
         @sightings.delete([entry.tokens.size, entry.tokens.hash])
         live = cache.respond_to?(:live_checkpoint_bytes) ? cache.live_checkpoint_bytes : 0
-        while @pins.size > limit
-          @released += @pins.shift.bytes
-          @stats.evicted('pin')
-        end
+        drop_pins(limit) { @stats.evicted('pin') }
         trim(Float::INFINITY, live, cache)
         @pins.include?(entry)
+      end
+    end
+
+    # Drop the least recently used pins beyond limit long ones and
+    # SMALL_PINS*limit short ones (under the lock), yielding for each.
+    private def drop_pins(limit)
+      [[false, limit], [true, limit*SMALL_PINS]].each do |small, most|
+        group = @pins.select { |pin| (pin.tokens.size < SMALL_PIN) == small }
+        group.first([group.size-most, 0].max).each do |pin|
+          @pins.delete(pin)
+          @released += pin.bytes
+          yield pin if block_given?
+        end
       end
     end
 
@@ -434,8 +449,8 @@ module Citron
         @disk.take_pins(layout).each do |pin|
           @pins.delete_if { |old| old.tokens == pin.tokens }
           @pins << pin
-          @pins.shift while @pins.size > limit
         end
+        drop_pins(limit)
         trim(Float::INFINITY, 0, nil)
       end
     end
