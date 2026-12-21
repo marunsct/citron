@@ -770,6 +770,8 @@ module Citron
               return if Vocab.eog?(@vocab,id)
               Profile.time('step resumes/emit') { emit.call(id) }
               emitted += 1
+              # A speculation round is shared with other requests too.
+              timings.record_batched if timings.respond_to?(:record_batched)
               return if emitted >= limit
             end
             anchor = tokens.last

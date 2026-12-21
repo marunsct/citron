@@ -141,6 +141,9 @@ class ServerTest < Minitest::Test
     @server.handle(Request.new('/metrics', 'GET', ''), res)
     assert_includes res.body, %(citron_prompt_tokens_total{source="cached"} 4\n)
     assert_includes res.body, %(citron_prompt_cache_store_entries{kind="parked"} 0\n)
+    # GPU thread time by phase, kept without CITRON_PROFILE.
+    assert_match(/^citron_gpu_busy_seconds_total\{thread="[^"]+"\} [\d.]+$/, res.body)
+    assert_match(/^citron_gpu_phase_seconds_total\{thread="[^"]+",phase="decode_batched"\} [\d.]+$/, res.body)
   ensure
     store&.close
   end
