@@ -50,13 +50,14 @@ module Citron
       end
 
       # DFlash2 rounds: proposals drafted and accepted. Tokens decoded in
-      # batched steps (no drafting) count separately.
+      # steps shared with other requests (batched steps and batch
+      # speculation rounds) count separately, as batched.
       def record_draft(rounds, proposed, accepted)
         @draft = (@draft || [0,0,0,0]).zip([rounds,proposed,accepted,0]).map(&:sum)
       end
 
-      def record_batched
-        @draft = (@draft || [0,0,0,0]).tap { |d| d[3] += 1 }
+      def record_batched(n = 1)
+        @draft = (@draft || [0,0,0,0]).tap { |d| d[3] += n }
       end
 
       def to_h
@@ -376,7 +377,7 @@ module Citron
                when '/metrics'
                  return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
                  res['Content-Type'] = 'text/plain; version=0.0.4; charset=utf-8'
-                 res.body = (@cache.respond_to?(:stats) ? @cache.stats.prometheus(@cache.occupancy) : +'') + slot_metrics
+                 res.body = (@cache.respond_to?(:stats) ? @cache.stats.prometheus(@cache.occupancy) : +'') + slot_metrics + Profile.prometheus
                  return
                when '/tools' then []
                when '/dashboard', '/dashboard/'
