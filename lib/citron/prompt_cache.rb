@@ -116,6 +116,14 @@ module Citron
     attr_reader :stats
     # DiskTier that keeps sessions across restarts (--cache-disk), or nil.
     attr_accessor :disk
+    # With a disk tier: most bytes an hour of keyed conversations evicted
+    # from RAM to write to it while the server runs, not only at shutdown
+    # (#overflow); nil or 0 writes none. A conversation is hundreds of MB,
+    # so this bounds what overflow costs the disk in wear.
+    attr_accessor :overflow
+    # Most bytes of evicted conversations waiting to be written to the
+    # disk tier; beyond it they are dropped as before.
+    OVERFLOW_PENDING = 4*1024**3
 
     # batched: decoding requests in different slots share one step of the
     # GPU (Qwen4Verifier#step_batch) when they run under a SlotScheduler.
@@ -125,7 +133,7 @@ module Citron
     # Langfix requests batch too: each row carries its own language phase.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, draft_batch_adapt: false,
-                   share: true, stable: nil)
+                   share: true, stable: nil, draft_window: false)
       # The drafter's features only reach back FINE_SPACING rows of a dispatch.
       raise ArgumentError, "stable grid must divide #{FINE_SPACING}" unless !stable || (stable.positive? && (FINE_SPACING % stable).zero?)
       # stable: a grid in tokens, or nil. With a grid, prefill stops only on it
@@ -134,6 +142,9 @@ module Citron
       # rounding, do not depend on what was cached. Tokens past the last grid
       # point, earlier replies among them, are computed again.
       @grid = stable
+      # With a grid, feed the drafter only a prompt's last DRAFT_WINDOW
+      # tokens, as without one, instead of every token.
+      @draft_window = draft_window
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
@@ -160,6 +171,7 @@ module Citron
     end
 
     def close
+      flush_overflow
       # Not evictions: nothing is counted.
       discard(@parked.shift) until @parked.empty?
       release_graph
@@ -376,8 +388,11 @@ module Citron
         end
         # Everything before the window falls out of the drafter's sliding
         # window. With a grid the drafter takes every token instead, so that
-        # what a checkpoint saves does not depend on this prompt's length.
-        window = @grid ? 0 : stop - 2048
+        # what a checkpoint saves does not depend on this prompt's length,
+        # unless draft_window trades that for less drafter work on long
+        # prompts: a request resumed from a checkpoint then drafts from what
+        # the drafter read of the earlier prompt until it reads its own.
+        window = @grid && !@draft_window ? 0 : stop - 2048
         @drafter.rewind(nil) if @drafter && pos < window
         Profile.time('turn/prefill') do
           @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
@@ -849,10 +864,56 @@ module Citron
       while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > budget)
         cause = @parked.size > count ? 'count' : 'bytes'
         entry = @parked.shift
-        discard(entry)
+        discard(entry) unless overflow(entry)
         @stats.evicted(cause, entry.key)
       end
     end
+
+    # Hand an evicted keyed conversation to a background thread that writes
+    # it to the disk tier, where a later request of its key claims it
+    # (#select_session) instead of prefilling. False when it is not
+    # written: no disk tier or overflow off, no key, spilled storage, too
+    # many bytes already waiting, or this hour's allowance spent.
+    def overflow(entry)
+      return false unless @overflow.to_i.positive? && @disk && entry.key && entry.kv.is_a?(Array)
+      (@overflow_lock ||= Mutex.new).synchronize do
+        return false if @overflow_queue&.closed? || @overflow_pending.to_i + entry.bytes.to_i > OVERFLOW_PENDING
+        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        @overflow_hour, @overflow_written = now, 0 if !@overflow_hour || now - @overflow_hour >= 3600
+        return false if @overflow_written + entry.bytes.to_i > @overflow
+        @overflow_written += entry.bytes.to_i
+        @overflow_pending = @overflow_pending.to_i + entry.bytes.to_i
+        @overflow_queue ||= Queue.new
+        @overflow_thread ||= Thread.new do
+          Thread.current.name = 'citron-cache-overflow'
+          while (pending = @overflow_queue.pop)
+            begin
+              @stats.count(:disk_overflows) if @disk.save(pending, 'parked')
+            rescue StandardError => e
+              warn "citron: could not write an evicted conversation to disk: #{e.message}"
+            ensure
+              @overflow_lock.synchronize { @overflow_pending -= pending.bytes.to_i }
+              @memory.released(pending.bytes)
+            end
+          end
+        end
+        @overflow_queue << entry
+      end
+      true
+    end
+
+    # Bytes of evicted conversations still waiting for the disk.
+    def overflow_pending = (@overflow_lock ||= Mutex.new).synchronize { @overflow_pending.to_i }
+
+    # Wait until the evicted conversations waiting for the disk are written.
+    def flush_overflow
+      thread = (@overflow_lock ||= Mutex.new).synchronize do
+        @overflow_queue&.close
+        @overflow_thread
+      end
+      thread&.join
+    end
+    public :overflow_pending, :flush_overflow
 
     attr_reader :memory
 

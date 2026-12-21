@@ -63,6 +63,37 @@ class DiskTierTest < Minitest::Test
 
   def deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30
 
+  def test_conversations_evicted_from_ram_overflow_to_disk_while_running
+    convos = Array.new(6) { |i| (i*100_000...i*100_000+3000).to_a }
+    with_cache(disk) do |c|
+      c.overflow = 1024**3
+      # sessions: 4, one of them the live one: the oldest go out by count.
+      convos.each_with_index { |ids, i| warm(c, ids, "K#{i}") }
+      c.flush_overflow
+      assert_operator c.stats.to_h[:disk_overflows], :>=, 2
+      assert_equal 0, c.overflow_pending
+      refute c.instance_variable_get(:@parked).any? { |e| e.key == 'K0' }
+      n, o = warm(c, convos[0]+[1], 'K0')
+      assert_equal [convos[0].size-1, 'disk'], [n, o.path]
+    end
+    # An hour's allowance smaller than a conversation writes none.
+    FileUtils.rm_rf(Dir.glob(File.join(@dir, '*')))
+    with_cache(disk) do |c|
+      c.overflow = 1
+      convos.each_with_index { |ids, i| warm(c, ids, "K#{i}") }
+      c.flush_overflow
+      assert_equal 0, c.stats.to_h[:disk_overflows].to_i
+    end
+    # Without overflow the evicted ones are gone.
+    FileUtils.rm_rf(Dir.glob(File.join(@dir, '*')))
+    with_cache(disk) do |c|
+      convos.each_with_index { |ids, i| warm(c, ids, "K#{i}") }
+      assert_equal 0, c.disk.size
+      _, o = warm(c, convos[0]+[1], 'K0')
+      assert_equal 'none', o.path
+    end
+  end
+
   def test_parked_and_resident_conversations_survive_a_restart
     a = (0...20000).to_a
     b = (100_000...103_000).to_a

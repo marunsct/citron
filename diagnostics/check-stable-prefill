@@ -5,17 +5,20 @@
 # With --grids off,2048 the first run shows the dependence, the second must
 # not. --speed instead times cold prefills with each grid.
 #
-#   diagnostics/check-stable-prefill [--gpu N] [--draft D] [--grids off,2048] [--speed] MODEL.gguf
+# --draft-window feeds the drafter only each prompt's last 2048 tokens.
+#
+#   diagnostics/check-stable-prefill [--gpu N] [--draft D] [--draft-window] [--grids off,512,2048] [--speed] MODEL.gguf
 require 'optparse'
 require_relative '../lib/citron/prompt_cache'
 
-gpu, draft, grids, speed = 1, nil, 'off,2048', false
+gpu, draft, grids, speed, window = 1, nil, 'off,2048', false, false
 OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options] MODEL.gguf"
   opts.on('--gpu N', Integer) { |v| gpu = v }
   opts.on('--draft FILE') { |v| draft = v }
   opts.on('--grids LIST') { |v| grids = v }
   opts.on('--speed') { speed = true }
+  opts.on('--draft-window') { window = true }
 end.parse!
 path = ARGV.shift or abort 'model required'
 grids = grids.split(',').map { |g| g == 'off' ? nil : Integer(g) }
@@ -32,7 +35,8 @@ text = lambda do |tag, from, n|
 end
 
 open_cache = lambda do |grid|
-  Citron::PromptCache.new(model, vocab, 40_960, draft: draft, gpu_index: gpu, sessions: 8, ram_mib: 8192, stable: grid)
+  Citron::PromptCache.new(model, vocab, 40_960, draft: draft, gpu_index: gpu, sessions: 8, ram_mib: 8192, stable: grid,
+                         draft_window: window)
 end
 
 prefill = lambda do |cache, ids, key, reuse = true|
