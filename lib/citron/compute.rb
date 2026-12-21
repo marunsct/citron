@@ -81,7 +81,11 @@ module Citron
       end
     end
 
+    # VK_ERROR_OUT_OF_DEVICE_MEMORY: the arenas exceed the VRAM budget.
+    OUT_OF_DEVICE_MEMORY = -2
+
     def self.check(status)
+      raise 'GPU memory is full: lower --context-size or pass --disable-draft' if status == OUT_OF_DEVICE_MEMORY
       raise "Vulkan returned #{status}" unless status.zero?
     end
 

@@ -122,6 +122,17 @@ int citron_add_kernel(Compute *c, const uint32_t *code, size_t length) {
 }
 
 #define CHECK(call) do { rc = (call); if (rc != VK_SUCCESS) goto fail; } while (0)
+// RADV places device-local allocations past the VRAM budget in system
+// memory, where the kernels run several times slower; refuse them instead.
+static VkResult check_budget(Compute *c, uint32_t type, VkDeviceSize size) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mem = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget};
+    vkGetPhysicalDeviceMemoryProperties2(c->gpu, &mem);
+    uint32_t heap = mem.memoryProperties.memoryTypes[type].heapIndex;
+    VkDeviceSize limit = budget.heapBudget[heap] ? budget.heapBudget[heap] : mem.memoryProperties.memoryHeaps[heap].size;
+    return budget.heapUsage[heap] + size > limit ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
+}
+
 // CPU-written arenas and readback spans live in system memory: the arena is
 // copied to device memory by citron_upload, so staging it in VRAM would hold a
 // second copy there while it loads, and the CPU writes cached memory faster.
@@ -333,6 +344,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
             while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
                    !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
             if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+            CHECK(check_budget(c, i, req.size));
             VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = i};
             CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->workspace_memory));
             CHECK(vkBindBufferMemory(c->device, c->workspace, c->workspace_memory, 0));
@@ -434,6 +446,7 @@ static int allocate_local(Compute *c) {
     while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
            !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
     if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    CHECK(check_budget(c, i, req.size));
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size, .memoryTypeIndex = i};
     CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
