@@ -632,9 +632,11 @@ module Citron
       arena[@reasoning_input*4, @batch*4] = "\0" * (@batch*4)
     end
 
-    # These prompt widths underfill the 64 x 64 FP16 mixer-down tiles.
+    # The packed Q8 mixer-down is faster than the 64 x 64 FP16 tiles up to
+    # 2048 rows (by 19% at 128, 3.6% at 1024, 0.9% at 2048) and ties at 4096,
+    # so the prompt batch keeps the tiles and every tail uses it.
     def packed_mixer_width?(width)
-      width.between?(128, 768) && (width % 128).zero?
+      width.between?(128, 2048) && (width % 128).zero?
     end
 
     def schedule_projection(kernel, groups, args)
