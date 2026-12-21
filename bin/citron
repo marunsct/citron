@@ -113,6 +113,10 @@ parser = OptionParser.new do |opts|
   opts.on('--cache-disk DIR', 'Keep the prompt cache in DIR across restarts: written when the server stops, loaded on demand after it starts (default off)') do |v|
     server_options[:cache_disk] = v
   end
+  opts.on('--cache-disk-overflow GIB', Float, 'With --cache-disk, write up to GIB an hour of conversations evicted from RAM to DIR while the server runs, so that a later request of their key loads them instead of prefilling (default 0: only at shutdown)') do |v|
+    raise OptionParser::InvalidArgument, 'cache-disk-overflow must be nonnegative' if v.negative?
+    server_options[:cache_disk_overflow] = v
+  end
   opts.on('--cache-disk-size MIB', Integer, 'Most MiB the disk tier holds; the oldest entries go first (default 65536)') do |v|
     raise OptionParser::InvalidArgument, 'cache-disk-size must be positive' unless v.positive?
     server_options[:cache_disk_mib] = v

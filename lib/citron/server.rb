@@ -178,7 +178,7 @@ module Citron
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
                    queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2, draft_batch_adapt: false,
                    batch_speculate: false, cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
-                   cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true,
+                   cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true, cache_disk_overflow: 0,
                    share_prefixes: true, stable_prefill: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS, **sampling_options)
       # A directory, or a RequestLog that Server.listen made.
       @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
@@ -218,6 +218,8 @@ module Citron
         raise ArgumentError, 'cache-disk needs --cache-storage ram' if cache_storage == :file
         @store.disk = DiskTier.new(cache_disk, max_mib: cache_disk_mib, ttl_hours: cache_disk_ttl,
                                    fingerprint: Server.disk_fingerprint(path, draft, looped, langfix))
+        # GiB an hour of conversations evicted from RAM written to disk.
+        @store.overflow = (cache_disk_overflow.to_f*1024**3).to_i
         warn format('citron: prompt cache disk tier at %s, %d entries from earlier runs', cache_disk, @store.disk.size)
       end
       @replicas = gpus.each_with_index.map do |gpu, i|

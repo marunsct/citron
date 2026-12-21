@@ -105,9 +105,18 @@ module Citron
     SMALL_PIN = 8192
     SMALL_PINS = 3
 
+    # Most bytes of evicted conversations waiting to be written to the
+    # disk tier (#overflow); beyond it they are dropped as before.
+    OVERFLOW_PENDING = 4*1024**3
+
     attr_reader :entries, :file_backed
     # DiskTier that keeps entries across restarts (--cache-disk), or nil.
     attr_accessor :disk
+    # With a disk tier: most bytes an hour of keyed conversations evicted
+    # from RAM to write to it while the server runs, not only at shutdown
+    # (#overflow); nil or 0 writes none. A conversation is hundreds of MB,
+    # so this bounds what overflow costs the disk in wear.
+    attr_accessor :overflow
     # CacheStats for every replica sharing this store.
     attr_reader :stats
 
@@ -353,7 +362,7 @@ module Citron
         while !@entries.empty? && (@entries.size > count || held.call > limit)
           cause = @entries.size > count ? 'count' : 'bytes'
           entry = @entries.shift
-          discard(entry, cache)
+          discard(entry, cache) unless overflow(entry)
           @stats.evicted(cause, entry.key)
         end
         while !@pins.empty? && held.call > limit
@@ -361,6 +370,53 @@ module Citron
           @stats.evicted('pin')
         end
       end
+    end
+
+    # Hand an evicted keyed conversation to a background thread that writes
+    # it to the disk tier, where a later request of its key claims it
+    # (PromptCache#select_session) instead of prefilling. False when it is
+    # not written: no disk tier or overflow off, no key, spilled storage,
+    # too many bytes already waiting, or this hour's allowance spent.
+    def overflow(entry)
+      return false unless @overflow.to_i.positive? && @disk && entry.key && entry.kv.is_a?(Array) && !@closed
+      @lock.synchronize do
+        return false if @overflow_queue&.closed? || @overflow_pending.to_i + entry.bytes.to_i > OVERFLOW_PENDING
+        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        @overflow_hour, @overflow_written = now, 0 if !@overflow_hour || now - @overflow_hour >= 3600
+        return false if @overflow_written + entry.bytes.to_i > @overflow
+        @overflow_written += entry.bytes.to_i
+        @overflow_pending = @overflow_pending.to_i + entry.bytes.to_i
+        @overflow_queue ||= Queue.new
+        @overflow_thread ||= Thread.new do
+          Thread.current.name = 'citron-cache-overflow'
+          while (pending = @overflow_queue.pop)
+            begin
+              @stats.count(:disk_overflows) if @disk.save(pending, 'parked')
+            rescue StandardError => e
+              warn "citron: could not write an evicted conversation to disk: #{e.message}"
+            ensure
+              @lock.synchronize do
+                @overflow_pending -= pending.bytes.to_i
+                @released += pending.bytes.to_i
+              end
+            end
+          end
+        end
+        @overflow_queue << entry
+      end
+      true
+    end
+
+    # Bytes of evicted conversations still waiting for the disk.
+    def overflow_pending = @lock.synchronize { @overflow_pending.to_i }
+
+    # Wait until the evicted conversations waiting for the disk are written.
+    def flush_overflow
+      thread = @lock.synchronize do
+        @overflow_queue&.close
+        @overflow_thread
+      end
+      thread&.join
     end
 
     # Its strings are garbage once the caller lets go of entry: the watcher
@@ -471,6 +527,7 @@ module Citron
     end
 
     def close
+      flush_overflow
       watcher = @lock.synchronize do
         @closed = true
         @wake&.push(:close)
