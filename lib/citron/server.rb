@@ -489,7 +489,9 @@ module Citron
       options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
       raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
       raise ArgumentError, 'top_k must be an integer' if options.key?(:top_k) && !options[:top_k].is_a?(Integer)
-      effort, header_effort = efforts(data) if chat
+      cache_key = data.fetch('prompt_cache_key',conversation_id)
+      raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
+      effort, header_effort = efforts(data, cache_key) if chat
       sampling = Sampling.new(reasoning: effort, header_effort: header_effort, draft: @draft, **@sampling_options.merge(options))
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), keep_tools: stable_header?) if chat
       sampling = steer(sampling, data, conversation)
@@ -516,13 +518,12 @@ module Citron
 
       base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: @name, created: Time.now.to_i,
               object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
-      cache_key = data.fetch('prompt_cache_key',conversation_id)
-      raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       # What leads a chat prompt: a request that changes it shares no prefix
       # with the previous one. Only used to explain cache misses.
       header = [sampling.header_effort, conversation.tools].hash if chat
+      remember_header(cache_key, sampling.header_effort) if chat && reuse
       timings = Timings.new
       # Take a place in line before any response starts, so a full queue is a 503.
       ticket = @scheduler.enqueue
@@ -653,7 +654,14 @@ module Citron
     # its cached prefix still holds: only the generation prompt closes the
     # thinking block, and off's sampling defaults apply. reasoning_effort
     # off (or --no-stable-header) writes off into the first line instead.
-    def efforts(data)
+    #
+    # A key's later requests keep the effort its last prompt's first line
+    # named (#remember_header) when that is safe: thinking off keeps it
+    # whatever it was, and a lower thinking effort (low after high) keeps it
+    # when the request sets a reasoning budget, which then bounds the
+    # reasoning that the higher effort's line invites. A higher effort, or
+    # a lower one without a budget, writes its own line.
+    def efforts(data, key = nil)
       kwargs = data.fetch('chat_template_kwargs', {})
       raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
       named = data['reasoning_effort'] || kwargs['reasoning_effort']
@@ -664,7 +672,32 @@ module Citron
       effort = off ? 'off' : Sampling::EFFORT_ALIASES.fetch(named, named)
       effort ||= thinking ? (@reasoning == 'off' ? 'high' : @reasoning) : @reasoning
       kept = @reasoning if off && stable_header? && @reasoning && @reasoning != 'off'
-      [effort, kept]
+      prior = key && stable_header? && header_effort_of(key)
+      if prior && prior != 'off' && effort
+        if off
+          kept = prior
+        elsif effort != prior && Sampling::EFFORTS.index(prior) > Sampling::EFFORTS.index(effort) && reasoning_budget(data)
+          kept = prior
+        end
+      end
+      [effort, kept == effort ? nil : kept]
+    end
+
+    # Keys whose last prompt's first-line effort is remembered.
+    HEADER_KEYS = 4096
+
+    def header_effort_of(key)
+      (@header_lock ||= Mutex.new).synchronize { (@header_efforts ||= {})[key] }
+    end
+
+    def remember_header(key, effort)
+      return unless key && effort
+      (@header_lock ||= Mutex.new).synchronize do
+        efforts = (@header_efforts ||= {})
+        efforts.delete(key)
+        efforts[key] = effort
+        efforts.delete(efforts.first[0]) while efforts.size > HEADER_KEYS
+      end
     end
 
     # The request's reasoning budget and forced or refused tool calls, as

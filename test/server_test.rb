@@ -326,6 +326,35 @@ class ServerTest < Minitest::Test
     assert_equal 400, status
   end
 
+  def test_a_key_keeps_its_effort_line_for_off_and_for_a_lower_budgeted_effort
+    @server.instance_variable_set(:@reasoning, 'high')
+    @server.instance_variable_set(:@end_thinking, 1)
+    messages = [{role: 'user', content: 'Hi'}]
+    header = ->(params) do
+      seen = nil
+      status, _ = request({messages: messages}.merge(params), pieces: ['x']) { |sampling, _, _| seen = [sampling.header_effort, sampling.temperature] }
+      assert_equal 200, status
+      seen
+    end
+    # The key opens at xhigh: thinking off keeps xhigh, not the server's high.
+    assert_equal 'xhigh', header.({prompt_cache_key: 'a', reasoning_effort: 'xhigh'})[0]
+    assert_equal 'xhigh', header.({prompt_cache_key: 'a', reasoning_effort: 'none'})[0]
+    # Low with a budget keeps the line; low's own sampling defaults apply.
+    assert_equal ['xhigh', 1.0], header.({prompt_cache_key: 'a', reasoning_effort: 'low', reasoning_budget_tokens: 256})
+    # Low without a budget, or a budget of -1, writes its own line.
+    assert_equal 'low', header.({prompt_cache_key: 'a', reasoning_effort: 'low'})[0]
+    # Now the key's line is low: high is higher, so it writes its own.
+    assert_equal 'high', header.({prompt_cache_key: 'a', reasoning_effort: 'high', reasoning_budget_tokens: 256})[0]
+    assert_equal 'high', header.({prompt_cache_key: 'b', reasoning_effort: 'high'})[0]
+    assert_equal 'low', header.({prompt_cache_key: 'b', reasoning_effort: 'low', reasoning_budget_tokens: -1})[0]
+    # Other keys and keyless requests are unaffected.
+    assert_equal 'low', header.({prompt_cache_key: 'c', reasoning_effort: 'low', reasoning_budget_tokens: 256})[0]
+    assert_equal 'low', header.({reasoning_effort: 'low', reasoning_budget_tokens: 256})[0]
+    # --no-stable-header writes every request's own effort.
+    @server.instance_variable_set(:@stable_header, false)
+    assert_equal 'low', header.({prompt_cache_key: 'a', reasoning_effort: 'low', reasoning_budget_tokens: 256})[0]
+  end
+
   def test_reasoning_budget_fields_and_reasoning_tokens
     @server.instance_variable_set(:@reasoning, 'high')
     @server.instance_variable_set(:@end_thinking, 1)
