@@ -21,6 +21,9 @@ module Citron
         count.times do
           name = string
           dims = read(8 * number(4)).unpack('Q<*')
+          # Some writers pad every shape to four dimensions; trailing ones
+          # carry no information (ggml treats them as absent).
+          dims.pop while dims.size > 1 && dims.last == 1
           type = number(4)
           @tensors[name] = Tensor.new(name, dims, TYPES.fetch(type, type.to_s), number(10))
         end
