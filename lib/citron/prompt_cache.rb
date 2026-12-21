@@ -133,7 +133,7 @@ module Citron
     # Langfix requests batch too: each row carries its own language phase.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, draft_batch_adapt: false,
-                   share: true, stable: nil)
+                   share: true, stable: nil, draft_window: false)
       # The drafter's features only reach back FINE_SPACING rows of a dispatch.
       raise ArgumentError, "stable grid must divide #{FINE_SPACING}" unless !stable || (stable.positive? && (FINE_SPACING % stable).zero?)
       # stable: a grid in tokens, or nil. With a grid, prefill stops only on it
@@ -142,6 +142,9 @@ module Citron
       # rounding, do not depend on what was cached. Tokens past the last grid
       # point, earlier replies among them, are computed again.
       @grid = stable
+      # With a grid, feed the drafter only a prompt's last DRAFT_WINDOW
+      # tokens, as without one, instead of every token.
+      @draft_window = draft_window
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
@@ -385,8 +388,11 @@ module Citron
         end
         # Everything before the window falls out of the drafter's sliding
         # window. With a grid the drafter takes every token instead, so that
-        # what a checkpoint saves does not depend on this prompt's length.
-        window = @grid ? 0 : stop - 2048
+        # what a checkpoint saves does not depend on this prompt's length,
+        # unless draft_window trades that for less drafter work on long
+        # prompts: a request resumed from a checkpoint then drafts from what
+        # the drafter read of the earlier prompt until it reads its own.
+        window = @grid && !@draft_window ? 0 : stop - 2048
         @drafter.rewind(nil) if @drafter && pos < window
         Profile.time('turn/prefill') do
           @target.prefill(ids.slice(pos,stop-pos)) do |first,n|

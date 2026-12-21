@@ -84,8 +84,12 @@ parser = OptionParser.new do |opts|
   opts.on('--[no-]share-prefixes', 'Start a new conversation from another key\'s parked conversation that opens the same way (default on)') do |v|
     server_options[:share_prefixes] = v
   end
-  opts.on('--stable-prefill', 'Compute a prompt with the same GPU work whatever was cached, so that its logits do not depend on that: prefill and resume only every 2048 tokens, computing the rest (earlier replies too) again (default off)') do
-    server_options[:stable_prefill] = true
+  opts.on('--stable-prefill [GRID]', Integer, 'Compute a prompt with the same GPU work whatever was cached, so that its logits do not depend on that: prefill and resume only every GRID tokens (512, 1024 or 2048, default 2048), computing the rest (earlier replies too) again (default off)') do |v|
+    raise OptionParser::InvalidArgument, 'stable-prefill grid must be 512, 1024 or 2048' unless v.nil? || [512, 1024, 2048].include?(v)
+    server_options[:stable_prefill] = v || true
+  end
+  opts.on('--[no-]stable-prefill-draft-window', 'With --stable-prefill and --draft, feed the drafter only the last 2048 tokens of a prompt, as without --stable-prefill, instead of every token (default off)') do |v|
+    server_options[:stable_draft_window] = v
   end
   opts.on('--[no-]stable-header', 'Turning thinking off for one request (enable_thinking false) or tool_choice none keeps the prompt\'s first line, so the conversation\'s cache holds (default on; off writes effort off and drops the tools there)') do |v|
     server_options[:stable_header] = v
