@@ -55,6 +55,9 @@ module Citron
     # Two conversations of different keys that share at least OPENING_MIN
     # tokens: prefill stops where they part, and that opening is pinned.
     OPENING_MIN = 2048
+    # Openings shorter than SPACING that are pinned once conversations of
+    # two keys that go on differently have both started with them (#plan_sighted_opening).
+    SMALL_OPENINGS = [2048, 4096, 6144].freeze
 
     # Cumulative hashes of tokens, one per whole block: equal leading
     # entries mean equal prefixes (barring hash collisions), so a router can
@@ -92,10 +95,13 @@ module Citron
     # (Qwen4Verifier#verify_segments) instead of stepping one token each.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil, sync: false,
-                   draft_batch_adapt: false, batch_speculate: false, pins: 0, share: true, stable: nil)
+                   draft_batch_adapt: false, batch_speculate: false, pins: 0, share: true, stable: nil, draft_window: false)
       # The drafter's features only reach back FINE_SPACING rows of a dispatch.
       raise ArgumentError, "stable grid must divide #{FINE_SPACING}" unless !stable || (stable.positive? && (FINE_SPACING % stable).zero?)
       @grid = stable
+      # With a grid, feed the drafter only a prompt's last DRAFT_WINDOW
+      # tokens, as without one, instead of every token.
+      @draft_window = draft_window
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
@@ -394,8 +400,11 @@ module Citron
         end
         # Everything before the window falls out of the drafter's sliding
         # window. With a grid the drafter takes every token instead, so that
-        # what a checkpoint saves does not depend on this prompt's length.
-        window = @grid ? 0 : stop - 2048
+        # what a checkpoint saves does not depend on this prompt's length,
+        # unless draft_window trades that for less drafter work on long
+        # prompts: a request resumed from a checkpoint then drafts from what
+        # the drafter read of the earlier prompt until it reads its own.
+        window = @grid && !@draft_window ? 0 : stop - 2048
         @drafter.rewind(nil) if @drafter && pos < window
         Profile.time('turn/prefill') do
           @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
@@ -770,6 +779,8 @@ module Citron
               return if Vocab.eog?(@vocab,id)
               Profile.time('step resumes/emit') { emit.call(id) }
               emitted += 1
+              # A speculation round is shared with other requests too.
+              timings.record_batched if timings.respond_to?(:record_batched)
               return if emitted >= limit
             end
             anchor = tokens.last
@@ -912,6 +923,7 @@ module Citron
         end
         start = from if donor
         plan_opening(key, ids, boundary, [opening, resident_opening(key, ids, boundary)].max, start)
+        plan_sighted_opening(ids, boundary, start)
       end
       path = from_disk ? 'disk' : best ? 'parked' : donor ? 'shared' : pin ? 'pin' : position.positive? ? 'live' : 'none'
       @outcome = explain(reuse, key, history, donor ? from : pin && !best ? pin.tokens.size : position, path, busy, header)
@@ -1015,6 +1027,25 @@ module Citron
       return unless @pin_limit.positive? && opening >= OPENING_MIN && opening - start >= SHARE_MIN && opening < boundary
       return if ids[0, opening].any?(&:negative?)
       @opening = opening
+    end
+
+    # With pins on and no opening planned: the longest of SMALL_OPENINGS
+    # that this prompt starts with, past what the cache serves, which a
+    # conversation of another key that went on differently started with
+    # too (SessionStore#sighted, counted here for every such opening the
+    # prompt passes). Prefill stops there and the opening is pinned, so
+    # that openings shorter than SPACING, such as a stage's instructions
+    # and tool list, are shared across keys as longer ones are.
+    private def plan_sighted_opening(ids, boundary, start)
+      return if @opening || !@pin_limit.positive?
+      found = nil
+      SMALL_OPENINGS.each do |n|
+        next if n - start < SHARE_MIN || n >= boundary || (@grid && n % @grid != 0)
+        prefix = ids[0, n]
+        next if prefix.any?(&:negative?)
+        found = n if @store.sighted(prefix, ids[n..].hash, @pin_limit)
+      end
+      @opening = found
     end
 
     # Start this request from a pinned opening (SessionStore#pin_for). The

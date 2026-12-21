@@ -1,0 +1,130 @@
+#!/usr/bin/env ruby
+# How a batched decode step's cost grows with rows when every row reads a
+# long context. Starts `bin/citron --listen --parallel SLOTS` with
+# CITRON_PROFILE=1 and, for each count in --rows, sends that many requests
+# at once, each with its own prompt of about --context tokens (distinct from
+# the first tokens on, so nothing is shared through the cache), and lets them
+# write --decode tokens. After each run it prints the GPU thread's profile:
+# "step/rows N" (plain batched steps) and "speculate NxW" (batch speculation
+# with --draft) give the cost of a step at N rows, and the table gives
+# tokens per second per request and per card while all N decoded.
+#
+#   diagnostics/bench-rows-long-context [--rows 4,6,8] [--slots 8] [--context 50000] [--decode 512] [--port P] MODEL.gguf [-- server options]
+require 'json'
+require 'net/http'
+require 'optparse'
+require 'tmpdir'
+
+rows = [4, 6, 8]
+slots = nil
+context = 50_000
+decode = 512
+port = 8095
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf [-- server options]"
+  opts.on('--rows LIST', Array, "Concurrent requests per run (default #{rows.join(',')})") { |v| rows = v.map { |s| Integer(s) } }
+  opts.on('--slots N', Integer, 'Server --parallel (default: the largest --rows)') { |v| slots = v }
+  opts.on('--context N', Integer, "Approximate prompt tokens per request (default #{context})") { |v| context = v }
+  opts.on('--decode N', Integer, "Tokens per request (default #{decode})") { |v| decode = v }
+  opts.on('--port P', Integer, "Server port (default #{port})") { |v| port = v }
+end
+args = parser.parse!
+abort parser.to_s if args.empty?
+model, *extra = args
+extra.shift if extra.first == '--'
+slots ||= rows.max
+root = File.expand_path('..', __dir__)
+url = URI("http://127.0.0.1:#{port}")
+log = File.join(Dir.tmpdir, "citron-rows-#{Process.pid}.log")
+text = File.read(File.join(root, 'benchmark.md'))
+# Room for the prompt, the reply and a little slack in every slot.
+per_slot = ((context + decode) * 1.15).ceil
+server = ['--listen', "127.0.0.1:#{port}", '--model', model, '--parallel', slots.to_s,
+          '--context-size', (per_slot * slots).to_s, *extra]
+puts "server: #{server.join(' ')}"
+
+clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+
+chat = lambda do |content|
+  body = {messages: [{role: 'user', content: content}], max_tokens: decode, stream: true, temperature: 0,
+          reasoning_effort: 'off', stream_options: {include_usage: true}}
+  request = Net::HTTP::Post.new('/v1/chat/completions', 'Content-Type' => 'application/json')
+  request.body = JSON.generate(body)
+  start = clock.call
+  first = nil
+  usage = nil
+  Net::HTTP.start(url.host, url.port, read_timeout: 7200) do |http|
+    http.request(request) do |res|
+      buffer = +''
+      res.read_body do |chunk|
+        buffer << chunk
+        while (line = buffer.slice!(/\A.*\n/))
+          next unless line.start_with?('data: {')
+          event = JSON.parse(line[6..])
+          delta = event.dig('choices', 0, 'delta') || {}
+          first ||= clock.call if delta['content'] || delta['reasoning_content']
+          usage = event['usage'] if event['usage']
+        end
+      end
+    end
+  end
+  {start: start, first: first || clock.call, done: clock.call, usage: usage || {}}
+end
+
+# A different long prompt for every request: its own first line, then the
+# benchmark text from its own offset, then the instruction to write.
+prompt = lambda do |run, i|
+  offset = (run * 7919 + i * 104_729) % text.size
+  body = (text[offset..] + text) * (context * 4 / text.size + 2)
+  "Request #{run}.#{i} #{rand(1 << 40).to_s(36)}. Read the notes below, then follow the instruction at the end.\n\n" +
+    body[0, context * 4] +
+    "\n\nInstruction: write a long, detailed story about a lighthouse keeper and a storm. Do not stop early."
+end
+
+pid = Process.spawn({'CITRON_PROFILE' => '1'}, File.join(root, 'bin/citron'), *server, out: log, err: log)
+begin
+  1200.times do
+    raise "server exited, see #{log}" if Process.waitpid(pid, Process::WNOHANG)
+    begin
+      break if Net::HTTP.get_response(url + '/health').is_a?(Net::HTTPSuccess)
+    rescue SystemCallError, IOError
+    end
+    sleep 1
+  end
+  # Load the model before the first measured run.
+  chat.call('Say hello.')
+  sleep 1
+  seen = File.size(log)
+  puts
+  puts '| rows | prompt tokens (mean) | all decoding (s) | tokens in that window | card tok/s | per request tok/s (median) |'
+  puts '| ---: | ---: | ---: | ---: | ---: | ---: |'
+  profiles = []
+  rows.each_with_index do |n, run|
+    results = Array.new(n) { |i| Thread.new { chat.call(prompt.call(run, i)) } }.map(&:value)
+    # The window where every request had its first token and none had finished.
+    from = results.map { |r| r[:first] }.max
+    to = results.map { |r| r[:done] }.min
+    rates = results.map { |r| r[:usage]['completion_tokens'].to_f / (r[:done] - r[:first]) }
+    window = [to - from, 0].max
+    tokens = results.sum { |r| r[:usage]['completion_tokens'].to_f / (r[:done] - r[:first]) * window }
+    prompt_tokens = results.sum { |r| r[:usage]['prompt_tokens'].to_i } / n
+    puts format('| %d | %d | %.1f | %.0f | %.0f | %.1f |', n, prompt_tokens, window, tokens,
+                window.positive? ? tokens / window : 0, rates.sort[rates.size / 2])
+    sleep 1
+    fresh = File.binread(log)[seen..]
+    seen = File.size(log)
+    fresh.each_line.chunk_while { |_, b| b.start_with?('  ') }.each do |lines|
+      profiles << ["#{n} requests", lines.join] if lines.first.start_with?('citron profile')
+    end
+  end
+  profiles.each do |name, lines|
+    puts
+    puts "### profile, #{name}"
+    puts '```', lines, '```'
+  end
+ensure
+  Process.kill('INT', pid) rescue nil
+  Process.wait(pid) rescue nil
+  puts
+  puts "server log: #{log}"
+end

@@ -51,13 +51,14 @@ module Citron
       end
 
       # DFlash2 rounds: proposals drafted and accepted. Tokens decoded in
-      # batched steps (no drafting) count separately.
+      # steps shared with other requests (batched steps and batch
+      # speculation rounds) count separately, as batched.
       def record_draft(rounds, proposed, accepted)
         @draft = (@draft || [0,0,0,0]).zip([rounds,proposed,accepted,0]).map(&:sum)
       end
 
-      def record_batched
-        @draft = (@draft || [0,0,0,0]).tap { |d| d[3] += 1 }
+      def record_batched(n = 1)
+        @draft = (@draft || [0,0,0,0]).tap { |d| d[3] += n }
       end
 
       def to_h
@@ -177,8 +178,8 @@ module Citron
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
                    queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2, draft_batch_adapt: false,
                    batch_speculate: false, cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
-                   cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true,
-                   share_prefixes: true, stable_prefill: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS, **sampling_options)
+                   cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true, cache_disk_overflow: 0,
+                   share_prefixes: true, stable_prefill: false, stable_draft_window: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS, **sampling_options)
       # A directory, or a RequestLog that Server.listen made.
       @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
       @started_at = Time.now
@@ -217,6 +218,8 @@ module Citron
         raise ArgumentError, 'cache-disk needs --cache-storage ram' if cache_storage == :file
         @store.disk = DiskTier.new(cache_disk, max_mib: cache_disk_mib, ttl_hours: cache_disk_ttl,
                                    fingerprint: Server.disk_fingerprint(path, draft, looped, langfix))
+        # GiB an hour of conversations evicted from RAM written to disk.
+        @store.overflow = (cache_disk_overflow.to_f*1024**3).to_i
         warn format('citron: prompt cache disk tier at %s, %d entries from earlier runs', cache_disk, @store.disk.size)
       end
       @replicas = gpus.each_with_index.map do |gpu, i|
@@ -224,7 +227,8 @@ module Citron
         cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:cache_sessions*gpus.size,
                                 store:@store,images:@images,slots:parallel,batched:batch_decode,draft_batch_min:draft_batch_min,
                                 draft_batch_adapt:draft_batch_adapt,batch_speculate:batch_speculate,sync:cache_sync,
-                                pins:pin_prefixes,share:share_prefixes,stable:(PromptCache::FINE_SPACING if stable_prefill))
+                                pins:pin_prefixes,share:share_prefixes,draft_window:stable_draft_window,
+                                stable:(stable_prefill.is_a?(Integer) ? stable_prefill : (PromptCache::FINE_SPACING if stable_prefill)))
         idle = -> { cache.sync_step } if cache_sync
         # One GPU loads lazily on its first request, as before.
         Replica.new(i, cache, SlotScheduler.new(parallel, quantum: quantum, name: multi ? "citron-gpu#{gpu}" : 'citron-gpu', idle: idle),
@@ -404,7 +408,7 @@ module Citron
                  return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
                  res['Content-Type'] = 'text/plain; version=0.0.4; charset=utf-8'
                  store = cache_store
-                 res.body = (store ? store.stats.prometheus(store.occupancy) : +'') + slot_metrics
+                 res.body = (store ? store.stats.prometheus(store.occupancy) : +'') + slot_metrics + Profile.prometheus
                  return
                when '/tools' then []
                when '/dashboard', '/dashboard/'
@@ -562,7 +566,9 @@ module Citron
       # As llama.cpp reads it, 0 or less means no limit; the most candidates
       # the graphs return is the nearest to that.
       options[:top_k] = Sampling::MAX_TOP_K if options.key?(:top_k) && !options[:top_k].between?(1, Sampling::MAX_TOP_K)
-      effort, header_effort = efforts(data) if chat
+      cache_key = data.fetch('prompt_cache_key',conversation_id)
+      raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
+      effort, header_effort = efforts(data, cache_key) if chat
       sampling = Sampling.new(reasoning: effort, header_effort: header_effort, draft: @draft, **@sampling_options.merge(options))
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), keep_tools: stable_header?) if chat
       sampling = steer(sampling, data, conversation)
@@ -589,13 +595,12 @@ module Citron
 
       base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: @name, created: Time.now.to_i,
               object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
-      cache_key = data.fetch('prompt_cache_key',conversation_id)
-      raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       # What leads a chat prompt: a request that changes it shares no prefix
       # with the previous one. Only used to explain cache misses.
       header = [sampling.header_effort, conversation.tools].hash if chat
+      remember_header(cache_key, sampling.header_effort) if chat && reuse
       timings = Timings.new
       # Take a place in line before any response starts, so a full queue is a 503.
       ticket = @scheduler.enqueue
@@ -736,7 +741,14 @@ module Citron
     # its cached prefix still holds: only the generation prompt closes the
     # thinking block, and off's sampling defaults apply. reasoning_effort
     # off (or --no-stable-header) writes off into the first line instead.
-    def efforts(data)
+    #
+    # A key's later requests keep the effort its last prompt's first line
+    # named (#remember_header) when that is safe: thinking off keeps it
+    # whatever it was, and a lower thinking effort (low after high) keeps it
+    # when the request sets a reasoning budget, which then bounds the
+    # reasoning that the higher effort's line invites. A higher effort, or
+    # a lower one without a budget, writes its own line.
+    def efforts(data, key = nil)
       kwargs = data.fetch('chat_template_kwargs', {})
       raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
       named = data['reasoning_effort'] || kwargs['reasoning_effort']
@@ -747,7 +759,32 @@ module Citron
       effort = off ? 'off' : Sampling::EFFORT_ALIASES.fetch(named, named)
       effort ||= thinking ? (@reasoning == 'off' ? 'high' : @reasoning) : @reasoning
       kept = @reasoning if off && stable_header? && @reasoning && @reasoning != 'off'
-      [effort, kept]
+      prior = key && stable_header? && header_effort_of(key)
+      if prior && prior != 'off' && effort
+        if off
+          kept = prior
+        elsif effort != prior && Sampling::EFFORTS.index(prior) > Sampling::EFFORTS.index(effort) && reasoning_budget(data)
+          kept = prior
+        end
+      end
+      [effort, kept == effort ? nil : kept]
+    end
+
+    # Keys whose last prompt's first-line effort is remembered.
+    HEADER_KEYS = 4096
+
+    def header_effort_of(key)
+      (@header_lock ||= Mutex.new).synchronize { (@header_efforts ||= {})[key] }
+    end
+
+    def remember_header(key, effort)
+      return unless key && effort
+      (@header_lock ||= Mutex.new).synchronize do
+        efforts = (@header_efforts ||= {})
+        efforts.delete(key)
+        efforts[key] = effort
+        efforts.delete(efforts.first[0]) while efforts.size > HEADER_KEYS
+      end
     end
 
     # The request's reasoning budget and forced or refused tool calls, as
