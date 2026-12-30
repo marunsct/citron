@@ -35,7 +35,7 @@ batch ||= Citron::Qwen4.prefill_batch(ids.size,model:model,capacity:capacity,ver
 widths = (1..8).to_a
 cases = widths.flat_map { |w| [0,w/2,w-1,w].uniq.map { |keep| [w,keep] } }
 reference = []
-Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch,split_ffn:true) do |v|
+Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch) do |v|
   puts v.device
   start = clock
   v.prefill(ids)
