@@ -1,0 +1,123 @@
+#!/usr/bin/env ruby
+# The options that shape a reply, on a real model. Starts bin/citron twice:
+#
+#   1. as given: greedy replies to the prompts below, as a reference
+#   2. with --draft-copy --thinking-guard --guided-output: the same greedy
+#      replies must come back (copying may only change the speed, which is
+#      printed), JSON answers and strict tool calls must be valid at
+#      temperature 1, alone and four at once, and no reply may end inside
+#      its reasoning
+#
+# Exits 1 if anything fails. --url skips the servers and runs the second
+# part's checks, all but the comparison, against one that runs already.
+#
+#   diagnostics/check-output-options [--port P] [--rounds N] [--url URL] MODEL.gguf -- --draft DRAFT.gguf [server options]
+require 'json'
+require 'net/http'
+require 'optparse'
+require 'tmpdir'
+
+port, rounds, url = 8095, 6, nil
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf -- --draft DRAFT.gguf [server options]"
+  opts.on('--port P', Integer, 'Server port (default 8095)') { |v| port = v }
+  opts.on('--rounds N', Integer, 'Rounds of guided requests (default 6)') { |v| rounds = v }
+  opts.on('--url URL', 'Check a running server') { |v| url = v }
+end
+args = parser.parse!
+abort parser.to_s if args.empty? && !url
+model, *extra = args
+extra.shift if extra.first == '--'
+root = File.expand_path('..', __dir__)
+
+post = lambda do |body|
+  uri = URI("#{url || "http://127.0.0.1:#{port}"}/v1/chat/completions")
+  reply = Net::HTTP.start(uri.host, uri.port, read_timeout: 1800) { |http| http.post(uri.path, JSON.generate(body), 'Content-Type' => 'application/json') }
+  [reply.code.to_i, JSON.parse(reply.body)]
+end
+metrics = -> { Net::HTTP.get(URI("#{url || "http://127.0.0.1:#{port}"}/metrics")) }
+serve = lambda do |*flags, &work|
+  log = File.join(Dir.tmpdir, "citron-output-check-#{flags.size}.log")
+  pid = Process.spawn(File.join(root, 'bin/citron'), '--listen', "127.0.0.1:#{port}", '--model', model, *extra, *flags, out: log, err: log)
+  600.times do
+    abort "the server exited; see #{log}" if Process.waitpid(pid, Process::WNOHANG)
+    break if Net::HTTP.get_response(URI("http://127.0.0.1:#{port}/health")).is_a?(Net::HTTPSuccess)
+  rescue SystemCallError, IOError
+    sleep 1
+  end
+  work.call
+ensure
+  Process.kill('TERM', pid) rescue nil
+  Process.wait(pid) rescue nil
+end
+
+source = File.readlines(File.join(root, 'lib/citron/scheduler.rb')).first(120).join
+greedy = ["Repeat this file exactly, but rename the method wait to pause:\n\n#{source}", 'Explain in three paragraphs why the sky is blue.']
+replies = lambda do
+  greedy.map do |text|
+    code, reply = post.({messages: [{role: 'user', content: text}], reasoning_effort: 'none', temperature: 0, presence_penalty: 0, max_tokens: 1200})
+    abort "the reference request failed: #{reply}" unless code == 200
+    timings = reply['timings']
+    puts format('  %.1f tok/s, draft %s of %s accepted', timings['predicted_per_second'], timings['draft_n_accepted'].inspect, timings['draft_n'].inspect)
+    reply.dig('choices', 0, 'message', 'content')
+  end
+end
+
+FORMAT = {type: 'json_schema', json_schema: {name: 'review', schema: {
+  type: 'object', additionalProperties: false, required: %w[title severity findings],
+  properties: {title: {type: 'string'}, severity: {enum: %w[low medium high]}, score: {type: 'number'},
+               findings: {type: 'array', items: {type: 'object', additionalProperties: false, required: %w[line text], properties: {line: {type: 'integer'}, text: {type: 'string'}}}}}
+}}}.freeze
+TOOL = {type: 'function', function: {name: 'edit_file', strict: true, description: 'Replace lines of a file', parameters: {
+  type: 'object', additionalProperties: false, required: %w[path first last text],
+  properties: {path: {type: 'string'}, first: {type: 'integer'}, last: {type: 'integer'}, text: {type: 'string'}, dry_run: {anyOf: [{type: 'boolean'}, {type: 'null'}]}}
+}}}.freeze
+failures = []
+guided = lambda do
+  forced = fallbacks = 0
+  rounds.times do |round|
+    # Alone in the first half of the rounds, then beside each other.
+    Array.new(round < rounds/2 ? 1 : 4) do |i|
+      Thread.new do
+        body = if (round + i).even?
+                 {messages: [{role: 'user', content: "Review this code as JSON, two findings:\n\n#{source.lines.first(40).join}"}], response_format: FORMAT}
+               else
+                 {messages: [{role: 'user', content: "In lib/citron/scheduler.rb, comment lines 3 to 5 out. Call the tool.\n\n#{source.lines.first(20).join}"}], tools: [TOOL], tool_choice: 'required'}
+               end
+        [body, *post.(body.merge(temperature: 1, seed: round*10+i, max_tokens: 3000))]
+      end
+    end.map(&:value).each do |body, code, reply|
+      kind, report = body.key?(:tools) ? 'tool call' : 'JSON', reply.dig('citron', 'guided')
+      next failures << "#{kind}: #{code} #{reply['error']}" unless code == 200
+      next failures << "#{kind}: not valid (#{reply.dig('choices', 0, 'finish_reason')})" unless report['valid']
+      forced += report['forced']
+      fallbacks += report['fallbacks']
+      message = reply.dig('choices', 0, 'message')
+      body.key?(:tools) ? message['tool_calls'].each { |call| JSON.parse(call.dig('function', 'arguments')) } : JSON.parse(message['content'])
+    end
+  end
+  puts "  #{forced} tokens written because no candidate fitted, #{fallbacks} fallbacks"
+  # Short limits, where unguarded reasoning often leaves no answer.
+  4.times do |i|
+    code, reply = post.({messages: [{role: 'user', content: 'How many primes are there below 200? Answer with the number.'}], max_tokens: 200, seed: i})
+    failures << 'a reply without an answer' if code != 200 || reply.dig('choices', 0, 'message', 'content').to_s.empty?
+  end
+  ended = metrics.call.scan(/^citron_replies_total\{kind="reasoning_only".*\} (\d+)$/).flatten.sum(&:to_i)
+  failures << "#{ended} replies ended inside their reasoning" if ended.positive?
+end
+
+if url
+  guided.call
+else
+  reference = nil
+  puts 'as given:'
+  serve.call { reference = replies.call }
+  puts 'with --draft-copy --thinking-guard --guided-output:'
+  serve.call('--draft-copy', '--thinking-guard', '--guided-output') do
+    replies.call.zip(reference).each_with_index { |(got, wanted), i| failures << "greedy reply #{i+1} changed" unless got == wanted }
+    guided.call
+  end
+end
+failures.each { |failure| puts "FAIL #{failure}" }
+puts 'ok' if failures.empty?
+exit failures.empty?
