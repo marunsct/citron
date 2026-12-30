@@ -34,7 +34,7 @@ module Citron
         replicas.flat_map do |replica|
           busy = @scheduler.active(replica.index)
           Array.new(replica.slots) do |slot|
-            {id: id += 1, is_processing: slot < busy, n_ctx: @capacity, n_queued: queued, gpu: replica.gpu_index}
+            {id: id += 1, is_processing: slot < busy, n_ctx: replica.capacity || @capacity, n_queued: queued, gpu: replica.gpu_index}
           end
         end
       end

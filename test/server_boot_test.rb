@@ -75,7 +75,7 @@ class ServerBootTest < Minitest::Test
       props = rig.get('/props').json
       assert_equal [2, 4096, {'depth' => 3, 'queued' => 0}],
                    [props['total_slots'], props.dig('default_generation_settings', 'n_ctx'), props['queue']]
-      assert_equal [{'gpu' => nil, 'state' => 'ready', 'slots' => 2, 'processing' => 0}], props['replicas']
+      assert_equal [{'gpu' => nil, 'state' => 'ready', 'slots' => 2, 'n_ctx' => 4096, 'processing' => 0}], props['replicas']
       build = props.dig('citron', 'build')
       assert_equal RUBY_VERSION, build['ruby']
       assert_kind_of Array, props.dig('citron', 'features')

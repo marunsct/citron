@@ -16,7 +16,7 @@ curl -X POST -H 'Content-Type: application/json' http://127.0.0.1:8080/admin/gpu
 The number is the GPU's Vulkan index, as in `--gpu`. The only GPU of a server that was started without `--gpu` is called `default`. Both calls answer `202` at once, with the state the GPU is in now:
 
 ```json
-{"gpu": 2, "state": "draining", "busy": 1, "slots": 4, "vram": {"planned": 22880000000, "used": 23100000000}}
+{"gpu": 2, "state": "draining", "busy": 1, "slots": 4, "n_ctx": 170000, "vram": {"planned": 22880000000, "used": 23100000000}}
 ```
 
 | State | Meaning |
@@ -32,6 +32,7 @@ What happens to its conversations: one that sits idle there moves to another GPU
 * `vram.used` is what everything on the card takes, in bytes, and `vram.planned` what the server takes when it is loaded. `used` falls by about that much once the state is `drained`.
 * A resume while the GPU still drains calls the drain off, and nothing is loaded again. If the model cannot be loaded, say because the other program still runs, the GPU is `failed` and tried again like any other.
 * The last GPU that is ready is refused with `409` and code `last_gpu`. Add `?force=1` to drain it too; every request then gets `503` with code `unavailable`, until a resume.
+* If GPUs have [different slots](config.md#slots-and-context), draining the one with the long slots leaves nobody for long prompts. They get `503` `unavailable`, also those that already wait.
 * `GET /health` says `degraded` while a GPU is out, and `drained` with `503` if all of them are. The `citron_replica_state` metric has both states.
 * The server may be stopped at any time. A stop saves the conversations of a GPU that still drains, too.
 

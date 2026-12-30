@@ -96,6 +96,8 @@ module Citron
       # either). retry_check: called with the replica before an attempt; false
       # skips it. By default: whether plan fits the GPU (Service#room?).
       # retry_after: the Retry-After of a refused request, in seconds or :auto.
+      # context_size, parallel: the tokens of a GPU and the slots that split
+      # them, as one number each for every GPU, or an array with one for each.
       # loop_queue: looped requests that may wait for a GPU to loop on.
       # loop_quantum: as quantum, for them. admin_token: opens /admin to other
       # machines (Admin).
@@ -125,13 +127,21 @@ module Citron
         @sampling_options = sampling_options
         @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
         @model = GGUF.new(path)
-        raise ArgumentError, 'parallel must be a positive integer' unless parallel.is_a?(Integer) && parallel.positive?
-        raise ArgumentError, 'quantum must be a positive integer' unless quantum.is_a?(Integer) && quantum.positive?
+        gpus = gpu_index.is_a?(Array) ? gpu_index : [gpu_index]
+        raise ArgumentError, 'expected distinct GPU indexes' if gpus.empty? || gpus.uniq.size != gpus.size
+        raise ArgumentError, 'name each GPU by index' if gpus.size > 1 && !gpus.all?(Integer)
+        slots, contexts = [parallel, context_size].map { |given| given.is_a?(Array) ? given : [given]*gpus.size }
+        raise ArgumentError, 'expected slots and a context for each GPU' unless [slots.size, contexts.size] == [gpus.size]*2
+        raise ArgumentError, 'parallel must be a positive integer' unless slots.all? { |n| n.is_a?(Integer) && n.positive? }
         raise ArgumentError, 'loop-quantum must be a positive integer' unless loop_quantum.nil? || (loop_quantum.is_a?(Integer) && loop_quantum.positive?)
+        raise ArgumentError, 'quantum must be a positive integer' unless quantum.is_a?(Integer) && quantum.positive?
         # Like llama-server, the slots split the context between them.
-        @capacity = context_size / parallel
+        capacities = contexts.zip(slots).map { |context, count| context / count }
+        # The most any request may hold. What its slot holds depends on the GPU
+        # it gets (Replica#capacity).
+        @capacity = capacities.max
         @quantum, @loop_quantum, @admin_token = quantum, loop_quantum || quantum, admin_token
-        Generation.validate_model(@model, @capacity) unless engine
+        capacities.uniq.each { |capacity| Generation.validate_model(@model, capacity) } unless engine
         @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
         @draft = draft
         raise ArgumentError, 'draft-copy needs a drafter: add --draft FILE' if draft_copy && !draft
@@ -140,10 +150,12 @@ module Citron
         @guided_output, @guided_fallback = guided_output, guided_fallback
         raise ArgumentError, 'loop-on-request needs an adapter: add --looped FILE' if loop_context && !looped
         @looped = !!looped
-        @loop_context = [loop_context, @capacity].min if loop_context
-        gpus = gpu_index.is_a?(Array) ? gpu_index : [gpu_index]
-        raise ArgumentError, 'expected distinct GPU indexes' if gpus.empty? || gpus.uniq.size != gpus.size
-        raise ArgumentError, 'name each GPU by index' if gpus.size > 1 && !gpus.all?(Integer)
+        if stable_prefill && !engine && capacities.uniq.size > 1
+          widths = capacities.map { |n| Qwen4.prefill_batch(n, model: @model, capacity: n, verifier: !!draft, looped: loop_context ? nil : looped) }
+          warn 'citron: these slots read prompts in pieces of different widths, so --stable-prefill holds on each GPU but not between them' if widths.uniq.size > 1
+        end
+        # The same on every GPU, so that a looped request may go to any.
+        @loop_context = [loop_context, *capacities].min if loop_context
         @vocab = Vocab.open(path)
         @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
         # Longest first, the order in which llama.cpp matches them.
@@ -179,18 +191,18 @@ module Citron
                           loop_context:@loop_context,loop_draft:loop_draft,protect:protect_siblings,draft_copy:draft_copy)
         end
         @replicas = gpus.each_with_index.map do |gpu, i|
-          cache = engine.call(i, gpu, @capacity, parallel)
+          cache = engine.call(i, gpu, capacities[i], slots[i])
           idle = -> { cache.sync_step } if cache_sync
           # One GPU loads lazily on its first request, as before.
-          Replica.new(i, cache, SlotScheduler.new(parallel, quantum: quantum, name: multi ? "citron-gpu#{gpu}" : 'citron-gpu', idle: idle),
-                      gpu_index: gpu, state: multi ? :loading : :ready, fail_after: gpu_fail_after)
+          Replica.new(i, cache, SlotScheduler.new(slots[i], quantum: quantum, name: multi ? "citron-gpu#{gpu}" : 'citron-gpu', idle: idle),
+                      gpu_index: gpu, state: multi ? :loading : :ready, fail_after: gpu_fail_after, capacity: capacities[i])
         end
         @replicas.each { |replica| replica.on_failed = method(:settle) }
         @router = Router.new(@replicas, loop_queue: loop_queue)
         # The queue admits requests in order, one per slot, into the replica
         # the router picks; that replica's slot scheduler then gives the
         # admitted ones turns on its GPU.
-        @scheduler = Scheduler.new(slots: Array.new(@replicas.size, parallel), depth: queue_depth)
+        @scheduler = Scheduler.new(slots: slots, depth: queue_depth)
         @created = Time.now.to_i
         @loader = Thread.new { load_replicas } if multi
       end

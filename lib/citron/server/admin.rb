@@ -129,7 +129,7 @@ module Citron
         list.map do |r|
           plan = gpu_plan(r)
           device = devices.find { |d| d[:index] == (r.gpu_index || plan&.[](:gpu)) }
-          {gpu: gpu_name(r), state: r.state, busy: @scheduler.active(r.index), slots: r.slots,
+          {gpu: gpu_name(r), state: r.state, busy: @scheduler.active(r.index), slots: r.slots, n_ctx: r.capacity,
            vram: {planned: plan&.[](:total), used: device && Devices.in_use(device)}.compact, error: (r.error&.message if r.failed?)}.compact
         end
       end

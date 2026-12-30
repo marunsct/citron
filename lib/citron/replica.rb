@@ -24,7 +24,7 @@ module Citron
     # The graphs could not be recorded (or the weights loaded) for a request.
     class PrepareFailed < EngineError; end
 
-    attr_reader :index, :gpu_index, :cache, :slot_scheduler, :error, :failures
+    attr_reader :index, :gpu_index, :cache, :slot_scheduler, :capacity, :error, :failures
     # Called with the replica, on any thread, when a failure took it out of
     # service.
     attr_writer :on_failed
@@ -32,10 +32,11 @@ module Citron
     # state: :loading until #load finishes (or :ready when the graphs are
     # recorded lazily by the first request), :failed if loading raised or
     # the GPU failed since, :draining and :drained as above.
+    # capacity: the tokens that a slot holds, nil if nobody needs to know.
     # fail_after: failures in a row that take it out of service, 0 for never.
-    def initialize(index, cache, slot_scheduler, gpu_index: nil, state: :ready, fail_after: FAIL_AFTER)
+    def initialize(index, cache, slot_scheduler, gpu_index: nil, state: :ready, fail_after: FAIL_AFTER, capacity: nil)
       @index, @cache, @slot_scheduler, @gpu_index, @state = index, cache, slot_scheduler, gpu_index, state
-      @fail_after = fail_after
+      @fail_after, @capacity = fail_after, capacity
       # Guards the state and the counts below: every request thread and the
       # GPU thread report here. Nothing is called while it is held.
       @lock = Mutex.new
@@ -191,7 +192,7 @@ module Citron
       0
     end
 
-    def to_h = {gpu: @gpu_index, state: @state, slots: slots}
+    def to_h = {gpu: @gpu_index, state: @state, slots: slots, **(@capacity ? {n_ctx: @capacity} : {})}
 
     # Stop every request on this GPU at its next pause point (shutdown).
     def cancel_all = @slot_scheduler.cancel_all

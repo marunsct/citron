@@ -35,8 +35,8 @@ class DrainTest < Minitest::Test
     Citron::Compute.stub(:devices, [device]) do
       open(plan: plan, parallel: 2) do |rig, _, second|
         drain(rig)
-        assert_equal [{'gpu' => 1, 'state' => 'ready', 'busy' => 0, 'slots' => 2, 'vram' => {'planned' => 101}},
-                      {'gpu' => 2, 'state' => 'drained', 'busy' => 0, 'slots' => 2, 'vram' => {'planned' => 102, 'used' => 400}}],
+        assert_equal [{'gpu' => 1, 'state' => 'ready', 'busy' => 0, 'slots' => 2, 'n_ctx' => 4096, 'vram' => {'planned' => 101}},
+                      {'gpu' => 2, 'state' => 'drained', 'busy' => 0, 'slots' => 2, 'n_ctx' => 4096, 'vram' => {'planned' => 102, 'used' => 400}}],
                      rig.get('/admin/gpus').json
         assert_equal 1, second.unloads
         assert_equal [[200, 'degraded'], %w[ready drained]], [health(rig), states(rig)]

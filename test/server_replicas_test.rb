@@ -185,7 +185,7 @@ class ServerReplicasTest < Minitest::Test
     plan = Citron::Router::Plan.new(1, 0, 2, 'K', 100)
     router = Object.new
     router.define_singleton_method(:plan) { |free, request| (@requests ||= []) << request; plan }
-    %i[claim_home release_home].each { |name| router.define_singleton_method(name) { |_| nil } }
+    %i[claim_home release_home check picky?].each { |name| router.define_singleton_method(name) { |_| nil } }
     @server.instance_variable_set(:@router, router)
     a = Thread.new { post(prompt_cache_key: 'K') }
     assert_equal 'K', @caches[1].started.pop
