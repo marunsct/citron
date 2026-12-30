@@ -22,6 +22,7 @@ module Citron
 
     # The listener: routes, request bodies and how failures are answered.
     module Http
+      # ui: the directory of the chat UI, or nil to serve without one.
       def http(host, port, ui)
         server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
           DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
@@ -29,6 +30,7 @@ module Citron
         %w[/v1 /props /slots /health /tools /metrics /stats /dashboard].each do |prefix|
           server.mount_proc(prefix) { |req,res| handle(req,res) }
         end
+        server.mount_proc('/') { |req,res| handle(req,res) } unless ui
         server
       end
 

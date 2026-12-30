@@ -32,17 +32,17 @@ module Citron
     CANCEL_WAIT_SECONDS = 15
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
-      ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
-      raise ArgumentError, 'Build the llama.cpp chat UI with rake chat_ui' unless ui
+      ui = ui_dir
       log = RequestLog.new(options.delete(:request_log), hours: options.delete(:request_log_hours) || RequestLog::DEFAULT_HOURS)
       # The server's own log goes to hourly files beside the request log too.
       $stderr = log.tee($stderr)
       app = new(path, request_log: log, **options)
       server = app.http(host, port, ui)
       yield server, app if block_given?
-      url_host = host.include?(':') ? "[#{host}]" : host
+      url = "http://#{host.include?(':') ? "[#{host}]" : host}:#{server.config[:Port]}"
       app.start_snapshots
-      warn "Citron chat UI at http://#{url_host}:#{port}/, dashboard at http://#{url_host}:#{port}/dashboard"
+      warn 'citron: the chat UI is not built (rake chat_ui); serving the API and the dashboard without it' unless ui
+      warn "Citron #{ui ? "chat UI at #{url}/" : "API at #{url}/v1"}, dashboard at #{url}/dashboard"
       warn format('citron: request log in %s, kept %g hours (%d records loaded)', log.dir, log.hours, log.size) if log.dir
       server.start
     ensure
@@ -50,6 +50,9 @@ module Citron
       log&.close
       $stderr = $stderr.instance_variable_get(:@io) if $stderr.is_a?(RequestLog::Tee)
     end
+
+    # Where the bundled chat UI was built, or nil.
+    def self.ui_dir = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
 
     # What a disk entry is only valid for: the model and drafter files and
     # the options that change the cached states.
@@ -70,6 +73,10 @@ module Citron
       # soon as the first is ready.
       # loop_context: with looped, the adapter runs only for requests that ask
       # for it (loop_passes: 3), up to this many tokens each; without it, for all.
+      # engine: makes the prompt cache of each replica from its index, its GPU
+      # index, the tokens a slot holds and the slots; by default a PromptCache
+      # with the options here. With another engine (test/support/fake_engine.rb)
+      # the file at path need only hold a vocabulary.
       def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: nil,
                      cache_limit: nil,
                      cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
@@ -77,7 +84,7 @@ module Citron
                      batch_speculate: false, cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
                      cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true, cache_disk_overflow: 0,
                      share_prefixes: true, stable_prefill: false, stable_draft_window: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS,
-                     loop_context: nil, loop_draft: true, **sampling_options)
+                     loop_context: nil, loop_draft: true, engine: nil, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
         @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
         @started_at = Time.now
@@ -93,7 +100,7 @@ module Citron
         # Like llama-server, the slots split the context between them.
         @capacity = context_size / parallel
         @quantum = quantum
-        Generation.validate_model(@model, @capacity)
+        Generation.validate_model(@model, @capacity) unless engine
         @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
         @draft = draft
         raise ArgumentError, 'loop-on-request needs an adapter: add --looped FILE' if loop_context && !looped
@@ -124,14 +131,17 @@ module Citron
           @store.overflow = (cache_disk_overflow.to_f*1024**3).to_i
           warn format('citron: prompt cache disk tier at %s, %d entries from earlier runs', cache_disk, @store.disk.size)
         end
-        @replicas = gpus.each_with_index.map do |gpu, i|
+        engine ||= lambda do |_index, gpu, capacity, slots|
           # --cache-sessions counts per GPU: the store is shared.
-          cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:cache_sessions*gpus.size,
-                                  store:@store,images:@images,slots:parallel,batched:batch_decode,draft_batch_min:draft_batch_min,
-                                  draft_batch_adapt:draft_batch_adapt,batch_speculate:batch_speculate,sync:cache_sync,
-                                  pins:pin_prefixes,share:share_prefixes,draft_window:stable_draft_window,
-                                  stable:(stable_prefill.is_a?(Integer) ? stable_prefill : (PromptCache::FINE_SPACING if stable_prefill)),
-                                  loop_context:@loop_context,loop_draft:loop_draft)
+          PromptCache.new(@model,@vocab,capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:cache_sessions*gpus.size,
+                          store:@store,images:@images,slots:slots,batched:batch_decode,draft_batch_min:draft_batch_min,
+                          draft_batch_adapt:draft_batch_adapt,batch_speculate:batch_speculate,sync:cache_sync,
+                          pins:pin_prefixes,share:share_prefixes,draft_window:stable_draft_window,
+                          stable:(stable_prefill.is_a?(Integer) ? stable_prefill : (PromptCache::FINE_SPACING if stable_prefill)),
+                          loop_context:@loop_context,loop_draft:loop_draft)
+        end
+        @replicas = gpus.each_with_index.map do |gpu, i|
+          cache = engine.call(i, gpu, @capacity, parallel)
           idle = -> { cache.sync_step } if cache_sync
           # One GPU loads lazily on its first request, as before.
           Replica.new(i, cache, SlotScheduler.new(parallel, quantum: quantum, name: multi ? "citron-gpu#{gpu}" : 'citron-gpu', idle: idle),
