@@ -1,3 +1,4 @@
+require_relative '../compute'
 require_relative '../replica'
 require_relative '../scheduler'
 
@@ -84,7 +85,7 @@ module Citron
 
       def try_again(replica)
         worth_it = begin
-          @retry_check.nil? || @retry_check.call(replica)
+          @retry_check ? @retry_check.call(replica) : room?(replica)
         rescue StandardError => e
           warn "citron #{replica.label}: could not tell whether the model fits: #{e.message}"
           true
@@ -98,6 +99,18 @@ module Citron
           end
         end
         settle(replica)
+      end
+
+      # Whether the memory plan fits the GPU, so that reading the weights again
+      # may be worth it. Its budget counts what other programs hold, not what
+      # is left here of the last attempt, which the next one frees first.
+      # Unknown, or --no-vram-check: worth a try.
+      def room?(replica)
+        plan = @plan&.at(replica.index) or return true
+        settings = @config&.fetch(:values) || {}
+        return true if settings['vram-check'] == false
+        device = Compute.devices.find { |d| d[:index] == plan[:gpu] } or return true
+        plan[:total] + settings.fetch('vram-reserve', 0)*1024**2 <= (device[:budget] || device[:heap])
       end
 
       def load_lock = @load_lock ||= Mutex.new

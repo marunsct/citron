@@ -78,9 +78,9 @@ module Citron
       # soon as the first is ready.
       # loop_context: with looped, the adapter runs only for requests that ask
       # for it (loop_passes: 3), up to this many tokens each; without it, for all.
-      # config, plan: for /props to show; nothing here depends on them.
-      # config: every setting's value, and where those that somebody gave
-      # come from (Config#to_h and #sources). plan: Setup#to_a.
+      # config, plan: for /props to show, and to tell whether a GPU has room for
+      # the model again. config: every setting's value, and where those that
+      # somebody gave come from (Config#to_h and #sources). plan: Setup#to_a.
       # engine: makes the prompt cache of each replica from its index, its GPU
       # index, the tokens a slot holds and the slots; by default a PromptCache
       # with the options here. With another engine (test/support/fake_engine.rb)
@@ -88,7 +88,7 @@ module Citron
       # gpu_fail_after, gpu_retry: failures in a row that take a GPU out of
       # service, and seconds between attempts to load it again (0: never, for
       # either). retry_check: called with the replica before an attempt; false
-      # skips it, such as while another program holds the GPU's memory.
+      # skips it. By default: whether plan fits the GPU (Service#room?).
       # retry_after: the Retry-After of a refused request, in seconds or :auto.
       def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: nil,
                      cache_limit: nil,

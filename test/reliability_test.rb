@@ -163,6 +163,33 @@ class ReliabilityTest < Minitest::Test
     end
   end
 
+  # Another program holds most of the second GPU: its weights are only read
+  # again once what the server planned to take is there.
+  def test_a_failed_gpu_is_tried_once_the_memory_plan_fits
+    gib = 1024**3
+    devices = [1, 2].map { |i| {index: i, heap: 24*gib, budget: 24*gib, usage: 0} }
+    plan = [1, 2].map { |gpu| {gpu: gpu, total: 20*gib, available: 24*gib} }
+    listed = 0
+    Citron::Compute.stub(:devices, -> { listed += 1; devices }) do
+      setup = ->(engine) { engine.fail_load = lost if engine.gpu == 2 }
+      config = {values: {'vram-check' => true, 'vram-reserve' => 1024}, given: {}}
+      devices[1][:budget] = 20*gib
+      open(setup: setup, gpu_retry: 0.01, plan: plan, config: config) do |rig, _, second|
+        rig.wait_until { listed >= 3 }
+        assert_equal 1, second.loads
+        second.fail_load = nil
+        # What this process holds itself is in its budget, and does not count.
+        devices[1].update(budget: 21*gib, usage: 13*gib)
+        rig.wait_until { states(rig) == %w[ready ready] }
+      end
+      # Nothing to go by: try.
+      [{plan: plan, config: {values: {'vram-check' => false}, given: {}}}, {plan: []}, {}, {plan: plan.map { |p| {**p, gpu: 7} }}].each do |options|
+        devices[1][:budget] = 0
+        open(setup: setup, gpu_retry: 0.01, **options) { |rig, _, other| rig.wait_until { other.loads >= 2 } }
+      end
+    end
+  end
+
   def test_a_gpu_that_could_not_load_at_startup_is_tried_again
     setup = ->(engine) { engine.fail_load = lost if engine.gpu == 1 }
     open(setup: setup, gpu_retry: 0.05) do |rig, first|
