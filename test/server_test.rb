@@ -381,6 +381,23 @@ class ServerTest < Minitest::Test
     assert_equal 'low', header.({prompt_cache_key: 'a', reasoning_effort: 'low', reasoning_budget_tokens: 256})[0]
   end
 
+  def test_a_keys_looped_conversation_keeps_an_effort_line_of_its_own
+    @server.instance_variable_set(:@reasoning, 'high')
+    @server.instance_variable_set(:@end_thinking, 1)
+    @server.instance_variable_set(:@looped, true)
+    @server.instance_variable_set(:@loop_context, 100)
+    header = lambda do |**params|
+      seen = nil
+      status, _ = request({messages: [{role: 'user', content: 'Hi'}], prompt_cache_key: 'a', **params}, pieces: ['x']) { |sampling, _, _| seen = sampling.header_effort }
+      assert_equal 200, status
+      seen
+    end
+    assert_equal 'low', header.(reasoning_effort: 'low')
+    assert_equal 'xhigh', header.(reasoning_effort: 'xhigh', loop_passes: 3)
+    assert_equal 'low', header.(reasoning_effort: 'none')
+    assert_equal 'xhigh', header.(reasoning_effort: 'none', loop_passes: 3)
+  end
+
   def test_reasoning_budget_fields_and_reasoning_tokens
     @server.instance_variable_set(:@reasoning, 'high')
     @server.instance_variable_set(:@end_thinking, 1)

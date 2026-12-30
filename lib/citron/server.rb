@@ -622,7 +622,10 @@ module Citron
       options[:top_k] = Sampling::MAX_TOP_K if options.key?(:top_k) && !options[:top_k].between?(1, Sampling::MAX_TOP_K)
       cache_key = data.fetch('prompt_cache_key',conversation_id)
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
-      effort, header_effort = efforts(data, cache_key) if chat
+      # A key's looped conversation is another one, with a first line of its own.
+      loops = looping ? passes : 1
+      header_key = PromptCache.loop_key(cache_key, loops)
+      effort, header_effort = efforts(data, header_key) if chat
       sampling = Sampling.new(reasoning: effort, header_effort: header_effort, draft: @draft, **@sampling_options.merge(options))
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), keep_tools: stable_header?) if chat
       sampling = steer(sampling, data, conversation)
@@ -657,7 +660,7 @@ module Citron
       # What leads a chat prompt: a request that changes it shares no prefix
       # with the previous one. Only used to explain cache misses.
       header = [sampling.header_effort, conversation.tools].hash if chat
-      remember_header(cache_key, sampling.header_effort) if chat && reuse
+      remember_header(header_key, sampling.header_effort) if chat && reuse
       timings = Timings.new
       # Take a place in line before any response starts, so a full queue is a 503.
       if looping
@@ -673,7 +676,6 @@ module Citron
                     effort: effort, stream: stream, prompt_tokens: ids.size, limit: limit, timings: timings,
                     loop_passes: passes}
       socket = req.instance_variable_get(:@socket) if req.instance_variable_defined?(:@socket)
-      loops = looping ? passes : 1
       routing = Router::Request.new(PromptCache.loop_key(cache_key, loops), replicas.size > 1 && reuse ? PromptCache.chain(ids) : nil, reuse, loops)
       plan = nil
       generate = proc do |on_position = nil, &emit|
