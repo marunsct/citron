@@ -35,7 +35,7 @@ module Citron
     #   loops         passes for this request alone, 1 where the server chooses
     #   options       reuse, seed, stops, effort, thinking (whether the reply
     #                 opens with reasoning), budget (of reasoning tokens) and
-    #                 passes; and for the encoder timings_per_token,
+    #                 passes, and tokenize_ms for the log; and for the encoder timings_per_token,
     #                 return_progress and include_usage
     #   extensions    citron's own request fields
     #   call          its Call, if it came over HTTP
@@ -89,7 +89,9 @@ module Citron
         sampling = steer(sampling, data, conversation)
         text = chat ? conversation.prompt(sampling) : data['prompt']
         raise RequestError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
         ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
+        tokenize_ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
         ids = with_images(ids, conversation.images) if chat
         extensions = extensions(data)
         pin = extensions['cache_pin']
@@ -109,7 +111,8 @@ module Citron
                 header: ([sampling.header_effort, conversation.tools].hash if chat),
                 loops: loops, extensions: extensions, cache: {parts: parts, pin: (pin_position(ids, parts) if pin)}.compact,
                 options: {**reply, include_usage: stream_options['include_usage'], reuse: flag.('cache_prompt', true), seed: seed, stops: stops,
-                          effort: effort, thinking: chat && effort != 'off', budget: reasoning_budget(data), passes: passes})
+                          effort: effort, thinking: chat && effort != 'off', budget: reasoning_budget(data), passes: passes,
+                          tokenize_ms: tokenize_ms.round(2)})
       end
 
       # Queue job, generate its reply on the replica it gets and write it
@@ -150,7 +153,7 @@ module Citron
       def generate(job, encoder, timings, ticket, place, gone, on_position)
         entry = {id: job.id, started: Time.now.to_f, key: key_name(job.key),
                  effort: job.options[:effort], stream: job.stream, prompt_tokens: job.ids.size, limit: job.limit, timings: timings,
-                 loop_passes: job.options[:passes]}
+                 loop_passes: job.options[:passes], openings: openings(job.ids), tokenize_ms: job.options[:tokenize_ms]}
         entry[:client_id] = job.call.client_id if job.call&.client_id
         # Shown on the dashboard while it runs; logged when it ends.
         track(entry)
@@ -519,6 +522,7 @@ module Citron
       def log_request(entry, reason, usage, stats, ended, status: 'ok', **outcome)
         reasoning = usage&.dig(:completion_tokens_details, :reasoning_tokens)
         prompt = stats[:cache_n].to_i + stats[:prompt_n].to_i
+        cache = entry[:timings].cache_outcome if entry[:timings].respond_to?(:cache_outcome)
         record = {id: entry[:id], client_id: entry[:client_id], status: status, **outcome, requeued: entry[:requeued], finish_reason: reason, gpu: entry[:gpu], key: entry[:key], effort: entry[:effort],
                   stream: entry[:stream], duration_ms: ((Time.now.to_f - entry[:started]) * 1000).round,
                   queue_ms: stats[:queue_ms]&.round, prompt_tokens: prompt.positive? ? prompt : entry[:prompt_tokens],
@@ -528,7 +532,8 @@ module Citron
                   decode_ms: stats[:predicted_ms].to_f.round, decode_per_second: stats[:predicted_per_second].to_f.round(1),
                   cache_path: stats[:cache_path], cache_reason: stats[:cache_reason], cache_diverged_at: stats[:cache_diverged_at],
                   cache_restored_at: stats[:cache_restored_at], cache_part: stats[:cache_part], cache_cause: stats[:cache_cause],
-                  cache_lost_tokens: stats[:cache_lost_tokens], draft_n: stats[:draft_n], draft_accepted: stats[:draft_n_accepted],
+                  cache_lost_tokens: stats[:cache_lost_tokens], history_tokens: cache&.history, discarded_tokens: cache&.discarded,
+                  openings: (entry[:openings] unless entry[:openings].to_h.empty?), tokenize_ms: entry[:tokenize_ms], draft_n: stats[:draft_n], draft_accepted: stats[:draft_n_accepted],
                   draft_batched_n: stats[:draft_batched_n], loop_passes: (entry[:loop_passes] if entry[:loop_passes].to_i > 1)}
         request_log.add(record.compact)
         true
@@ -549,6 +554,10 @@ module Citron
       # conversations show how much prompt they could share.
       OPENINGS = [2048, 4096, 8192, 16_384].freeze
 
+      def openings(ids)
+        OPENINGS.select { |n| ids.size > n }.to_h { |n| ["#{n / 1024}k", Digest::SHA256.hexdigest(ids[0, n].pack('l<*'))[0, 8]] }
+      end
+
       # One line per request: when it ended, how it waited, prefilled and
       # decoded, how the cache served it, and what drives its cost.
       def request_line(id, gpu, wait_ms, stats, timings, key, effort, usage, ids, ended = false)
@@ -566,8 +575,8 @@ module Citron
           notes << format('draft %d/%d accepted in %d rounds, %d batched', stats[:draft_n_accepted], stats[:draft_n],
                           stats[:draft_rounds], stats[:draft_batched_n])
         end
-        openings = OPENINGS.select { |n| ids.size > n }.map { |n| "#{n / 1024}k #{Digest::SHA256.hexdigest(ids[0, n].pack('l<*'))[0, 8]}" }
-        notes << "opening #{openings.join(' ')}" unless openings.empty?
+        shared = openings(ids).flatten
+        notes << "opening #{shared.join(' ')}" unless shared.empty?
         notes.empty? ? line : "#{line}; #{notes.join(', ')}"
       end
     end

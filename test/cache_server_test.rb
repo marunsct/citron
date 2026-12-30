@@ -103,6 +103,28 @@ class CacheServerTest < Minitest::Test
     assert_match(/missing required option: --model/, run.('--cache-sessions', '16'))
   end
 
+  # What a replay of the log needs to try other cache settings on it.
+  def test_the_request_log_can_be_replayed
+    serve do |rig, _, _|
+      talk = [msg('system', words('rule', 1200)), msg('user', words('task', 300))]
+      read(rig, talk)
+      read(rig, talk.first(1)+[msg('user', 'Something else.')])
+      first, second = rig.app.request_log.records
+      assert_equal %w[2k 4k], first['openings'].keys
+      assert_equal first['openings'], second['openings']
+      first['openings'].each_value { |hash| assert_match(/\A\h{8}\z/, hash) }
+      assert_includes rig.log, "opening 2k #{first['openings']['2k']} 4k #{first['openings']['4k']}"
+      assert_operator first['tokenize_ms'], :>, 0
+      assert_nil first['history_tokens']
+      assert_equal first['prompt_tokens'], second['history_tokens']
+      assert_equal second['history_tokens']-second['cache_diverged_at'], second['discarded_tokens']
+      # One whose client went away is logged with its openings too.
+      entry = {id: 'r', timings: Citron::Timings.new, openings: {'2k'=>'ab'}, tokenize_ms: 1.5, started: Time.now.to_f}
+      rig.app.send(:untrack, entry, Citron::Scheduler::Cancelled.new)
+      assert_equal [{'2k'=>'ab'}, 1.5], rig.app.request_log.records.last.values_at('openings', 'tokenize_ms')
+    end
+  end
+
   def test_a_client_releases_a_key
     serve do |rig, _, store|
       assert_includes rig.get('/props').json.dig('citron', 'features'), 'cache_release'
