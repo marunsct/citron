@@ -91,7 +91,10 @@ module Citron
         raise RequestError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
         ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
         ids = with_images(ids, conversation.images) if chat
-        limit = token_limit(data, ids, passes, loops)
+        extensions = extensions(data)
+        pin = extensions['cache_pin']
+        limit = token_limit(data, ids, passes, loops, pin)
+        parts = prompt_parts(conversation) if chat
         # Without --seed or a seed in the request, each request samples with its own.
         seed = data.fetch('seed') { @seed || SecureRandom.random_number(1 << 31) }
         raise RequestError, 'seed must be an integer' unless seed.is_a?(Integer)
@@ -104,7 +107,7 @@ module Citron
                 limit: limit, stream: stream, key: key,
                 # A request that changes these shares no prefix with the previous one.
                 header: ([sampling.header_effort, conversation.tools].hash if chat),
-                loops: loops, extensions: {}, cache: {parts: (prompt_parts(conversation) if chat)}.compact,
+                loops: loops, extensions: extensions, cache: {parts: parts, pin: (pin_position(ids, parts) if pin)}.compact,
                 options: {**reply, include_usage: stream_options['include_usage'], reuse: flag.('cache_prompt', true), seed: seed, stops: stops,
                           effort: effort, thinking: chat && effort != 'off', budget: reasoning_budget(data), passes: passes})
       end
@@ -294,8 +297,9 @@ module Citron
       end
 
       # The most tokens the reply may have: what the request asks for, within
-      # the room its prompt leaves.
-      def token_limit(data, ids, passes, loops)
+      # the room its prompt leaves. pin: citron.cache_pin, which only reads
+      # the prompt.
+      def token_limit(data, ids, passes, loops, pin = false)
         if loops > 1 && ids.length >= @loop_context
           raise LoopRefused.new("prompt has #{ids.length} tokens; with loop_passes #{passes} a request may hold #{@loop_context}", 'loop_context_exceeded')
         end
@@ -309,6 +313,10 @@ module Citron
         pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
         limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', @max_output_tokens || room) } }
         limit = room if limit == -1 && !data.key?('max_completion_tokens')
+        if pin
+          raise RequestError.new('citron.cache_pin needs n_predict or max_tokens 0', param: 'citron.cache_pin') unless limit == 0
+          return limit
+        end
         raise RequestError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
         [room, limit].min
       end

@@ -406,11 +406,17 @@ module Citron
     # tools), only used to explain misses (CacheStats).
     # parts: the prompt's messages (CacheMiss::Parts), for the same purpose.
     # loops: passes through the looped layers (see loop_context).
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, header: nil, loops: 1, parts: nil, &emit)
+    # pin: with limit 0, read only this many tokens (down to the grid) and
+    # keep them as a pin at once, for the conversations about to start with
+    # them. Without room for pins the whole prompt is read as usual.
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, header: nil, loops: 1, parts: nil, pin: nil, &emit)
       raise LoopError, "cannot run #{loops} passes" unless loops == 1 || (@loop_context && loops == Qwen4Verifier::LOOPS)
       raise LoopError, "a looped prompt may have #{@loop_context} tokens" if loops > 1 && ids.size > @loop_context
       capacity = loops > 1 ? @loop_context : @capacity
       key = PromptCache.loop_key(key, loops)
+      asked = pin
+      pin = pin && limit.zero? ? pinnable(ids, pin) : 0
+      ids = ids.first(pin+1) if pin.positive?
       forget_dropped_shadows
       @store.unrelease(key) if key
       stats = @store.stats
@@ -452,7 +458,8 @@ module Citron
       run_prompt(slot, ids)
       mark_dirty(slot, @rewritten ? 0 : position)
       # Other requests plan their own during this one's pauses.
-      opening = @opening
+      opening = pin.positive? ? pin : @opening
+      outcome = @outcome
       Profile.time('turn/rewind') do
         unless position == @target.position
           target_state, draft_state = saved_state(@checkpoints[position])
@@ -506,6 +513,11 @@ module Citron
           Profile.time('turn/checkpoint') { checkpoint(stop, ids, opening) }
         end
         yield_gpu.call if @target.position < boundary
+      end
+      if asked
+        # Served whole from the cache, the prompt never stopped to be pinned.
+        checkpoint(pin, ids, pin) if pin.positive? && !@store.pinned?(ids.first(pin), layout)
+        outcome.pinned = pin.positive? && @store.pinned?(ids.first(pin), layout) ? pin : 0
       end
       if limit.zero?
         timings&.finish_prompt
@@ -580,6 +592,14 @@ module Citron
       end
       stats&.end_key(key)
       publish
+    end
+
+    # How many of the first n tokens of ids to pin; 0 for none. Fewer than
+    # SHARE_MIN are not worth the recurrent state kept with them.
+    private def pinnable(ids, n)
+      n = [n, ids.size-1].min
+      n -= n % @grid if @grid
+      @pin_limit.positive? && n >= SHARE_MIN && ids.first(n).none?(&:negative?) ? n : 0
     end
 
     # Whether prefill saves a checkpoint where it stopped.

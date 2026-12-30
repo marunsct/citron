@@ -5,7 +5,7 @@ require_relative '../errors'
 
 module Citron
   class Server
-    features << 'cache_release'
+    features << 'cache_release' << 'cache_pin'
 
     # What a client may tell the prompt cache, and ask it: requests of its
     # own under /v1/cache, and the citron.cache_pin field of a completion.
@@ -26,6 +26,20 @@ module Citron
         freed = store ? store.release([key, PromptCache.loop_key(key, Qwen4Verifier::LOOPS)]) : {released: 0, bytes: 0}
         res.body = JSON.generate(freed)
       end
+
+      # citron's own request fields, or {}; those it does not know are ignored.
+      def extensions(data)
+        fields = data.fetch('citron', {})
+        raise RequestError.new('citron must be an object', param: 'citron') unless fields.is_a?(Hash)
+        pin = fields.fetch('cache_pin', false)
+        raise RequestError.new('citron.cache_pin must be boolean', param: 'citron.cache_pin') unless [true, false].include?(pin)
+        fields
+      end
+
+      # The tokens of a prompt that citron.cache_pin keeps for every
+      # conversation that opens the same way: all but the reply's opening,
+      # which other conversations do not share.
+      def pin_position(ids, parts) = parts&.reply_at(ids) || ids.size-1
 
       # A JSON object that a request brings, or nil once it was answered.
       def json_body(req, res)

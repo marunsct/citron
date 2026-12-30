@@ -190,6 +190,70 @@ class CacheSharingTest < Minitest::Test
     end
   end
 
+  # A harness reads the opening its agents will share, pins it, and starts
+  # them: on any GPU, all at once, under any key.
+  def test_an_opening_pinned_on_request_serves_a_fan_out
+    opening = text(24_100)
+    [nil, 2048].each do |grid|
+      fake_caches(gpus: 2, slots: 4, pins: 2, stable: grid) do |caches, gpus, store|
+        position = grid ? 22_528 : 24_100
+        # The prompt ends in the reply's opening, which the agents replace.
+        2.times do
+          o = warm(caches[0], opening+[7, 8, 9], 'warm', pin: 24_100)
+          assert_equal position, o.pinned
+          assert_equal position, o.to_h[:cache_pinned_tokens]
+          assert_equal [position], store.pins.map { |pin| pin.tokens.size }
+        end
+        assert_equal position, gpus[0].prefilled # Once.
+        agents = Array.new(8) { opening+text(3000) }
+        fibers = agents.each_with_index.map do |ids, i|
+          Fiber.new { warm(caches[i % 2], ids, "agent#{i}", pause: -> { Fiber.yield }) }
+        end
+        fibers.each(&:resume) while fibers.tap { |list| list.select!(&:alive?) }.any?
+        ideal = position+8*(opening.size-position+2999)
+        assert_equal ideal, gpus.sum(&:prefilled)
+        assert_equal 8, store.stats.to_h[:pin_restores]
+      end
+    end
+  end
+
+  # A conversation already holds the opening, in its slot or parked.
+  def test_a_cached_opening_is_pinned_without_reading_it_again
+    opening = text(24_576)
+    [nil, 2048].each do |grid|
+      [false, true].each do |crowd|
+        fake_caches(slots: 2, pins: 2, stable: grid) do |(cache), (gpu), store|
+          warm(cache, opening+text(50), 'K')
+          crowd_out(cache) if crowd
+          before = gpu.prefilled
+          assert_equal 24_576, warm(cache, opening+[7], 'K', pin: 24_576).pinned
+          assert_equal before, gpu.prefilled
+          assert_equal [24_576], store.pins.map { |pin| pin.tokens.size }
+        end
+      end
+    end
+  end
+
+  def test_what_cannot_be_pinned_is_read_as_usual
+    ids = text(5000)
+    fake_caches do |(cache), (gpu), _| # No room for pins.
+      assert_equal 0, warm(cache, ids, 'K', pin: 4000).pinned
+      assert_equal 4999, gpu.tokens.size
+    end
+    fake_caches(pins: 2) do |(cache), (gpu), store|
+      assert_equal 0, warm(cache, ids, 'K', pin: 900).pinned # Too short.
+      picture = ids.dup.tap { |list| list[10] = -3 }
+      assert_equal 0, warm(cache, picture, 'P', pin: 4000).pinned
+      assert_equal 4999, gpu.tokens.size
+      assert_nil warm(cache, ids+[1], 'K').pinned
+      assert_empty store.pins
+    end
+    fake_caches(pins: 2, state: 60*1024**2, store: fake_store(ram_mib: 200)) do |(cache), _, store|
+      assert_equal 0, warm(cache, ids, 'K', pin: 4000).pinned # Over a quarter of the cache.
+      assert_empty store.pins
+    end
+  end
+
   # After a restart both agents' histories are on disk. The one that comes
   # back first must not use up the other's.
   def test_a_new_agent_leaves_its_siblings_history_on_disk_alone

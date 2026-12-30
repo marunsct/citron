@@ -98,6 +98,40 @@ class CacheServerTest < Minitest::Test
     end
   end
 
+  # Pinned: everything before the turn that the model is to write.
+  def test_a_client_pins_what_its_agents_will_share
+    shared = [msg('system', words('rule', 2000)), msg('user', words('context', 400))]
+    serve(cache: {pins: 2}) do |rig, _, store|
+      assert_includes rig.get('/props').json.dig('citron', 'features'), 'cache_pin'
+      asked = {messages: shared, tools: TOOLS, citron: {cache_pin: true}}
+      [{n_predict: 0}, {max_tokens: 0}, {max_completion_tokens: 0}].each do |limit|
+        reply = rig.chat(prompt_cache_key: 'warm', **asked, **limit)
+        assert_equal 200, reply.code, reply.body
+        assert_equal 0, reply.json.dig('usage', 'completion_tokens')
+        pinned = reply.json.dig('timings', 'cache_pinned_tokens')
+        assert_equal [pinned], store.pins.map { |pin| pin.tokens.size }
+        assert_operator pinned, :>, 5000
+      end
+      pinned = store.pins.first.tokens.size
+      timings = read(rig, shared+[msg('user', 'Your part: tests.')], key: 'agent', tools: TOOLS)
+      assert_equal ['pin', pinned, nil], timings.values_at('cache_path', 'cache_n', 'cache_pinned_tokens')
+      # A bare prompt is pinned whole, but for the token a reply starts from.
+      reply = rig.post('/v1/completions', {prompt: words('bare', 3000), n_predict: 0, citron: {cache_pin: true}})
+      assert_equal store.pins.last.tokens.size, reply.json.dig('timings', 'cache_pinned_tokens')
+
+      {'citron.cache_pin'=>[{citron: {cache_pin: 1}, n_predict: 0}, {citron: {cache_pin: true}}, {citron: {cache_pin: true}, max_tokens: 5}],
+       'citron'=>[{citron: 'pin', n_predict: 0}], nil=>[{max_tokens: 0}, {citron: {cache_pin: false}, max_tokens: 0}]}.each do |param, bodies|
+        bodies.each do |body|
+          reply = rig.chat(**body)
+          assert_equal [400, param], [reply.code, reply.error['param']], body.inspect
+        end
+      end
+      # Fields of citron that this server does not know, and a pin not asked for.
+      assert_equal 200, rig.chat(n_predict: 0, citron: {other: 1}).code
+    end
+    serve { |rig,| assert_equal 0, rig.chat(n_predict: 0, citron: {cache_pin: true}).json.dig('timings', 'cache_pinned_tokens') }
+  end
+
   def test_the_text_around_a_miss_is_for_this_machine_only
     path = '/stats/misses/text'
     serve { |rig,| assert_equal 404, rig.get(path).code }

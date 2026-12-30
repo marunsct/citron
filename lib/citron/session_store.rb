@@ -193,6 +193,9 @@ module Citron
       end
     end
 
+    # Whether a pin made for layout holds exactly prefix.
+    def pinned?(prefix, layout) = @lock.synchronize { @pins.any? { |pin| same_layout?(pin.layout, layout) && pin.tokens == prefix } }
+
     # Add a pin if it fits the budget (dropping shadows and older pins).
     def pin(entry, limit, cache)
       @lock.synchronize do

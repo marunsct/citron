@@ -44,13 +44,15 @@ module Citron
 
     # history: tokens of the history the prompt was compared with; cause
     # (CacheMiss::CAUSES) and part say what changed; lost: tokens prefilled
-    # that the cache would have served had it not.
-    Outcome = Struct.new(:path, :reason, :diverged_at, :restored_at, :recomputed, :discarded, :history, :cause, :part, :lost) do
+    # that the cache would have served had it not; pinned: where the request
+    # asked for a pin, the tokens it holds (0: there is none).
+    Outcome = Struct.new(:path, :reason, :diverged_at, :restored_at, :recomputed, :discarded, :history, :cause, :part, :lost, :pinned) do
       def to_h
         h = {cache_path: path, cache_reason: reason}
         h.merge!(cache_diverged_at: diverged_at, cache_restored_at: restored_at) if diverged_at
         h.merge!(cache_cause: cause, cache_lost_tokens: lost.to_i) if cause
         h[:cache_part] = part if part
+        h[:cache_pinned_tokens] = pinned if pinned
         h
       end
 
