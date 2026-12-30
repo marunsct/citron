@@ -98,7 +98,8 @@ class ReliabilityTest < Minitest::Test
     assert_empty router.instance_variable_get(:@places).select(&:started)
     assert_empty router.instance_variable_get(:@claims)
     app.replicas.each do |r|
-      %i[@jobs @active @waiting].each { |name| assert_empty r.slot_scheduler.instance_variable_get(name), name }
+      # A failed GPU that is tried again has a job now and then.
+      rig.wait_until { %i[@jobs @active @waiting].all? { |name| r.slot_scheduler.instance_variable_get(name).empty? } }
       assert_equal r.failed?, scheduler.instance_variable_get(:@disabled)[r.index]
     end
   end
