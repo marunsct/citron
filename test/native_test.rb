@@ -1,5 +1,6 @@
 require 'minitest/autorun'
 require 'tempfile'
+require_relative '../lib/citron/options'
 require_relative '../lib/citron'
 
 class NativeTest < Minitest::Test
@@ -51,9 +52,8 @@ class NativeTest < Minitest::Test
   # The message names options that exist.
   def test_a_full_gpu_names_the_options_that_shrink_it
     error = assert_raises(RuntimeError) { Citron::Compute.check(Citron::Compute::OUT_OF_DEVICE_MEMORY) }
-    help = File.read(File.expand_path('../bin/citron', __dir__))
     named = error.message.scan(/--[a-z-]+/)
     assert_includes named, '--loop-on-request'
-    named.each { |flag| assert_includes help, "'#{flag} " }
+    named.each { |flag| assert_includes Citron::Options::BY_NAME, flag.delete_prefix('--') }
   end
 end

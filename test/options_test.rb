@@ -1,0 +1,222 @@
+require 'minitest/autorun'
+require 'shellwords'
+require 'tempfile'
+require_relative '../lib/citron/options'
+require_relative '../lib/citron/server'
+
+class OptionsTest < Minitest::Test
+  include Citron
+  GGUF_FILE = File.expand_path('../deps/llama.cpp/models/ggml-vocab-qwen35.gguf', __dir__)
+  PLAIN = {context_size: 262_144, gpu_index: nil, draft: nil, looped: nil, langfix: false}.freeze
+
+  def resolve(line, **options) = Options.resolve(line.shellsplit, devices: -> { [] }, **options)
+
+  def with_file(text)
+    Tempfile.create(['citron', '.yml']) do |file|
+      file.write(text)
+      file.flush
+      yield file.path
+    end
+  end
+
+  def file(text, line = '') = with_file(text) { |path| resolve("--config #{path} #{line}") }
+
+  def error(line)
+    assert_raises(Options::Error) { resolve(line) }.message
+  end
+
+  # What bin/citron passed on before it read a table, recorded from it.
+  def test_command_lines_mean_what_they_always_did
+    draft = GGUF_FILE
+    {
+      '--listen --model M' => {},
+      # Two cards with four slots each.
+      "--listen 2001 --gpu 1,2 --parallel 4 --context-size 680000 --model M --draft #{draft} --cache-size 40960 --cache-sessions 16 " \
+      '--pin-prefixes 8 --stable-prefill --batch-speculate --cache-disk DIR --cache-disk-size 65536 --cache-disk-ttl 24 --request-log DIR' =>
+        {host: '127.0.0.1', port: 2001, gpu_index: [1, 2], parallel: 4, context_size: 680_000, draft: draft, cache_ram: 40_960, cache_sessions: 16,
+         pin_prefixes: 8, stable_prefill: true, batch_speculate: true, cache_disk: 'DIR', cache_disk_mib: 65_536, cache_disk_ttl: 24.0, request_log: 'DIR'},
+      "--listen 0.0.0.0:9000 --model M --looped A --loop-on-request --no-loop-draft --draft #{draft} --parallel 4 --context-size 680000" =>
+        {host: '0.0.0.0', port: 9000, looped: 'A', loop_context: 65_536, loop_draft: false, draft: draft, parallel: 4, context_size: 680_000},
+      '--listen [::1]:9000 --model M --gpu 0 --stable-prefill 512 --loop-on-request 32768 --looped A --langfix --no-batch-decode --slot-quantum 64' =>
+        {host: '::1', port: 9000, gpu_index: 0, stable_prefill: 512, loop_context: 32_768, looped: 'A', langfix: true, batch_decode: false, quantum: 64},
+      '--listen --model M --cache-storage file --cache-size 0 --cache-size-max 100 --no-share-prefixes --no-stable-header --cache-disk-overflow 2 ' \
+      '--cache-disk-save-seconds 3 --shutdown-grace 1 --no-cache-sync --request-log-hours 2 --queue-depth 0 --model-id x --draft-batch-min 3 ' \
+      '--draft-batch-adapt --stable-prefill-draft-window' =>
+        {cache_storage: :file, cache_ram: 0, cache_limit: 100, share_prefixes: false, stable_header: false, cache_disk_overflow: 2.0, cache_disk_save: 3.0,
+         shutdown_grace: 1.0, cache_sync: false, request_log_hours: 2.0, queue_depth: 0, model_id: 'x', draft_batch_min: 3, draft_batch_adapt: true,
+         stable_draft_window: true},
+      '--listen --model M --reasoning low --reasoning-temperature 0.9 --top-p 0.9 --top-k 5 --min-p 0.1 --presence-penalty -1 --repetition-penalty 1.2 ' \
+      '--seed 0x10 --max-output-tokens 1_000' =>
+        {reasoning: 'low', reasoning_temperature: 0.9, top_p: 0.9, top_k: 5, min_p: 0.1, presence_penalty: -1.0, repetition_penalty: 1.2, seed: 16,
+         max_output_tokens: 1000},
+      # Shortened names, = and the last of several.
+      '--listen=99 --mode=M --para 2 --parallel 3 --stable-prefill 512 --stable-prefill' => {host: '127.0.0.1', port: 99, parallel: 3, stable_prefill: true}
+    }.each do |line, options|
+      expected = ['M', PLAIN.merge(max_output_tokens: nil, **options)]
+      assert_equal expected, resolve(line).check!.server_arguments, line
+    end
+  end
+
+  def test_generation_from_stdin_gets_what_it_always_did
+    line = '--model M --draft D --context-size 8192 --dflash2-width 4 --no-dflash2-adaptive --prefill-batch 512 --raw-prompt ' \
+           '--max-output-tokens 10 --seed 3 --temperature 0 --repetition-penaly 1.1'
+    expected = ['M', 10, PLAIN.merge(context_size: 8192, draft: 'D', dflash2_width: 4, dflash2_adaptive: false, prefill_batch: 512, raw_prompt: true,
+                                     seed: 3, temperature: 0.0, repetition_penalty: 1.1)]
+    assert_equal expected, resolve(line).check!.generation_arguments
+  end
+
+  def test_mistakes_on_the_command_line
+    ['--listen 70000', '--listen a:b', '--gpu 1,1', '--gpu 1,', '--stable-prefill 100', '--loop-on-request 0', '--cache-sessions 0', '--context-size 0',
+     '--mmproj /nope', '--bogus', '--parallel', '--reasoning loud', '--slots 0', '--slots 4x', '--slots x4', '--slots 1=4,1=5', 'extra'].each do |line|
+      assert_raises(OptionParser::ParseError, line) { resolve("--model M #{line}") }
+    end
+    e = assert_raises(OptionParser::ParseError) { resolve('--slot-quantum 0') }
+    assert_equal 'invalid argument: --slot-quantum slot-quantum must be positive', e.message
+    {'--listen' => /--model PATH/, '--model M --parallel 2' => /Server options require --listen/, '--model M --gpu 1,2' => /list of GPUs requires/,
+     '--listen --model M --raw-prompt' => /Stdin generation options/, '--listen --model M --draft /nope' => /draft file not found/}.each do |line, message|
+      e = assert_raises(Options::Usage, line) { resolve(line).check! }
+      assert_match message, e.message
+      assert_equal 1, e.status
+    end
+  end
+
+  # Where the table names a default, it is the one that applies.
+  def test_the_defaults_are_the_servers_own
+    source = File.read(File.expand_path('../lib/citron/server/boot.rb', __dir__))
+    keywords = source[/def initialize\((path, .*?)\*\*sampling_options\)/m, 1].scan(/(\w+): ([\w:.]+)/).to_h { |name, text| [name.to_sym, eval("module ::Citron; class Server; #{text}; end; end")] }
+    table = Options::TABLE.select { |option| option.to == :server }
+    assert_operator table.size, :>, 25
+    table.each do |option|
+      assert keywords.key?(option.key), "Server.new takes no #{option.key}"
+      own = keywords[option.key]
+      next assert_nil(own, option.name) if option.default.respond_to?(:call)
+      assert_equal option.default || false, own || false, option.name
+    end
+    one, two = resolve(''), resolve('--gpu 1,2')
+    assert_equal [Server::DEFAULT_CACHE_MIB]*2, [one['cache-size'], one['cache-size-max']]
+    assert_equal [Server::DEFAULT_MULTI_GPU_CACHE_MIB, Server::DEFAULT_MULTI_GPU_CACHE_LIMIT_MIB], [two['cache-size'], two['cache-size-max']]
+    assert_equal 40_960, resolve('--gpu 1,2 --cache-size 40960')['cache-size-max']
+    assert_equal Server::DEFAULT_LOOP_CONTEXT, Options::BY_NAME['loop-on-request'].bare
+    [%w[high], %w[off]].each do |effort,|
+      sampling, config = Sampling.new(reasoning: effort), resolve("--reasoning #{effort}")
+      %w[temperature top-p top-k min-p presence-penalty repetition-penalty].each do |name|
+        assert_equal sampling.public_send(name.tr('-', '_')), config[name], "#{name} with reasoning #{effort}"
+      end
+    end
+  end
+
+  def test_a_flag_beats_the_file_which_beats_the_preset
+    text = "preset: agents-12\nqueue-depth: 3\ncache-size: 100\nslot-quantum: 16\n"
+    config = file(text, '--listen --gpu 1,2 --slot-quantum 8')
+    assert_equal [8, :flag], [config['slot-quantum'], config.source('slot-quantum')]
+    assert_equal [3, :file], [config['queue-depth'], config.source('queue-depth')]
+    assert_equal [6, :preset], [config.slots, config.source('slots')]
+    assert_equal [5.0, :default], [config['shutdown-grace'].to_f, config.source('shutdown-grace')]
+    assert_equal 4, file(text, '--preset agents-8').slots
+    assert_equal 7, file("slots: 7\n", '--preset agents-8').slots
+    # What a preset implies: a queue and sessions that follow the slots.
+    config = resolve('--gpu 1,2 --preset agents-16')
+    assert_equal [8, 85_000, 680_000, 32, 16], [config.slots, config.slot_context, config.context_size, config['queue-depth'], config['cache-sessions']]
+    assert_equal [2, 4], resolve('--preset long').then { |c| [c['queue-depth'], c['cache-sessions']] }
+    assert_equal [8, 4], resolve('--slots 8').then { |c| [c['queue-depth'], c['cache-sessions']] }
+  end
+
+  def test_every_built_in_preset
+    shapes = {'agents-8' => [4, 170_000], 'agents-12' => [6, 113_000], 'agents-16' => [8, 85_000], 'agents-16-wide' => [8, 100_000], 'long' => [1, 262_144]}
+    assert_equal shapes, Presets::BUILT_IN.keys.to_h { |name| resolve("--preset #{name}").then { |c| [name, [c.slots, c.slot_context]] } }
+    assert_equal({parallel: 4, queue_depth: 8, cache_sessions: 8, loop_context: 65_536},
+                 resolve('--listen --model M --looped A --preset agents-8+loop').server_arguments.last.slice(:parallel, :queue_depth, :cache_sessions, :loop_context))
+    assert_match(/add --looped/, assert_raises(Options::Error) { resolve('--listen --model M --preset agents-8+loop').check! }.message)
+    assert_match(/unknown preset 'agents8'.*'agents-8'/, error('--preset agents8'))
+    assert_match(/only \+loop/, error('--preset agents-8+fast'))
+  end
+
+  def test_slots_and_their_context
+    shape = ->(line) { resolve(line).then { |c| [c.slots, c.slot_context, c.context_size] } }
+    assert_equal [4, 65_536, 262_144], shape['--slots 4']
+    assert_equal shape['--slots 4'], shape['--parallel 4']
+    assert_equal [4, 170_000, 680_000], shape['--slots 4x170000']
+    assert_equal shape['--slots 4x170000'], shape['--slots 4 --slot-context 170000']
+    assert_equal shape['--slots 4x170000'], shape['--parallel 4 --context-size 680000']
+    # Whoever comes first decides which of the two contexts counts.
+    assert_equal [4, 25_000, 100_000], shape['--preset agents-8 --context-size 100000']
+    assert_equal [2, 170_000, 340_000], shape['--preset agents-8 --slots 2']
+    assert_equal [4, 1000, 4000], file("context-size: 680000\nslots: 4\n", '--slot-context 1000').then { |c| [c.slots, c.slot_context, c.context_size] }
+    assert_match(/not both/, error('--slot-context 5 --context-size 5'))
+    assert_match(/not both/, error('--slots 4 --parallel 4'))
+    assert_match(/leave out --context-size/, error('--slots 4x5 --context-size 20'))
+    assert_match(/each GPU by itself/, error('--slots 1=4x170000,2=8x85000'))
+    assert_equal({1 => Options::Slots.new(4, 170_000), 2 => Options::Slots.new(8, 85_000)}, Options.parse_slots('1=4x170000,2=8x85000'))
+    assert_raises(Options::Error) { resolve('--listen --model M --slots 5 --context-size 4').check! }
+  end
+
+  def test_a_config_file_reads_values_as_flags_do
+    # YAML by itself makes 12 of 1,2 and false of off.
+    config = file("listen: 0.0.0.0:8080\nmodel: ~/target.gguf\ngpu: 1,2\nreasoning: off\nstable-prefill: true\nbatch-decode: no\nseed: 0x10\n")
+    model, options = config.server_arguments
+    assert_equal File.join(Dir.home, 'target.gguf'), model
+    assert_equal({host: '0.0.0.0', port: 8080, gpu_index: [1, 2], reasoning: 'off', stable_prefill: true, batch_decode: false, seed: 16},
+                 options.slice(:host, :port, :gpu_index, :reasoning, :stable_prefill, :batch_decode, :seed))
+    json = file('{"listen": 9000, "gpu": [1, 2], "model": "m"}')
+    assert_equal [[1, 2], 9000], json.server_arguments.last.values_at(:gpu_index, :port)
+    assert_empty file("# nothing\n").sources.except('config')
+  end
+
+  def test_an_option_without_its_value_takes_the_one_below
+    text = "listen: 0.0.0.0:8080\nstable-prefill: 512\nloop-on-request: false\n"
+    options = file(text, '--model M --listen --stable-prefill').server_arguments.last
+    assert_equal ['0.0.0.0', 8080, 512], options.values_at(:host, :port, :stable_prefill)
+    refute options.key?(:loop_context)
+    assert_equal true, file("stable-prefill: false\n", '--listen --model M --stable-prefill').server_arguments.last[:stable_prefill]
+    refute file("listen: no\n").listen?
+  end
+
+  def test_presets_of_a_config_file
+    text = "looped: A\npresets:\n  night:\n    slots: 8x90000\n    pin-prefixes: 4\n"
+    config = file(text, '--preset night+loop')
+    assert_equal [8, 90_000, 4, 65_536], [config.slots, config.slot_context, config['pin-prefixes'], config['loop-on-request']]
+    assert_equal 'night+loop', config.preset
+    assert_match(/built-in/, assert_raises(Options::Error) { file("presets:\n  long:\n    slots: 2\n") }.message)
+    assert_match(/cannot name another/, assert_raises(Options::Error) { file("presets:\n  a:\n    preset: long\n") }.message)
+  end
+
+  def test_mistakes_in_a_config_file_name_their_line
+    {"seed: 1\nparalel: 4\n" => /:2: unknown setting 'paralel'. Did you mean 'parallel'\?/,
+     "no-batch-decode: true\n" => /:1: .*Write batch-decode: false/,
+     "gpus:\n  1:\n    slots: 4\n" => /:2: gpus: needs per-GPU slots/,
+     "model:\n" => /:1: model has no value/, "slots: 0\n" => /:1: slots: 0 is not a valid value \(expected N/,
+     "langfix: 5\n" => /langfix takes true or false/, "seed: x\n" => /seed: x is not/, "slots: [1, 2]\n" => /takes one value/,
+     "seed: 1\nseed: 2\n" => /:2: seed is there twice/, "print-config: true\n" => /belongs on the command line/,
+     "a: [\n" => /flow node/, "- 1\n" => /expected settings/, "model: *x\n" => /takes one value|alias/, "--- 1\n--- 2\n" => /one YAML document/}.each do |text, message|
+      e = assert_raises(Options::Error, text) { file(text) }
+      assert_match message, e.message
+      assert_equal 78, e.status
+    end
+    assert_empty file("gpus: {}\npresets:\n").sources.except('config')
+    assert_match(/cannot read the config file/, error('--config /nope'))
+  end
+
+  def test_gpu_all_takes_every_card_by_its_link
+    gpu = ->(index, type: :discrete, usable: true) { {index: index, name: 'GPU', type: type, usable: usable, preferred: false, pci: nil} }
+    choose = ->(*list) { Options.resolve(%w[--gpu all], devices: -> { list }).gpus }
+    assert_equal [1, 2], choose[gpu[0, type: :integrated], gpu[1], gpu[2], gpu[3, usable: false]]
+    assert_equal [0], choose[gpu[0, type: :integrated]]
+    assert_match(/found no RDNA3/, error('--gpu all'))
+    assert_equal [:all], resolve('--gpu all --print-config').gpus
+    assert resolve('--gpu all --list-gpus')['list-gpus']
+  end
+
+  def test_props_show_no_directories
+    config = resolve('--listen --model /home/me/models/M.gguf --request-log /var/log/citron --pin-prefixes 8')
+    assert_equal ['M.gguf', 'citron', 8, '127.0.0.1:8080', nil], config.to_h.values_at('model', 'request-log', 'pin-prefixes', 'listen', 'cache-disk')
+    assert_equal({'model' => :flag, 'request-log' => :flag, 'pin-prefixes' => :flag, 'listen' => :flag}, config.sources)
+    refute_match %r{/home|/var}, config.to_h.to_s
+  end
+
+  def test_help_and_the_list_of_options
+    long = Options.help.lines.map(&:chomp).select { |line| line.size > 100 }
+    assert_empty long, 'keep help short, and put the rest under more'
+    Options::TABLE.each { |option| assert_includes Options.help, option.spellings.first }
+    assert_equal Options.markdown, File.read(File.expand_path('../docs/options.md', __dir__), encoding: 'UTF-8'), 'run rake docs'
+  end
+end

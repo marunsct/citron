@@ -79,6 +79,12 @@ task reference: :submodule do
   sh(*cxx, 'diagnostics/bench-matvec.cpp', '-o', 'build/bench-matvec', *libs, '-lggml-vulkan', '-lggml-base')
 end
 
+desc 'Write docs/options.md from the table in lib/citron/options.rb'
+task :docs do
+  require_relative 'lib/citron/options'
+  File.write('docs/options.md', Citron::Options.markdown)
+end
+
 desc 'Run the Ruby tests'
 task test: :native do
   # Some read this repository's files, which are UTF-8, as text.
