@@ -199,6 +199,9 @@ module Citron
     # were parked nowhere, which explains the next miss of each.
     private def lose_graph
       (0...@slots).each { |s| @store.stats.lost(slot_key(s), slot_tokens(s).size) } if @target
+    rescue StandardError
+      # The failure is what the requests must hear of.
+      nil
     ensure
       release_graph
     end
