@@ -2,7 +2,7 @@
 
 `rake test` runs without a GPU and without a model. What only a card can prove is listed here. `rake gpu_checks` prints the list, `RUN=1 rake gpu_checks` runs it, and `ONLY=text` picks the checks whose title has that text.
 
-Stop the server first, or use a card that it does not. Set these variables:
+The list ends with how long they take together. Stop the server first, or use a card that it does not. Set these variables:
 
 | Variable | Value |
 | --- | --- |
@@ -168,4 +168,16 @@ bin/citron --listen 8095 --gpu $GPU --model $MODEL --draft $DRAFT --slots 2x1700
 ANTHROPIC_BASE_URL=http://127.0.0.1:8095 ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_MODEL=citron CLAUDE_CODE_MAX_CONTEXT_TOKENS=170000 CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 claude -p 'List the files here, read the README and say in one sentence what this is.'
 codex exec -c model=citron -c model_provider=citron -c model_context_window=170000 -c 'model_providers.citron={name="citron", base_url="http://127.0.0.1:8095/v1", wire_api="responses"}' 'List the files here, read the README and say in one sentence what this is.'
 curl -s http://127.0.0.1:8095/metrics | grep -E 'citron_(refusals_total|tool_calls_total|prompt_cache_.*requests)'; curl -s 'http://127.0.0.1:8095/stats/requests?limit=20' | ruby -rjson -e 'JSON.parse($stdin.read).each { |r| puts r.values_at("id", "status", "prompt_tokens", "cached_tokens", "cache_reason", "cache_cause").join(" ") }'; kill $server
+```
+
+## The dashboard shows the cards' sensors
+
+Minutes: 5
+Pass: read it. The files exist and can be read. After a minute of requests, `hw` of each card has its temperature, power and memory, `link_width` is that of its slot (the smaller one for a card in a four-lane slot), and `hardware_by` is `pci`. Then open `/dashboard` in a browser, in light and dark and on a phone: the timeline fills, and nothing overlaps or runs off the side.
+
+```sh
+ls -l /sys/class/drm/card*/device/gpu_busy_percent /sys/class/drm/card*/device/mem_info_vram_used /sys/class/drm/card*/device/current_link_width; lspci -t
+bin/citron --listen 8095 --gpu $GPUS --model $MODEL & server=$!; until curl -sf http://127.0.0.1:8095/health; do sleep 1; done
+for i in 1 2 3 4; do curl -s http://127.0.0.1:8095/v1/chat/completions -H 'Content-Type: application/json' -d '{"messages": [{"role": "user", "content": "Write about the sea."}], "max_tokens": 1500}' >/dev/null & jobs="$jobs $!"; done
+sleep 12; curl -s http://127.0.0.1:8095/stats/window | ruby -rjson -e 'w = JSON.parse($stdin.read); puts w["hardware_by"], w["hardware"]'; wait $jobs; echo 'Open http://127.0.0.1:8095/dashboard, then press Enter.'; read -r _; kill $server
 ```

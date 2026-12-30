@@ -20,8 +20,8 @@ module Citron
     # Print every check; with run, run them one after another too. True
     # unless one failed or could not run.
     def report(run: false, out: $stdout)
-      results = @checks.map do |check|
-        out.puts "# #{check.title} (about #{check.minutes} min)", "# passes when: #{check.pass}", check.commands, ''
+      results = @checks.each_with_index.map do |check, i|
+        out.puts "# #{i+1}. #{check.title} (about #{check.minutes} min)", "# passes when: #{check.pass}", check.commands, ''
         next unless run
         unless (names = missing(check)).empty?
           out.puts "NOT RUN: set #{names.join(', ')}", ''
