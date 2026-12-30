@@ -24,7 +24,9 @@ module Citron
       end
 
       def self.check(value, param)
-        return value if value.nil? || Scheduler::PRIORITIES.include?(value)
+        return if value.nil?
+        named = value.downcase if value.is_a?(String)
+        return named if Scheduler::PRIORITIES.include?(named)
         raise RequestError.new("#{param} must be #{Scheduler::PRIORITIES[0..1].join(', ')} or #{Scheduler::PRIORITIES.last}", param: param)
       end
       private_class_method :check

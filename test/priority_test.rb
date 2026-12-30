@@ -30,7 +30,7 @@ class PriorityTest < Minitest::Test
   def test_who_says_how_urgent_a_request_is
     ServerRig.open(client_priority_hints: true) do |rig|
       rig.engine.reply = rig.tokens('Hello.')
-      order = ran(rig, [['normal'], ['low', {'X-Citron-Priority' => 'low'}], ['body', {'X-Citron-Priority' => 'low'}, {citron: {priority: 'high'}}],
+      order = ran(rig, [['normal'], ['low', {'X-Citron-Priority' => 'Low'}], ['body', {'X-Citron-Priority' => 'low'}, {citron: {priority: 'high'}}],
                         ['flex', {}, {service_tier: 'flex'}], ['tier', {}, {service_tier: 'priority'}], ['auto', {}, {service_tier: 'auto'}]]) do
         waiting = rig.get('/stats').json['live'].to_h { |r| [r['priority'], true] }
         assert_equal [nil, 'high', 'low'], waiting.keys.sort_by(&:to_s)
@@ -77,7 +77,7 @@ class PriorityTest < Minitest::Test
               ['tier', {'x-openai-subagent' => 'review'}, {input: 'Hi', service_tier: 'priority'}, responses], ['plain']]
       assert_equal each.map(&:first), ran(rig, each)
       each.each { |key,| refute record(rig, key).key?('priority'), key }
-      asked = [['low', {'x-citron-priority' => 'low'}, {input: 'Hi'}, responses], ['none'], ['high', {'x-claude-code-request-class' => 'subagent'}, {citron: {priority: 'high'}}, messages]]
+      asked = [['low', {'x-citron-priority' => 'low'}, {input: 'Hi'}, responses], ['none'], ['high', {'x-claude-code-request-class' => 'subagent'}, {citron: {priority: 'HIGH'}}, messages]]
       rig.engine.requests.clear
       assert_equal %w[high none low], ran(rig, asked)
     end
