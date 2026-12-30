@@ -79,6 +79,24 @@ class CacheSharingTest < Minitest::Test
     end
   end
 
+  # The opening is most of the stage's history: what would be lost is less
+  # than half, but still 16K tokens.
+  def test_a_sibling_that_shares_most_of_a_history_leaves_it_too
+    opening = text(24_000)
+    stage = opening+text(16_000)
+    fake_caches(slots: 2) do |(cache), (gpu), _|
+      warm(cache, stage, 'stage')
+      crowd_out(cache)
+      assert_equal 'shared', warm(cache, opening+text(3000), 'stage').path
+      before = gpu.prefilled
+      warm(cache, stage+[1, 2, 3], 'stage')
+      assert_equal 3, gpu.prefilled-before
+      # A rewrite near the end goes on with the entry instead.
+      crowd_out(cache)
+      assert_equal 'parked', warm(cache, stage.first(37_000)+text(500), 'stage').path
+    end
+  end
+
   def test_siblings_are_protected_without_sharing_across_keys
     opening = text(24_000)
     fake_caches(slots: 2, share: false) do |(cache), _, store|

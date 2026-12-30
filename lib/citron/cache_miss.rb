@@ -29,8 +29,8 @@ module Citron
     end
 
     # The cause of a divergence and the part of the prompt it lies in (see
-    # Parts#at), or nil. branch: whether the prompt shares less than half
-    # of history.
+    # Parts#at), or nil. branch: whether the prompt leaves out so much of
+    # history that it may be another conversation.
     def self.divergence(ids, history, parts, branch)
       at = history.common
       return ['none', nil] if at == ids.size-1 && history.tokens[at] == ids[at]

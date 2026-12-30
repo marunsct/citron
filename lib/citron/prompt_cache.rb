@@ -109,8 +109,9 @@ module Citron
     # one conversation (@loop_slot), so one request loops at a time.
     # loop_draft: whether looped requests speculate when there is a drafter.
     # protect: agents that share a key leave each other's parked history in
-    # the store. A request that would lose more than half of an entry copies
-    # the opening it shares with it (#adopt) instead of taking the entry out.
+    # the store. A request that does not go on with an entry, by the rule that
+    # keeps both when they are parked (SessionStore.continued?), copies the
+    # opening they share (#adopt) instead of taking the entry out.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil, sync: false,
                    draft_batch_adapt: false, batch_speculate: false, pins: 0, share: true, stable: nil, draft_window: false,
@@ -1071,7 +1072,7 @@ module Citron
           next if entry.tokens.size <= least || entry.tokens[least] != ids[least]
           common = [SessionStore.common_prefix(entry.tokens, ids), boundary].min
           # The conversation this request goes on with was #claim's to take.
-          next if entry.key == key && !branch?(entry.tokens, common)
+          next if entry.key == key && SessionStore.continued?(entry.tokens.size, common)
           opening = common if common > opening
           entry.checkpoints.keys.select { |n| n <= common }.max
         end
@@ -1121,7 +1122,7 @@ module Citron
     # Whether a request that shares common tokens with a stored history,
     # and could resume it at position, leaves it to its own conversation.
     def spare?(key, history, common, position)
-      key.nil? ? position*4 < history.size : @protect && branch?(history, common)
+      key.nil? ? position*4 < history.size : @protect && !SessionStore.continued?(history.size, common)
     end
 
     # Another agent's history of key that the disk tier holds, opening the
@@ -1135,7 +1136,7 @@ module Citron
         @store.disk.claim(key, min, layout) do |found|
           next if found.bytes.to_i > budget
           common = [SessionStore.common_prefix(found.tokens, ids), boundary].min
-          next unless branch?(found.tokens, common)
+          next if SessionStore.continued?(found.tokens.size, common)
           shared[found] = CacheMiss::History.new(found.tokens, common, found.checkpoints, found.prompt_end)
           found.checkpoints.keys.select { |n| n <= common }.max
         end
@@ -1187,7 +1188,10 @@ module Citron
       if outcome.reason == 'hit'
         nil
       elsif history
-        cause, part = CacheMiss.divergence(ids, history, parts, branch?(history.tokens, history.common))
+        # Without messages to compare, only a prompt that shares little counts
+        # as another conversation.
+        other = parts ? !SessionStore.continued?(history.size, history.common) : branch?(history.tokens, history.common)
+        cause, part = CacheMiss.divergence(ids, history, parts, other)
         if cause == 'new_branch' && (evicted = @store.stats.take_evicted_tokens(key))
           # Its own history went; it was compared with another agent's.
           cause, part, whole = 'evicted', nil, [evicted, boundary].min

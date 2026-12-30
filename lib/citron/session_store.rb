@@ -361,11 +361,10 @@ module Citron
 
     # Whether newer continues old's conversation. Agents that share a key
     # and a long opening are branches of their own.
-    def self.same_branch?(old, newer)
-      return false if old.empty?
-      common = common_prefix(old, newer)
-      common*2 >= old.size && old.size - common <= BRANCH_TAIL
-    end
+    def self.same_branch?(old, newer) = !old.empty? && continued?(old.size, common_prefix(old, newer))
+
+    # The same, of a history of size tokens whose first common are shared.
+    def self.continued?(size, common) = common*2 >= size && size - common <= BRANCH_TAIL
 
     def add(entry) = @lock.synchronize { @entries << entry }
 
