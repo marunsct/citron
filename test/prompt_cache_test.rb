@@ -168,6 +168,55 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  # Checkpoints thin out with distance from the tail. The kept set stays valid
+  # as the tail advances, so a dropped position is never needed again, and a
+  # rewind of d tokens re-prefills at most max(SPACING, GROWTH*d) tokens.
+  def test_checkpoints_thin_out_geometrically_from_the_tail
+    spacing = Citron::PromptCache::SPACING
+    growth = Citron::PromptCache::GROWTH
+    thin = Citron::PromptCache.method(:thin_checkpoints)
+    {32 => 12, 128 => 16}.each do |blocks,limit|
+      set = []
+      tails = (1..blocks).flat_map { |i| [i*spacing-1234, i*spacing] }
+      tails.each do |tail|
+        kept = thin.(set,tail)
+        assert_empty kept - set
+        set = kept << tail
+      end
+      tail = tails.last
+      assert_operator set.size, :<=, limit
+      (spacing...tail).step(997) do |r|
+        nearest = ([0] + set.select { |n| n <= r }).max
+        assert_operator r-nearest, :<=, [spacing, growth*(tail-r)].max
+      end
+    end
+  end
+
+  # With room for them every checkpoint stays; when the budget is short they
+  # thin out before the oldest are dropped, and those near the tail stay.
+  def test_checkpoints_thin_out_only_when_the_budget_is_short
+    fine = Citron::PromptCache::FINE_WINDOW
+    [true, false].each do |room|
+      with_cache do |c|
+        warm(c, [1]*9, 'a')
+        c.stub(:state_bytes, 1000) do
+          c.stub(:budget, room ? 10**9 : 12_000) do
+            points = (1..16).to_h { |i| [i*8192, 'x'] }
+            c.send(:checkpoints=, points)
+            c.stub(:snapshot, 'x') { c.send(:checkpoint, 17*8192) }
+          end
+        end
+        kept = c.instance_variable_get(:@checkpoints).keys
+        assert_includes kept, 17*8192
+        assert_empty points_near(17*8192, fine) - kept
+        room ? assert_equal(17, kept.size) : assert_operator(kept.min, :<, 40_000)
+        assert_operator kept.size, :<=, 12 unless room
+      end
+    end
+  end
+
+  def points_near(tail, window) = (1..17).map { |i| i*8192 }.select { |n| n >= tail-window }
+
   def test_generation_skips_a_checkpoint_close_to_the_previous_one
     with_cache do |c|
       target = c.instance_variable_get(:@target) || (c.prepare(@sampling,[1]); c.instance_variable_get(:@target))

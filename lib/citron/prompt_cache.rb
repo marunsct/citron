@@ -953,6 +953,22 @@ module Citron
          (stop % FINE_SPACING == 0 && stop >= boundary - FINE_WINDOW))
     end
 
+    # Which checkpoints to keep when the cache is short of room: the gap
+    # between neighbors may grow with their distance from the tail, to at most
+    # max(SPACING, GROWTH*(tail-newer)), with position 0 as an implicit
+    # checkpoint. Allowances only grow as the tail advances, so a dropped
+    # position is never needed again, and rewinding d tokens re-prefills at
+    # most max(SPACING, GROWTH*d) of them.
+    GROWTH = 0.5
+    def self.thin_checkpoints(positions, tail)
+      kept = [tail]
+      older = positions.select { |n| n < tail }.sort.reverse
+      older.each_with_index do |n,i|
+        kept << n if kept.last - (older[i+1] || 0) > [SPACING, GROWTH*(tail-kept.last)].max
+      end
+      kept.drop(1)
+    end
+
     def checkpoint(position)
       kept = @checkpoints.select { |n,_| n % SPACING == 0 || n >= position - FINE_WINDOW }
       bytes = state_bytes
@@ -960,7 +976,13 @@ module Citron
         self.checkpoints = kept
         return
       end
-      kept.shift while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + parked_bytes + idle_checkpoint_bytes > budget)
+      held = parked_bytes + idle_checkpoint_bytes
+      full = -> { kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + held > budget }
+      if full.call
+        sparse = PromptCache.thin_checkpoints(kept.keys.select { |n| n % SPACING == 0 }, position)
+        kept = kept.select { |n,_| sparse.include?(n) || n >= position - FINE_WINDOW }
+      end
+      kept.shift while !kept.empty? && full.call
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = snapshot
