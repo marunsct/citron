@@ -271,6 +271,26 @@ class SharedStoreTest < Minitest::Test
     end
   end
 
+  # A fan-out: a second request of a conversation arrives while the first one
+  # runs in its slot. That GPU has nothing for it that the idle one lacks.
+  def test_router_sees_a_slot_as_busy_from_the_start_of_its_request
+    with_caches(slots: 4) do |(a, b), _, _|
+      convo = (1..9000).to_a
+      warm(a, convo, 'K')
+      replicas = [a, b].each_with_index.map { |c, i| Citron::Replica.new(i, c, nil, gpu_index: i) }
+      router = Citron::Router.new(replicas)
+      sibling = Citron::Router::Request.new('K', Citron::PromptCache.chain(convo + [5]), true, 1)
+      seen = nil
+      pause = lambda do |*|
+        seen ||= [a.residents.find { |r| r.key == 'K' }.busy, a.busy_slots, router.plan([[0, 1], [1, 0]], sibling).to_a.first(2)]
+      end
+      a.generate(convo + (1..9000).to_a, 0, sampling: Citron::Sampling.new, seed: 1, reuse: true, key: 'K', pause: pause)
+      assert_equal [true, 1, [1, nil]], seen
+      refute a.residents.find { |r| r.key == 'K' }.busy
+      assert_equal 0, router.plan([[0, 1], [1, 0]], sibling).replica
+    end
+  end
+
   # The budget is what the store holds plus what the host can spare above
   # its floor (a tenth of its memory, at least 4 GiB), up to the limit.
   def test_budget_follows_the_memory_the_host_can_spare

@@ -401,6 +401,8 @@ module Citron
       bind(ids.size-1)
       graphs = @lifetime
       slot = acquire(key,ids,reuse,loops)
+      # The router must not send another request to a slot that is taken now.
+      publish
       Profile.time('turn/activate') { activate(slot) }
       Profile.time('turn/change passes') { set_loops(slot, loops) }
       @target.sampling = sampling
@@ -586,7 +588,7 @@ module Citron
       @residents = [].freeze
     end
 
-    # The resident conversations, as of the end of the last request here.
+    # The resident conversations, as of the last start or end of a request here.
     # Safe to read from any thread: the list is replaced, never changed.
     def residents = @residents || []
 

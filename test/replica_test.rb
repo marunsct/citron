@@ -1,6 +1,7 @@
 require 'minitest/autorun'
 require 'stringio'
 require_relative '../lib/citron/replica'
+require_relative '../lib/citron/scheduler'
 require_relative '../lib/citron/slot_scheduler'
 
 class ReplicaTest < Minitest::Test
@@ -95,5 +96,145 @@ class ReplicaTest < Minitest::Test
     assert_match(/Vulkan returned -2/, r.error.message)
     assert_equal({gpu: 1, state: :failed, slots: 1}, r.to_h)
     r.close
+  end
+
+  # Fails or answers as each request says: an error, or :ok.
+  class ScriptedCache
+    attr_accessor :fail_prepare
+    def configuration(*) = :shared
+    def prepare(*) = @fail_prepare && raise(@fail_prepare)
+    def load = nil
+    def move_out(*) = raise(RuntimeError, 'Vulkan returned -4')
+    def close = nil
+  end
+
+  def scripted(**options)
+    r = Citron::Replica.new(0, ScriptedCache.new, Citron::SlotScheduler.new(2), gpu_index: 1, **options)
+    @downs = downs = []
+    r.on_failed = ->(replica) { downs << replica.error }
+    yield r
+  ensure
+    r&.close
+  end
+
+  # ids: the prompt. outcome: an error to raise on the GPU, or the reply.
+  def ask(replica, ids, outcome)
+    replica.run(nil, ids, ->(_, _) { outcome.is_a?(Exception) ? raise(outcome) : outcome })
+  rescue StandardError => e
+    e
+  end
+
+  def test_failures_in_a_row_take_a_gpu_out_of_service
+    scripted do |r|
+      lost = -> { RuntimeError.new('Vulkan returned -4') }
+      2.times { |i| ask(r, [i], lost.call) }
+      assert r.ready? && r.suspect?
+      assert_equal :fine, ask(r, [9], :fine)
+      refute r.suspect?
+      2.times { |i| ask(r, [i], lost.call) }
+      assert r.ready?
+      assert_equal 'Vulkan returned -4', ask(r, [2], lost.call).message
+      assert r.failed? && r.retryable?
+      assert_equal ['Vulkan returned -4'], @downs.map(&:message)
+      assert_equal 5, r.failures
+      assert_match(/GPU 1: OUT OF SERVICE after 3 failures in a row/, $stderr.string)
+      # A request that was already on its way is sent back.
+      assert_kind_of Citron::PromptCache::Stale, ask(r, [4], :fine)
+      assert r.load
+      assert_equal [true, false, nil], [r.ready?, r.suspect?, r.error]
+      assert_equal :fine, ask(r, [4], :fine)
+    end
+  end
+
+  def test_what_is_not_the_gpus_fault_does_not_count
+    scripted(fail_after: 1) do |r|
+      errors = [ArgumentError, KeyError, IOError, Citron::RequestError, Citron::PromptCache::Stale, Citron::PromptCache::Cancelled,
+                Citron::Scheduler::Cancelled, Citron::PromptCache::LoopBusy, Errno::ENOSPC].map(&:new)
+      errors.each_with_index { |e, i| assert_same e, ask(r, [i], e) }
+      # Nor is what the client's side raises.
+      assert_raises(RuntimeError) { r.run(nil, [1], ->(_, out) { out.call(1) }) { |_| raise 'the socket broke' } }
+      assert_equal [true, 0], [r.ready?, r.failures]
+      # But anything that keeps the graphs from being recorded is.
+      r.cache.fail_prepare = ArgumentError.new('no such GPU')
+      assert_kind_of Citron::Replica::PrepareFailed, ask(r, [1], :fine)
+      assert r.failed?
+    end
+    scripted(fail_after: 0) do |r|
+      5.times { |i| ask(r, [i], RuntimeError.new('lost')) }
+      assert_equal [true, 5], [r.ready?, r.failures]
+    end
+  end
+
+  # One bad step fails every request in it with the same error.
+  def test_one_failed_step_is_one_failure
+    scripted(fail_after: 2) do |r|
+      e = RuntimeError.new('Vulkan returned -4')
+      4.times { |i| ask(r, [i], e) }
+      assert_equal [true, 1], [r.ready?, r.failures]
+      ask(r, [5], RuntimeError.new('Vulkan returned -4'))
+      assert r.failed?
+    end
+  end
+
+  # Or one prompt that no GPU survives would take them all out.
+  def test_one_request_sent_again_and_again_counts_once
+    scripted do |r|
+      6.times { ask(r, [1, 2], RuntimeError.new('ring timeout')) }
+      assert_equal [true, 6], [r.ready?, r.failures]
+      r.cache.fail_prepare = RuntimeError.new('GPU memory is full')
+      2.times { ask(r, [1, 2], :fine) }
+      assert r.failed?
+    end
+  end
+
+  def test_a_dead_gpu_thread_fails_its_replica_for_good
+    scripted do |r|
+      step = Object.new
+      def step.call = raise('step failed')
+      assert_kind_of Citron::EngineError, (r.run(nil, [1], ->(pause, _) { pause.call(step) }) rescue $!)
+      assert_equal [true, false, 1], [r.failed?, r.retryable?, @downs.size]
+      refute r.load
+      assert r.failed?
+    end
+  end
+
+  def test_a_failed_move_keeps_the_conversation_and_counts
+    scripted do |r|
+      refute r.release(0, 'k', 10)
+      assert_equal [true, true, 1], [r.ready?, r.suspect?, r.failures]
+    end
+  end
+
+  def test_router_breaks_ties_away_from_a_gpu_that_just_failed
+    scripted do |a|
+      b = replica(1)
+      router = Citron::Router.new([a, b])
+      assert_equal 0, router.choose([[0, 1], [1, 1]])
+      ask(a, [1], RuntimeError.new('lost'))
+      assert_equal 1, router.choose([[0, 1], [1, 1]])
+      assert_equal 0, router.choose([[0, 0], [1, 1]])
+    ensure
+      b&.slot_scheduler&.close
+    end
+  end
+
+  # Between a request's start and the moment its GPU reports the slot busy.
+  def test_router_sends_one_request_at_a_time_home
+    replicas = [replica(0), replica(1)]
+    replicas[1].define_singleton_method(:residents) { [Citron::PromptCache::Resident.new(0, 'K', 100, [], false)] }
+    router = Citron::Router.new(replicas)
+    plan = -> { router.plan([[0, 0], [1, 1]], Citron::Router::Request.new('K', nil, true)) }
+    first = plan.call
+    assert_equal [1, nil, [1, 0]], [first.replica, first.move_from, first.home]
+    router.claim_home(first)
+    second = plan.call
+    assert_equal [0, nil, nil], [second.replica, second.move_from, second.home]
+    router.claim_home(second) # It has no home to claim.
+    2.times { router.release_home(second) }
+    assert_equal 0, plan.call.replica
+    2.times { router.release_home(first) }
+    assert_equal 1, plan.call.replica
+  ensure
+    replicas&.each { |r| r.slot_scheduler.close }
   end
 end
