@@ -152,7 +152,7 @@ module Citron
          prompt_tokens: {cached: c[:cached_tokens], computed: c[:computed_tokens]},
          recomputed_tokens: c[:recomputed_tokens],
          paths: @paths.dup, reasons: @reasons.dup,
-         parks: c[:parks], restores: c[:restores], branches: c[:branches], disk_restores: c[:disk_restores], pin_restores: c[:pin_restores], moves: c[:moves],
+         parks: c[:parks], restores: c[:restores], branches: c[:branches], disk_restores: c[:disk_restores], disk_overflows: c[:disk_overflows], pin_restores: c[:pin_restores], moves: c[:moves],
          evictions: @evictions.dup,
          divergences: c[:divergences], divergence_discarded_tokens: c[:discarded_tokens],
          key_busy: c[:key_busy], shared_restores: c[:shared_restores], opening_pins: c[:opening_pins],
@@ -185,6 +185,8 @@ module Citron
       metric.('prompt_cache_parks_total', 'counter', 'Conversations parked in the store.', [[{}, h[:parks]]])
       metric.('prompt_cache_restores_total', 'counter', 'Parked conversations restored to a GPU.', [[{}, h[:restores]]])
       metric.('prompt_cache_disk_restores_total', 'counter', 'Conversations loaded from the disk tier.', [[{}, h[:disk_restores]]])
+      metric.('prompt_cache_disk_overflows_total', 'counter',
+              'Conversations evicted from RAM and written to the disk tier while the server ran.', [[{}, h[:disk_overflows]]])
       metric.('prompt_cache_branches_total', 'counter',
               'Requests that started another branch of their key and kept the existing one.', [[{}, h[:branches]]])
       metric.('prompt_cache_pin_restores_total', 'counter', 'Pinned openings restored to a GPU.', [[{}, h[:pin_restores]]])
