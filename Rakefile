@@ -97,6 +97,11 @@ task :dashboard_demo do
   ruby 'test/support/run_dashboard_demo.rb'
 end
 
+desc 'Write build/dashboard-preview.html: the dashboard with made-up data in one file, for people without a server'
+task :dashboard_preview do
+  ruby 'test/support/dashboard_preview.rb'
+end
+
 desc 'Run the tests of the C extension with ASan and UBSan, then build it as usual again'
 task sanitize: :submodule do
   build_native(sanitize: true)

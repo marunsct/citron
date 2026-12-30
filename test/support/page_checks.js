@@ -2,6 +2,7 @@
 // Checks of the dashboard's page, run by test/dashboard_page_test.rb:
 //   node page_checks.js BASE NAME...
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const {Page} = require('./page_dom.js');
 
 const base = process.argv[2];
@@ -10,6 +11,11 @@ const visible = (page) => page.document.querySelector('body').childNodes.filter(
 const ask = (key, body = {}) => fetch(base + '/v1/chat/completions', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({messages: [{role: 'user', content: 'Hi'}], prompt_cache_key: key, max_tokens: 3, ...body})});
 const charts = (page) => page.$('charts').children;
 const last = (page) => page.requests.at(-1).path;
+
+const preview = () => {
+  const html = fs.readFileSync(base, 'utf8');
+  return {html, said: JSON.parse(fs.readFileSync(base + '.said', 'utf8')), open: (options) => Page.open(null, '', {html, ...options})};
+};
 
 const checks = {
   async 'every part is there'() {
@@ -567,6 +573,125 @@ const checks = {
     assert.equal(page.table('rows').length, 1);
     assert.equal(page.table('groups').length, 1);
     assert.doesNotMatch(visible(page), BROKEN);
+  },
+
+  // Here base is the file of the preview, and beside it is what the servers said.
+  async 'the preview works without a server'() {
+    const {html, open} = preview(), page = await open(), scenarios = page.$('preview-scenarios').querySelectorAll('button');
+    await page.pass(3);
+    assert.equal(page.text('word'), 'Healthy');
+    assert.equal(page.$('answers').children.length, 4);
+    assert.equal(charts(page).length, 5);
+    for (const chart of charts(page)) assert.match(chart.querySelectorAll('path').at(-1).getAttribute('d') + chart.querySelectorAll('path').at(-2).getAttribute('d'), /^M[\d.]+,[\d.]+L/);
+    for (const id of ['percentiles', 'cards', 'misses', 'rows', 'groups', 'sensors', 'memory']) assert.ok(page.table(id).length > 1, id);
+    assert.doesNotMatch(visible(page).replace(/\{"step".*\n/, ''), BROKEN);
+    // Every row and every block of the timeline has its request.
+    for (const row of [0, 3, 9]) {
+      await page.press(page.$('rows').children[row].querySelector('button'));
+      assert.match(page.$('rows').children[row + 1].textContent, /Took|went away|Failed|Refused/);
+      await page.press(page.$('rows').children[row].querySelector('button'));
+    }
+    const line = page.$('timeline').querySelector('svg');
+    line.focus();
+    for (let i = 0; i < 12; i++) line.fire('keydown', {key: 'ArrowLeft'});
+    line.fire('keydown', {key: 'Enter'});
+    await page.settle();
+    assert.match(page.address, /open=/);
+    assert.match(page.text('rows'), /whole record/);
+    for (const [label, minutes] of [['15 min', 15], ['6 h', 360], ['24 h', 1440]]) {
+      await page.press(label);
+      assert.match(page.document.querySelector('[data-window]').textContent, new RegExp({15: '15 minutes', 360: '6 hours', 1440: '24 hours'}[minutes]));
+    }
+    for (const label of ['3 min', '30 min']) { await page.press(label); assert.ok(page.$('timeline').querySelectorAll('rect').filter(r => r.getAttribute('class') === 't-hit').length > 8, label); }
+    page.$('f-status').value = 'refused'; page.$('f-status').fire('change');
+    await page.settle();
+    assert.ok(page.table('rows').length > 0 && page.table('rows').every(r => /^refused/.test(r[1])));
+    await page.press('Clear filters');
+    page.$('settings-box').open = true; page.$('settings-box').fire('toggle');
+    await page.settle();
+    assert.match(page.text('settings-body'), /cache-size.*Planned GPU memory/);
+    // The other scenarios, the whole page at once.
+    await page.press(scenarios[1]);
+    await page.pass(2);
+    assert.equal(page.text('word'), 'Full');
+    assert.match(page.text('answers'), /Full now/);
+    assert.match(page.text('preview-note'), /More agents than slots/);
+    await page.press(scenarios[2]);
+    await page.pass(2);
+    assert.equal(page.text('word'), 'Degraded');
+    assert.match(page.text('answers'), /Bring back GPU 2/);
+    assert.ok(page.$('notice').hidden);
+    assert.equal(page.requests.length, 0, 'nothing is asked of anybody');
+    assert.ok(html.length > 200000);
+  },
+
+  async 'the preview is of today, whenever that is'() {
+    const {open} = preview();
+    for (const days of [0, 400]) {
+      const clock = Date.now() + days * 86400000, page = await open({clock}), time = (ms) => new Date(ms).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+      const near = (words, seconds) => assert.ok(Array.from({length: seconds}, (_, s) => time(page.clock - 1000 * s)).includes(words), `${words} is not within ${seconds} s of ${time(page.clock)}`);
+      await page.pass(1);
+      near(page.table('rows')[0][0], 60);
+      near(/as of ([\d:]+( [AP]M)?)/.exec(page.text('time-sub'))[1], 10);
+      // The minute goes round, and the list goes with it.
+      await page.pass(200);
+      near(page.table('rows')[0][0], 60);
+      assert.equal(page.text('word'), 'Healthy');
+      assert.ok(page.$('notice').hidden, page.text('notice'));
+      assert.ok(page.table('rows').length >= 200);
+    }
+  },
+
+  async 'the preview changes nothing and leads nowhere'() {
+    const page = await preview().open({sandboxed: true}), drain = page.$('gpus').querySelectorAll('button')[1];
+    await page.pass(1);
+    await page.press(drain);
+    assert.match(page.text('ask-h'), /Drain GPU 2/);
+    await page.press(page.$('ask-yes'));
+    assert.match(page.text('ask-error'), /preview with made-up data/);
+    assert.match(page.text('preview-note'), /Nothing was done/);
+    await page.press('Cancel');
+    for (const link of page.$('links').querySelectorAll('a')) {
+      page.$('preview-note').textContent = '';
+      let stopped = false;
+      for (const f of page.document.listeners.click) f({target: link, preventDefault: () => { stopped = true; }});
+      assert.ok(stopped);
+      assert.match(page.text('preview-note'), /no server behind/);
+    }
+    // Neither an address nor storage of its own: everything else works.
+    await page.press('24 h');
+    await page.press('Dark');
+    assert.match(page.document.querySelector('[data-window]').textContent, /24 hours/);
+    assert.equal(page.document.documentElement.getAttribute('data-theme'), 'dark');
+    assert.equal(page.requests.length, 0);
+  },
+
+  // Its timeline is put together in the page, and has to be the server's.
+  async 'the timeline of the preview is that of the server'() {
+    const {said, open} = preview(), page = await open(), names = Object.keys(said), scenarios = page.$('preview-scenarios').querySelectorAll('button');
+    for (const [i, name] of names.entries()) {
+      scenarios[i].click();
+      const made = await (await page.global.fetch('/stats/timeline?seconds=600')).json(), theirs = said[name];
+      assert.deepEqual(made.lanes.map(l => [l.gpu, l.slot]), theirs.lanes.map(l => [l.gpu, l.slot]));
+      for (const [l, lane] of made.lanes.entries()) {
+        const blocks = new Map(theirs.lanes[l].blocks.map(b => [b.id, b]));
+        assert.ok(Math.abs(lane.blocks.length - blocks.size) <= 1);
+        for (const b of lane.blocks) {
+          const other = blocks.get(b.id);
+          if (!other) continue;
+          assert.deepEqual([b.label, b.status], [other.label, other.status]);
+          // The three servers did not start at the very same moment, and the day before is that of the first.
+          const apart = b.t[0] - other.t[0];
+          assert.ok(Math.abs(apart) < 2, `${name}: ${b.id} is ${apart} s off`);
+          if (!b.running) b.t.forEach((t, k) => assert.ok(Math.abs(t - apart - other.t[k]) < 0.05, `${name}: mark ${k} of ${b.id}, ${t} for ${other.t[k]}`));
+          assert.equal((b.stalls || []).length, (other.stalls || []).length);
+        }
+      }
+      // Seconds of waiting, all together.
+      const waited = ({queue}) => queue.reduce((sum, [at, n], i) => sum + n * ((i + 1 < queue.length ? queue[i + 1][0] : 600) - at), 0);
+      assert.ok(Math.abs(waited(made) - waited(theirs)) <= 3 + 0.05 * waited(theirs), `${name}: ${waited(made)} for ${waited(theirs)}`);
+      assert.ok(made.queue.every(([, n]) => n >= 0));
+    }
   },
 
   async 'a server with one GPU'() {

@@ -118,9 +118,9 @@ class DashboardDemo
   end
 
   def settings
-    values = {'model' => '/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf', 'draft' => '/models/Qwen4-35B-A3B-DFlash2-Q8_0.gguf', 'gpu' => '1,2', 'slots' => 4,
+    values = {'model' => 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf', 'draft' => 'Qwen4-35B-A3B-DFlash2-Q8_0.gguf', 'gpu' => '1,2', 'slots' => 4,
               'context-size' => 680_000, 'queue-depth' => 6, 'cache-size' => 40_960, 'cache-sessions' => 16, 'pin-prefixes' => 8, 'stable-prefill' => 2048, 'batch-speculate' => true,
-              'request-log' => '/var/log/citron', 'request-log-hours' => 24, 'slot-quantum' => 32, 'batch-decode' => true, 'gpu-retry' => 8, 'listen' => '127.0.0.1:8080'}
+              'request-log' => 'citron-log', 'request-log-hours' => 24, 'slot-quantum' => 32, 'batch-decode' => true, 'gpu-retry' => 8, 'listen' => '127.0.0.1:8080'}
     given = values.keys.first(12).to_h { |name| [name, 'command line'] }
     {values: values, given: given}
   end

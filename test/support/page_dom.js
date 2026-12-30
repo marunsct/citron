@@ -136,16 +136,20 @@ function parse(html) {
 // wrong where down, hangs or fails (patterns of paths) say so, and is another
 // where change(path, answer) gives one.
 class Page {
-  static async open(base, search = '') {
-    const page = new Page(), response = await fetch(base + '/dashboard');
-    Object.assign(page, {base, headers: response.headers, html: await response.text(), requests: [], timers: [], clock: Date.now(), pending: 0, storage: {}, address: search, down: false, observed: []});
+  // html: a page that has no server, which then answers itself. sandboxed: as
+  // inside a page that lets it have neither an address nor storage. clock: when
+  // it is opened.
+  static async open(base, search = '', {html, sandboxed = false, clock = Date.now()} = {}) {
+    const page = new Page();
+    Object.assign(page, {base, html: html || await (await fetch(base + '/dashboard')).text(), requests: [], timers: [], clock, pending: 0, storage: {}, address: search, down: false, observed: []});
     const document = page.document = parse(page.html);
-    const scripts = document.querySelectorAll('script').map(s => s.textContent);
+    const scripts = document.querySelectorAll('script').filter(s => !s.getAttribute('type')).map(s => s.textContent);
     const late = (f, ms) => { page.timers.push({f, at: page.clock + (ms || 0), id: ++page.ids}); return page.ids; };
     page.ids = 0;
-    const storage = {getItem: (k) => page.storage[k] ?? null, setItem: (k, v) => { page.storage[k] = v; }, removeItem: (k) => { delete page.storage[k]; }};
+    const denied = () => { throw new DOMException('denied', 'SecurityError'); };
+    const storage = sandboxed ? {getItem: denied, setItem: denied, removeItem: denied} : {getItem: (k) => page.storage[k] ?? null, setItem: (k, v) => { page.storage[k] = v; }, removeItem: (k) => { delete page.storage[k]; }};
     const location = {get search() { return page.address; }, pathname: '/dashboard', hash: ''};
-    const history = {replaceState: (_s, _t, url) => { page.address = url.includes('?') ? url.slice(url.indexOf('?')) : ''; }};
+    const history = {replaceState: sandboxed ? denied : (_s, _t, url) => { page.address = url.includes('?') ? url.slice(url.indexOf('?')) : ''; }};
     class Clock extends Date { constructor(...a) { super(...(a.length ? a : [page.clock])); } static now() { return page.clock; } }
     const load = async (path, options = {}) => {
       page.requests.push({path, ...options});
@@ -161,9 +165,9 @@ class Page {
       } finally { page.pending -= 1; }
     };
     class ResizeObserver { constructor(f) { this.f = f; } observe(target) { page.observed.push([this.f, target]); } }
-    const names = ['ResizeObserver', 'document', 'location', 'history', 'localStorage', 'fetch', 'setTimeout', 'clearTimeout', 'Date', 'innerWidth', 'globalThis'];
-    page.global = {};
-    for (const script of scripts) new Function(...names, script)(ResizeObserver, document, location, history, storage, load, late, (id) => { page.timers = page.timers.filter(t => t.id !== id); }, Clock, page.width || 1280, page.global);
+    const names = ['window', 'ResizeObserver', 'document', 'location', 'history', 'localStorage', 'fetch', 'setTimeout', 'clearTimeout', 'Date', 'innerWidth', 'globalThis'];
+    page.global = {fetch: load};
+    for (const script of scripts) new Function(...names, script)(page.global, ResizeObserver, document, location, history, storage, (...request) => page.global.fetch(...request), late, (id) => { page.timers = page.timers.filter(t => t.id !== id); }, Clock, page.width || 1280, page.global);
     await page.settle();
     return page;
   }

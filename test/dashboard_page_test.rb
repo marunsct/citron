@@ -1,6 +1,7 @@
 require 'minitest/autorun'
 require 'open3'
 require_relative 'support/dashboard_demo'
+require_relative 'support/dashboard_preview'
 
 # The dashboard's page: its script runs under node (support/page_dom.js stands in
 # for a browser) against a whole server with made-up GPUs, and its colours are
@@ -12,8 +13,8 @@ class DashboardPageTest < Minitest::Test
 
   def check(demo, *names)
     skip 'node is not installed' unless NODE
-    out, status = Open3.capture2e('node', CHECKS, demo.url, *names)
-    assert status.success?, "#{out}\n#{demo.rig.log[-2000..]}"
+    out, status = Open3.capture2e('node', CHECKS, demo.respond_to?(:url) ? demo.url : demo, *names)
+    assert status.success?, "#{out}\n#{demo.rig.log[-2000..] if demo.respond_to?(:rig)}"
     assert_equal names.size, out.scan(/^ok /).size
   end
 
@@ -67,6 +68,25 @@ class DashboardPageTest < Minitest::Test
     ServerRig.open(engine: DemoEngine.method(:new), parallel: 2) do |rig|
       demo = Struct.new(:rig) { def url = "http://127.0.0.1:#{rig.port}" }.new(rig)
       check(demo, 'a server with one GPU')
+    end
+  end
+
+  # rake dashboard_preview, recorded for a shorter while.
+  def test_the_preview
+    maker = DashboardPreview.new(warm: 8, frames: 6, step: 1)
+    said = DashboardPreview::SCENARIOS.keys.zip(maker.recorded).to_h
+    html = maker.page(maker.data(said))
+    assert_operator html.bytesize, :<, DashboardPreview::MOST_BYTES
+    # The real page: its script as it is, and nothing from anywhere else.
+    HTML.scan(%r{<script>.*?</script>}m).each { |script| assert_includes html, script }
+    assert_empty html.scan(%r{https?://[^'"\s]*}).uniq - ['http://www.w3.org/2000/svg']
+    assert_empty html.scan(/<link|<iframe|<img| src=/)
+    assert_empty html.scan(%r{/(?:home|root|tmp|var|usr|mnt|opt)/[^"]*}).uniq
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'preview.html')
+      File.binwrite(path, html)
+      File.binwrite("#{path}.said", JSON.generate(said.transform_values { |a| a['timeline'] }))
+      check(path, 'the preview works without a server', 'the preview is of today, whenever that is', 'the preview changes nothing and leads nowhere', 'the timeline of the preview is that of the server')
     end
   end
 

@@ -18,7 +18,7 @@ module Citron
     POLICY = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'; " \
              "base-uri 'none'; form-action 'none'; frame-ancestors 'none'".freeze
 
-    def self.html = File.read(HTML)
+    def self.html = File.read(HTML, encoding: 'UTF-8')
 
     # Answers that are kept for a while, so that open pages cost next to
     # nothing: a window of a day holds more than 10,000 requests, and while

@@ -106,7 +106,7 @@ Then add `--draft "$draft_gguf"`. `diagnostics/check-draft-gguf FILE` says wheth
 
 The same numbers come as JSON (`/stats/...`) and for Prometheus (`/metrics`). [docs/observability.md](docs/observability.md) describes the page and every number. `--request-log DIR` keeps the records and the server's log across restarts. To find requests again, name them with an `X-Citron-Label` header, `citron.label` in the body or OpenAI's `user`.
 
-To see the page without a GPU: `rake dashboard_demo`.
+To see the page without a GPU: `rake dashboard_demo`. `rake dashboard_preview` writes it with made-up data into one file, `build/dashboard-preview.html`, for people who have no server.
 
 ## The prompt cache
 

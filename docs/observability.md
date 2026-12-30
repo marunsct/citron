@@ -46,7 +46,7 @@ Large windows are added up anew only once in a while (one of 24 hours every 12 m
 
 If a part of the page cannot be read, a line at the top says which and since when. The page asks for it again after 10 seconds, then less and less often, up to every five minutes.
 
-To work on the page without a GPU, `rake dashboard_demo` serves it over made-up cards and traffic, and prints the scenarios it has.
+To work on the page without a GPU, `rake dashboard_demo` serves it over made-up cards and traffic, and prints the scenarios it has. To show the page to somebody without a server, `rake dashboard_preview` records three of them for a minute and writes `build/dashboard-preview.html`: the same page with that minute in it, in one file that asks nobody for anything.
 
 ### What the advice looks at
 
