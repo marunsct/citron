@@ -86,7 +86,7 @@ module Citron
 
     def self.check(status)
       if status == OUT_OF_DEVICE_MEMORY
-        raise 'GPU memory is full: lower --context-size, --parallel or the tokens of --loop-on-request, or leave out --draft'
+        raise 'GPU memory is full: lower --context-size, --slots or the tokens of --loop-on-request, or leave out --draft (--print-config shows what each takes)'
       end
       raise "Vulkan returned #{status}" unless status.zero?
     end

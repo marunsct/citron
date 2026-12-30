@@ -10,7 +10,7 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 | --- | --- | --- |
 | `--config FILE` | Read options from a YAML file; flags win over it. Keys are the names below. See docs/config.md. | - |
 | `--preset NAME` | Apply a named set: agents-8, agents-12, agents-16. The config file and flags win over it. NAME+loop adds looping on request. See docs/config.md for all of them. | - |
-| `--print-config` | Print every setting, then exit. Each setting comes with where it is from: a flag, the config file, the preset or the default. | - |
+| `--print-config` | Print every setting and the memory plan, then exit. Each setting comes with where it is from: a flag, the config file, the preset or the default. Exits with 78 if the plan does not fit a GPU. | - |
 | `--list-gpus` | List the GPUs with their memory and link, then exit. | - |
 
 ## Model
@@ -34,6 +34,8 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 | `--parallel N` | The same as --slots N. | - |
 | `--context-size N` | Tokens per GPU, split between its slots. | 262144 |
 | `--slot-context TOKENS` | Tokens per slot, instead of --context-size. | - |
+| `--vram-reserve MIB` | GPU memory the plan must leave free. The plan is checked against the memory that is free on each GPU less this. | 0 |
+| `--[no-]vram-check` | Refuse to start if the memory plan does not fit. Checked before the model loads. With --no-vram-check the server starts, and a GPU whose memory runs out fails to load. | on |
 | `--[no-]batch-decode` | Decode requests in different slots in one GPU step. | on |
 | `--slot-quantum N` | Tokens before a request yields the GPU to another. Decoded tokens before a request yields the GPU to one in another slot. | 32 |
 

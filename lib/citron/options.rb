@@ -148,8 +148,8 @@ module Citron
              help: "Apply a named set: #{Presets::BUILT_IN.keys.first(3).join(', ')}, ...",
              more: 'The config file and flags win over it. NAME+loop adds looping on request. See docs/config.md for all of them.'
       option 'print-config', :flag, command: true,
-             help: 'Print every setting, then exit',
-             more: 'Each setting comes with where it is from: a flag, the config file, the preset or the default.'
+             help: 'Print every setting and the memory plan, then exit',
+             more: 'Each setting comes with where it is from: a flag, the config file, the preset or the default. Exits with 78 if the plan does not fit a GPU.'
       option 'list-gpus', :flag, command: true,
              help: 'List the GPUs with their memory and link, then exit'
     end
@@ -189,6 +189,12 @@ module Citron
              help: 'Tokens per GPU, split between its slots'
       option 'slot-context', Integer, arg: 'TOKENS', check: POSITIVE,
              help: 'Tokens per slot, instead of --context-size'
+      option 'vram-reserve', Integer, arg: 'MIB', default: 0, check: NONNEGATIVE,
+             help: 'GPU memory the plan must leave free',
+             more: 'The plan is checked against the memory that is free on each GPU less this.'
+      option 'vram-check', :switch, default: true,
+             help: 'Refuse to start if the memory plan does not fit',
+             more: 'Checked before the model loads. With --no-vram-check the server starts, and a GPU whose memory runs out fails to load.'
       option 'batch-decode', :switch, to: :server, default: true,
              help: 'Decode requests in different slots in one GPU step'
       option 'slot-quantum', Integer, arg: 'N', to: :server, key: :quantum, default: 32, check: POSITIVE,

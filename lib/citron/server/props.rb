@@ -23,7 +23,7 @@ module Citron
            n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
            top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
            presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}},
-         citron: {features: Server.features, build: BUILD},
+         citron: {features: Server.features, config: @config&.fetch(:values), config_given: @config&.fetch(:given), plan: @plan, build: BUILD}.compact,
          **(store ? {prompt_cache: store.stats.to_h(store.occupancy)} : {})}
       end
 
