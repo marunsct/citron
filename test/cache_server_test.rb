@@ -181,6 +181,30 @@ class CacheServerTest < Minitest::Test
     serve { |rig,| assert_equal 0, rig.chat(n_predict: 0, citron: {cache_pin: true}).json.dig('timings', 'cache_pinned_tokens') }
   end
 
+  # A request that loses its GPU runs again on the other one: there it reads
+  # and pins the same opening, and its one record is that of the second run.
+  def test_a_pin_and_a_miss_survive_a_failing_gpu
+    shared = [msg('system', words('rule', 2000)), msg('user', words('context', 400))]
+    serve(cache: {pins: 2}, gpu_index: [1, 2]) do |rig, targets, store|
+      rig.wait_until { rig.get('/health').json['status'] == 'ok' }
+      read(rig, shared.first(1)+[msg('user', 'Before.')], key: 'warm')
+      targets.first.define_singleton_method(:prefill) { |_| raise 'Vulkan returned -4' }
+      asked = {messages: shared, prompt_cache_key: 'warm', n_predict: 0}
+      first, second = rig.chat(**asked, citron: {cache_pin: true}), rig.chat(**asked, messages: shared+[msg('user', 'More.')])
+      assert_equal [200, 200], [first.code, second.code]
+      pinned = first.json.dig('timings', 'cache_pinned_tokens')
+      assert_operator pinned, :>, 5000
+      assert_includes store.pins.map { |pin| pin.tokens.size }, pinned
+      _, ran, after = records = rig.app.request_log.records
+      assert_equal 3, records.size
+      assert_equal ['ok', 'gpu_failure', 'evicted', 'GPU 2'], ran.values_at('status', 'requeued', 'cache_cause', 'gpu')
+      assert_equal first.json['timings'].values_at('cache_n', 'prompt_n', 'cache_lost_tokens'), ran.values_at('cached_tokens', 'prefill_tokens', 'cache_lost_tokens')
+      assert_operator ran['cache_lost_tokens'], :>, 4000
+      assert_equal %w[2k 4k 8k], ran['openings'].keys
+      assert_equal ['ok', nil, pinned], after.values_at('status', 'requeued', 'cached_tokens')
+    end
+  end
+
   def test_the_text_around_a_miss_is_for_this_machine_only
     path = '/stats/misses/text'
     serve { |rig,| assert_equal 404, rig.get(path).code }

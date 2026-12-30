@@ -102,6 +102,26 @@ class CacheMissTest < Minitest::Test
     end
   end
 
+  # Whoever comes back after their GPU failed learns that the history is gone,
+  # not that they changed something.
+  def test_what_a_failure_took
+    fake_caches do |(cache), (gpu), store|
+      mine, other = text(6000), text(5000)
+      warm(cache, mine, 'K')
+      warm(cache, other, 'L')
+      warm(cache, text(3000))
+      gpu.define_singleton_method(:prefill) { |_| raise 'Vulkan returned -4' }
+      assert_raises(RuntimeError) { warm(cache, text(4000), 'M') }
+      o = warm(cache, mine+[1], 'K')
+      assert_equal ['none', 'evicted', 'evicted', 5999], [o.path, o.reason, o.cause, o.lost]
+      assert_equal ['evicted', 4999], warm(cache, other, 'L').then { |l| [l.cause, l.lost] }
+      # The request that failed runs again: not a second conversation of its key.
+      assert_equal ['evicted', 0], warm(cache, text(100), 'M').then { |m| [m.cause, m.lost] }
+      assert_equal 'hit', warm(cache, mine+[1, 2], 'K').reason
+      assert_equal 0, store.stats.to_h[:evictions].values.sum
+    end
+  end
+
   # The end of the last prompt goes with a conversation: to the store, to
   # another GPU, to disk and back.
   def test_where_the_reply_begins_is_kept_with_a_parked_conversation

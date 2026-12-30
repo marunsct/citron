@@ -121,7 +121,7 @@ Agents that start at the same time with the same opening each prefill it. To pre
 | `effort_changed` | The reasoning effort did | Keep it for a key |
 | `new_branch` | Another conversation under the same key, or one rewritten from early on | A key for each agent |
 | `new_key` | Nothing was held under this key | Pin what new conversations share |
-| `evicted` | The history was dropped for room | A larger cache, or release what is finished |
+| `evicted` | The history was dropped for room, or lost when its GPU failed | A larger cache, or release what is finished |
 | `key_busy` | Another request was using the key | A key for each agent |
 
 The request log also has `history_tokens` (how long the history was), `discarded_tokens` (how much of it lies past the divergence), `openings` (hashes of the first 2K, 4K, 8K and 16K tokens) and `tokenize_ms`.

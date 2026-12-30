@@ -16,7 +16,8 @@ module Citron
     #                           the harness summed it up)
     # new_key:                  nothing was held for this key, or no key was
     #                           given and nothing opens the same way
-    # evicted:                  the key's history was dropped for room
+    # evicted:                  the key's history was dropped for room, or
+    #                           lost when its GPU failed
     # key_busy:                 another request was using the key
     CAUSES = %w[none reply_resent_differently earlier_text_changed system_changed tools_changed effort_changed new_branch new_key
                 evicted key_busy].freeze

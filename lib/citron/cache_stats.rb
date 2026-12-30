@@ -27,7 +27,8 @@ module Citron
     #                            requests had this reasoning effort and tool
     #                            list (agents sharing a key each have theirs)
     #   key_busy:                another request was using this key
-    #   evicted:                 this key's parked entry was evicted
+    #   evicted:                 this key's parked entry was evicted, or a
+    #                            failure of its GPU took the one in a slot
     #   key_not_found:           nothing held for this key
     #   no_key:                  no key and no cached history shares the prompt
     #   cache_prompt_false:      the request turned reuse off
@@ -120,18 +121,23 @@ module Citron
     def evicted(cause, key = nil, tokens = nil)
       @lock.synchronize do
         @evictions[cause] += 1
-        if key
-          @evicted.delete(key)
-          @evicted[key] = cause
-          @evicted.shift while @evicted.size > KEYS
-          @evicted_tokens.delete(key)
-          @evicted_tokens[key] = tokens if tokens
-          @evicted_tokens.shift while @evicted_tokens.size > KEYS
-        end
+        forget(key, cause, tokens) if key
       end
     end
 
-    # How long the history was that key last lost to an eviction, forgetting
+    # A GPU failed while key's conversation of so many tokens was in a slot.
+    def lost(key, tokens)
+      @lock.synchronize { forget(key, 'failure', tokens) } if key
+    end
+
+    private def forget(key, cause, tokens)
+      [@evicted, @evicted_tokens].each { |evicted| evicted.delete(key) }
+      @evicted[key] = cause
+      @evicted_tokens[key] = tokens if tokens
+      [@evicted, @evicted_tokens].each { |evicted| evicted.shift while evicted.size > KEYS }
+    end
+
+    # How long the history was that key last lost (#evicted, #lost), forgetting
     # it; nil if none was.
     def take_evicted_tokens(key) = key && @lock.synchronize { @evicted_tokens.delete(key) }
 

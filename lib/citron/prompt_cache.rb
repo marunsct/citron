@@ -195,6 +195,14 @@ module Citron
       reset_slots
     end
 
+    # After a failure: as #release_graph, but the conversations in the slots
+    # were parked nowhere, which explains the next miss of each.
+    private def lose_graph
+      (0...@slots).each { |s| @store.stats.lost(slot_key(s), slot_tokens(s).size) } if @target
+    ensure
+      release_graph
+    end
+
     # Slot s holds a sequence in device region @region[s]; the live one is in region 0.
     private def reset_slots
       @loop_slot = nil
@@ -583,7 +591,7 @@ module Citron
       raise
     rescue StandardError => e
       # A failed dispatch may already have changed part of the device state.
-      release_graph unless e.equal?(caller_error)
+      lose_graph unless e.equal?(caller_error)
       raise
     ensure
       if slot && @lifetime.equal?(graphs)
@@ -674,7 +682,7 @@ module Citron
     rescue Cancelled, Stale
       raise
     rescue StandardError
-      release_graph
+      lose_graph
       raise
     ensure
       @busy[slot] = false if graphs && @lifetime.equal?(graphs)
@@ -726,7 +734,7 @@ module Citron
       end
     rescue StandardError => e
       # A failed dispatch may already have changed part of the device state.
-      release_graph
+      lose_graph
       all.each { |row| row.error ||= e unless row.result }
       all.each { |row| row.error = Stale.new('GPU state was reset by another request') if row.result }
     end
@@ -1511,7 +1519,7 @@ module Citron
       true
     rescue StandardError
       # A failed transfer may have left the device in any state.
-      release_graph
+      lose_graph
       raise
     ensure
       @busy[slot] = false if slot && graphs && @lifetime.equal?(graphs)

@@ -71,7 +71,8 @@ module FakeGpu
     targets = Array.new(gpus) { target.new(slots, state: state, kv: kv) }
     queue = targets.dup
     caches = Array.new(gpus) { Citron::PromptCache.new(nil, nil, capacity, slots: slots, sessions: sessions, store: store, **options) }
-    open = ->(*, **, &ready) { ready.call(queue.shift) }
+    # A cache that opens its graphs again, after a failure, gets a new one.
+    open = ->(*, **, &ready) { ready.call(queue.shift || target.new(slots, state: state, kv: kv)) }
     Citron::Qwen4Verifier.stub(:open, open) do
       caches.each { |cache| cache.prepare(nil, [0]) } # In order: cache i gets target i.
       yield caches, targets, store
