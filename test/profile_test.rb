@@ -2,6 +2,12 @@ require 'minitest/autorun'
 require_relative '../lib/citron/profile'
 
 class ProfileTest < Minitest::Test
+  # Parking a conversation to change a slot's number of passes is cache work.
+  def test_changing_passes_counts_as_cache_time
+    phases = Citron::Profile.phases(10.0, {'turn/change passes'=>[1, 4.0], 'turn/prefill'=>[1, 5.0]})
+    assert_equal [4.0, 5.0, 1.0], phases.values_at('cache', 'prefill', 'other')
+  end
+
   def test_totals_are_kept_without_citron_profile_and_split_by_phase
     thread = Thread.new do
       Thread.current.name = 'citron-test-gpu'

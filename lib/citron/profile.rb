@@ -26,8 +26,8 @@ module Citron
     # streaming, resuming requests).
     PHASES = {
       'prefill' => ['turn/prefill', 'turn/checkpoint'],
-      'cache' => ['turn/select session', 'turn/rewind', 'turn/activate', 'turn/shared restore', 'turn/pin restore',
-                  'turn/pin', 'turn/disk claim', 'sync', 'prepare'],
+      'cache' => ['turn/select session', 'turn/rewind', 'turn/activate', 'turn/change passes', 'turn/shared restore',
+                  'turn/pin restore', 'turn/pin', 'turn/disk claim', 'sync', 'prepare'],
       'decode_batched' => ['step', '-step/alone'],
       'decode_alone' => ['turn/first token', 'step/alone', 'draft/speculate']
     }.freeze
