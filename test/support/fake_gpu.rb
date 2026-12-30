@@ -10,6 +10,8 @@ module FakeGpu
     # Tokens computed; those restored are not counted.
     attr_reader :prefilled
     attr_accessor :sampling
+    # The tokens it predicts, one for each step.
+    attr_accessor :script
 
     # state, kv: bytes of one recurrent state, and of one token's rows.
     def initialize(slots, state: 16, kv: 8)
@@ -26,6 +28,9 @@ module FakeGpu
     def slot_tokens(region) = @regions[region][0]
     def truncate_kv(kv, n) = kv.slice!(n..)
     def swap_slot(region) = (@regions[0], @regions[region] = @regions[region], @regions[0])
+
+    # Slots step one at a time.
+    def batch_widths = []
 
     def append_kv(from, to, kv)
       raise 'copy does not end at from' unless kv.size == from
@@ -44,6 +49,13 @@ module FakeGpu
       @regions[0][1][n, ids.size] = ids
       tokens.concat(ids)
       yield n, ids.size
+    end
+
+    # One decode step: its candidates are the script's next token alone.
+    def step(id)
+      @regions[0][1][position] = id
+      tokens << id
+      [@script.shift, 1.0].pack('L<e')
     end
 
     def transfer_kv(n, data, stored = nil)

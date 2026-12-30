@@ -31,7 +31,8 @@ module Citron
     # shares it), so its strings can be reused once the entry goes.
     # layout: sizes that tie the bytes to the graphs that wrote them; every
     # replica of a server records the same graphs, so any can resume it.
-    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned, :layout)
+    # prompt_end: tokens of its last prompt; those after are the reply.
+    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned, :layout, :prompt_end)
     # Spare sets of recurrent-state strings kept for the next snapshot.
     # Filling fresh 60 MB allocations costs several times the copy itself.
     STATE_POOL = 2
@@ -67,6 +68,8 @@ module Citron
       h = 0
       (0...tokens.size/CHAIN_BLOCK).map { |i| h = [h, tokens[i*CHAIN_BLOCK, CHAIN_BLOCK]].hash }
     end
+    # Tokens that two chains share, to a whole block.
+    def self.common_chain(a, b) = SessionStore.common_prefix(a, b)*CHAIN_BLOCK
     # Conversations with looping are kept apart from the plain ones of the same
     # key: nothing either computes serves the other.
     def self.loop_key(key, loops) = key && loops > 1 ? "#{key}\0loop#{loops}" : key
@@ -202,6 +205,11 @@ module Citron
       @period = {}
       @last_batch = nil
       @used = Array.new(@slots, 0)
+      # Per slot: the tokens its last prompt had, and that prompt while the
+      # request runs; what other GPUs' caches see of the latter (#running).
+      @prompt_ends = Array.new(@slots)
+      @prompts = Array.new(@slots)
+      @running = [].freeze
       # Per slot: its Shadow, and the lowest position rewritten since the
       # shadow last caught up (nil: nothing).
       @shadows = Array.new(@slots)
@@ -278,6 +286,7 @@ module Citron
       self.checkpoints = {}
       @key = nil
       @dirty[slot] = nil
+      @prompt_ends[slot] = nil
     end
 
     def busy_slots = @busy.count(true)
@@ -391,8 +400,9 @@ module Citron
     # another one: between prefill chunks and every few decoded tokens.
     # header: a fingerprint of what leads the prompt (reasoning effort and
     # tools), only used to explain misses (CacheStats).
+    # parts: the prompt's messages (CacheMiss::Parts), for the same purpose.
     # loops: passes through the looped layers (see loop_context).
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, header: nil, loops: 1, &emit)
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, header: nil, loops: 1, parts: nil, &emit)
       raise LoopError, "cannot run #{loops} passes" unless loops == 1 || (@loop_context && loops == Qwen4Verifier::LOOPS)
       raise LoopError, "a looped prompt may have #{@loop_context} tokens" if loops > 1 && ids.size > @loop_context
       capacity = loops > 1 ? @loop_context : @capacity
@@ -432,7 +442,9 @@ module Citron
       end
       boundary = ids.size - 1
       @rewritten = false
-      position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse,busy:busy_key,header:header) }
+      position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse,busy:busy_key,header:header,parts:parts) }
+      @prompt_ends[slot] = ids.size
+      run_prompt(slot, ids)
       mark_dirty(slot, @rewritten ? 0 : position)
       # Other requests plan their own during this one's pauses.
       opening = @opening
@@ -559,6 +571,7 @@ module Citron
       if slot && @lifetime.equal?(graphs)
         @busy[slot] = false
         @decoding[slot] = false
+        run_prompt(slot, nil)
       end
       stats&.end_key(key)
       publish
@@ -597,6 +610,16 @@ module Citron
     rescue StandardError
       @residents = [].freeze
     end
+
+    # Slot s now runs the prompt ids (nil: none).
+    private def run_prompt(s, ids)
+      @prompts[s] = ids
+      @running = @prompts.each_with_index.filter_map { |prompt, i| [prompt, loops(i)].freeze if prompt }.freeze
+    end
+
+    # The prompts being read or answered here, as [tokens, passes]. Safe to
+    # read from any thread, as #residents is.
+    def running = @running || []
 
     # The resident conversations, as of the last start or end of a request here.
     # Safe to read from any thread: the list is replaced, never changed.
@@ -957,15 +980,16 @@ module Citron
     # another branch: it would discard more than half of the history.
     def branch?(history, common) = !history.empty? && common*2 < history.size
 
-    def select_session(key, ids, boundary, reuse, busy: false, header: nil)
+    def select_session(key, ids, boundary, reuse, busy: false, header: nil, parts: nil)
       live = @target.tokens
       same = reuse && key == @key
       common, active = same ? match(live,@checkpoints,ids,boundary) : [0,0]
       # Another agent's branch of the same key: park it rather than overwrite it.
       fork = same && key && branch?(live, common)
-      # The history this request continues, as [its size, the prefix it
-      # shares with the prompt]; only to explain the outcome.
-      history = [live.size, common] if same && !live.empty? && (key || common.positive?)
+      # The history this request continues (CacheMiss::History); only to
+      # explain the outcome.
+      history = CacheMiss::History.new(live, common, @checkpoints, @prompt_ends[@live]) if same && !live.empty? && (key || common.positive?)
+      held = ->(entry, c) { CacheMiss::History.new(entry.tokens, c, entry.checkpoints, entry.prompt_end) }
       shared = {}.compare_by_identity
       best = nil
       position = active
@@ -977,7 +1001,7 @@ module Citron
         floor = pin ? pin.tokens.size : active
         best, position = @store.claim(key, floor, layout) do |entry|
           c, n = match(entry.tokens,entry.checkpoints,ids,boundary)
-          shared[entry] = [entry.tokens.size, c]
+          shared[entry] = held.(entry, c)
           n unless spare?(key, entry.tokens, c, n)
         end
         position ||= active
@@ -988,7 +1012,7 @@ module Citron
             @store.disk.claim(key, floor, layout) do |meta|
               next if meta.tokens.size >= @capacity
               c, n = match(meta.tokens,meta.checkpoints,ids,boundary)
-              shared[meta] = [meta.tokens.size, c]
+              shared[meta] = held.(meta, c)
               n unless spare?(key, meta.tokens, c, n)
             end
           end
@@ -1002,7 +1026,7 @@ module Citron
       if best
         history = shared[best]
       elsif key && !history
-        history = shared.values.max_by(&:last)
+        history = shared.values.max_by(&:common)
       end
       @opening = nil
       donor = nil
@@ -1035,16 +1059,24 @@ module Citron
         end
       end
       path = from_disk ? 'disk' : best ? 'parked' : donor ? 'shared' : pin ? 'pin' : position.positive? ? 'live' : 'none'
-      @outcome = explain(reuse, key, history, donor ? from : pin && !best ? pin.tokens.size : position, path, busy, header)
+      from = donor ? from : pin && !best ? pin.tokens.size : position
+      # What the slot itself held is lost to this request only where the slot
+      # turns to another conversation.
+      again = reuse ? held_elsewhere(ids, boundary, from, live: key != @key || fork) : 0
+      @outcome = explain(reuse, key, history, from, path, busy, header)
+      blame(@outcome, key, ids, boundary, history, from, again, parts) if reuse
+      @store.stats.count(:branches) if fork || (key && donor && donor.key == key)
+      if from_disk
+        @store.stats.count(:disk_restores)
+        # An eviction that wrote it there lost nothing.
+        @store.stats.take_evicted_tokens(key)
+      end
       if best
         # Every row is uploaded again, even those the slot already held.
         @rewritten = true
         resume(best,position,keep_live:fork)
-        @store.stats.count(:disk_restores) if from_disk
       elsif donor
         @rewritten = true
-        @store.stats.count(:disk_restores) if from_disk
-        @store.stats.count(:branches) if !fork && key && donor.key == key
         return adopt(donor, from, key, keep_live:fork)
       elsif pin
         @rewritten = true
@@ -1052,7 +1084,6 @@ module Citron
       elsif !live.empty? && (key != @key || fork || (reuse && !key && (@grid ? common : active)*2 < live.size))
         park
       end
-      @store.stats.count(:branches) if fork
       if !best && key != @key
         # Different explicit identities have independent rollback histories.
         self.checkpoints = {}
@@ -1078,7 +1109,7 @@ module Citron
           next if found.bytes.to_i > budget
           common = [SessionStore.common_prefix(found.tokens, ids), boundary].min
           next unless branch?(found.tokens, common)
-          shared[found] = [found.tokens.size, common]
+          shared[found] = CacheMiss::History.new(found.tokens, common, found.checkpoints, found.prompt_end)
           found.checkpoints.keys.select { |n| n <= common }.max
         end
       end
@@ -1097,10 +1128,10 @@ module Citron
       changed = previous && !previous.include?(header)
       return CacheStats::Outcome.new('none', 'cache_prompt_false', nil, nil, 0, nil) unless reuse
       if history
-        size, common = history
-        return CacheStats::Outcome.new(path, 'hit', nil, nil, 0, nil) if common == size
+        size, common = history.size, history.common
+        return CacheStats::Outcome.new(path, 'hit', nil, nil, 0, nil, size) if common == size
         reason = changed ? 'tools_or_effort_changed' : 'diverged'
-        return CacheStats::Outcome.new(path, reason, common, position, [common-position,0].max, key && size-common)
+        return CacheStats::Outcome.new(path, reason, common, position, [common-position,0].max, key && size-common, size)
       end
       reason = if busy then 'key_busy'
                elsif !key then 'no_key'
@@ -1111,6 +1142,89 @@ module Citron
       # A new branch of a known key (its other branches are elsewhere).
       return CacheStats::Outcome.new(path, reason, 0, position, 0, nil) if previous && reason != 'evicted' && reason != 'key_busy'
       CacheStats::Outcome.new(path, reason, nil, nil, 0, nil)
+    end
+
+    # Say in outcome what changed and what that cost: the tokens from
+    # position, where this request starts, to where it would have started
+    # had nothing changed. again: tokens another slot holds past position.
+    def blame(outcome, key, ids, boundary, history, position, again, parts)
+      cause, part = 'none', nil
+      # Where the cache could have started, of the first n tokens of history.
+      start = ->(n) { @grid ? history.checkpoints.keys.select { |at| at <= n }.max || 0 : n }
+      whole = position
+      # Another slot may hold what the key's request was compared with before
+      # it got an empty one.
+      near = resident_history(key, ids, boundary) if key && !%w[hit key_busy].include?(outcome.reason)
+      history = near if near && near.common > (history&.common || -1)
+      outcome.history = history&.size
+      if outcome.reason == 'hit'
+        nil
+      elsif history
+        cause, part = CacheMiss.divergence(ids, history, parts, branch?(history.tokens, history.common))
+        if cause == 'new_branch' && (evicted = @store.stats.take_evicted_tokens(key))
+          # Its own history went; it was compared with another agent's.
+          cause, part, whole = 'evicted', nil, [evicted, boundary].min
+        elsif cause == 'new_branch'
+          cause = 'new_key' unless key
+          whole = start.(history.common)
+        elsif cause != 'none'
+          whole = start.([history.size, boundary].min)
+        end
+        @store.stats.texts&.add(key, cause, part, history, ids) unless %w[none evicted].include?(cause)
+      else
+        cause = case outcome.reason
+                when 'key_busy', 'evicted' then outcome.reason
+                when 'tools_or_effort_changed', 'diverged' then 'new_branch'
+                else 'new_key'
+                end
+        whole = [@store.stats.take_evicted_tokens(key) || 0, boundary].min if cause == 'evicted'
+        whole = position + again if cause == 'key_busy'
+      end
+      outcome.cause, outcome.part, outcome.lost = cause, part, [whole-position, 0].max
+    end
+
+    # The idle conversation of key in another slot that shares most with ids.
+    def resident_history(key, ids, boundary)
+      (0...@slots).filter_map do |s|
+        next if s == @live || @busy[s] || slot_key(s) != key || slot_tokens(s).empty?
+        tokens = slot_tokens(s)
+        CacheMiss::History.new(tokens, [SessionStore.common_prefix(tokens, ids), boundary].min, @idle[s].checkpoints, @prompt_ends[s])
+      end.max_by(&:common)
+    end
+
+    # Count the tokens past position (at least SHARE_MIN, or copying them would
+    # not pay) that this prompt shares with a conversation in another slot of
+    # any GPU: held there, or being computed by a request that runs there.
+    # live: count what this slot held too. Returns how many.
+    def held_elsewhere(ids, boundary, position, live:)
+      most, holder = position + SHARE_MIN - 1, nil
+      return 0 if most >= boundary
+      consider = lambda do |tokens, where|
+        next if tokens.size <= most || tokens[most] != ids[most]
+        n = [SessionStore.common_prefix(tokens, ids), boundary].min
+        most, holder = n, where if n > most
+      end
+      (0...@slots).each do |s|
+        next if (s == @live && !live) || loops(s) != loops(@live)
+        running = @prompts[s]
+        consider.call(slot_tokens(s), running ? 'same_gpu_busy' : 'same_gpu_idle')
+        consider.call(running, 'same_gpu_busy') if running
+      end
+      others = @store.members.reject { |cache| cache.equal?(self) || !cache.respond_to?(:running) }
+      unless others.empty?
+        chain = PromptCache.chain(ids)
+        others.each do |cache|
+          cache.running.each { |tokens, passes| consider.call(tokens, 'other_gpu') if passes == loops(@live) }
+          cache.residents.each do |r|
+            next if (r.loops || 1) != loops(@live) || r.size <= most
+            n = [PromptCache.common_chain(chain, r.chain), boundary].min
+            most, holder = n, 'other_gpu' if n > most
+          end
+        end
+      end
+      return 0 unless holder
+      @store.stats.duplicated(holder, most-position)
+      most-position
     end
 
     # Start this request from the first position tokens of a parked
@@ -1151,9 +1265,7 @@ module Citron
         others.each do |cache|
           cache.residents.each do |resident|
             next if (resident.key == key && key) || (resident.loops || 1) != loops(@live)
-            n = 0
-            n += 1 while n < chain.size && n < resident.chain.size && chain[n] == resident.chain[n]
-            best = [best, n*CHAIN_BLOCK].max
+            best = [best, PromptCache.common_chain(chain, resident.chain)].max
           end
         end
       end
@@ -1313,7 +1425,7 @@ module Citron
       @dirty[@live] = nil
       @store.stats.parked(@key)
       # Truthy: #move_out checks that the conversation was parked.
-      @store.add(Parked.new(@key,tokens.dup,kv,target,draft,points,bytes,owned,layout))
+      @store.add(Parked.new(@key,tokens.dup,kv,target,draft,points,bytes,owned,layout,@prompt_ends[@live]))
     end
 
     # Write every resident conversation to disk (DiskTier#save), most
@@ -1335,7 +1447,7 @@ module Citron
         target, draft = tip || snapshot
         points[tokens.size] = tip if tip
         bytes = @target.kv_bytes(tokens.size) + (points.size+1)*state_bytes + tokens.size*8
-        written += 1 if disk.save(Parked.new(@key, tokens.dup, kv, target, draft, points, bytes, true, layout))
+        written += 1 if disk.save(Parked.new(@key, tokens.dup, kv, target, draft, points, bytes, true, layout, @prompt_ends[s]))
       end
       written
     end

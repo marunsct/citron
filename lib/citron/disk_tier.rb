@@ -53,7 +53,10 @@ module Citron
     end
     # What a match needs before the data is read: as a PromptCache::Parked,
     # its checkpoint table only names the positions.
-    Meta = Struct.new(:id, :kind, :key, :tokens, :checkpoints, :layout, :bytes, :file_bytes, :saved_at)
+    Meta = Struct.new(:id, :kind, :key, :tokens, :checkpoints, :layout, :bytes, :file_bytes, :saved_at, :prompt_end)
+    # Fields every version of FORMAT has; a .meta file holds the others by
+    # name after them, so that servers before and after a change read both.
+    FIELDS = 9
 
     attr_reader :dir
 
@@ -81,10 +84,10 @@ module Citron
       header = Marshal.dump(Blobs.cut([entry.kv, entry.target, entry.draft, entry.checkpoints], blobs))
       size = 8 + header.bytesize + blobs.sum(&:bytesize)
       meta = Meta.new(id, kind, entry.key, entry.tokens.pack('l<*'), entry.checkpoints.keys, entry.layout, entry.bytes,
-                      size, @clock.call)
+                      size, @clock.call, entry.prompt_end)
       return false if size > @max
       write(path(id, 'data'), [header.bytesize].pack('Q<'), header, *blobs)
-      write(path(id, 'meta'), Marshal.dump([FORMAT, @fingerprint, meta.to_a]))
+      write(path(id, 'meta'), Marshal.dump([FORMAT, @fingerprint, meta.to_a.first(FIELDS), {prompt_end: meta.prompt_end}]))
       meta.tokens = entry.tokens.dup
       meta.checkpoints = meta.checkpoints.to_h { |n| [n, nil] }
       @lock.synchronize do
@@ -162,7 +165,7 @@ module Citron
         header = Marshal.load(io.read(io.read(8).unpack1('Q<')))
         Blobs.paste(header, io)
       end
-      PromptCache::Parked.new(meta.key, meta.tokens, kv, target, draft, checkpoints, meta.bytes, true, meta.layout)
+      PromptCache::Parked.new(meta.key, meta.tokens, kv, target, draft, checkpoints, meta.bytes, true, meta.layout, meta.prompt_end)
     rescue StandardError => e
       warn "citron: could not read prompt cache entry #{meta.id}: #{e.message}"
       nil
@@ -196,9 +199,9 @@ module Citron
       Dir.glob(File.join(@dir, '*.meta')).each do |file|
         id = File.basename(file, '.meta')
         begin
-          format_version, fingerprint, fields = Marshal.load(File.binread(file))
+          format_version, fingerprint, fields, more = Marshal.load(File.binread(file))
           raise 'other model or format' unless format_version == FORMAT && fingerprint == @fingerprint
-          meta = Meta.new(*fields)
+          meta = Meta.new(*fields.first(FIELDS), more&.dig(:prompt_end))
           raise 'no data' unless File.file?(path(id, 'data'))
           meta.tokens = meta.tokens.unpack('l<*')
           meta.checkpoints = meta.checkpoints.to_h { |n| [n, nil] }

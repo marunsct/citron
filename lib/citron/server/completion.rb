@@ -39,7 +39,9 @@ module Citron
     #                 return_progress and include_usage
     #   extensions    citron's own request fields
     #   call          its Call, if it came over HTTP
-    Job = Struct.new(:id, :call, :conversation, :ids, :sampling, :limit, :stream, :key, :header, :loops, :options, :extensions, keyword_init: true)
+    #   cache         more arguments of PromptCache#generate
+    Job = Struct.new(:id, :call, :conversation, :ids, :sampling, :limit, :stream, :key, :header, :loops, :options, :extensions, :cache,
+                     keyword_init: true)
 
     # Whether the budget ended the reasoning: past the budget, every token
     # of the thinking block (its </think> counted) was forced.
@@ -102,7 +104,7 @@ module Citron
                 limit: limit, stream: stream, key: key,
                 # A request that changes these shares no prefix with the previous one.
                 header: ([sampling.header_effort, conversation.tools].hash if chat),
-                loops: loops, extensions: {},
+                loops: loops, extensions: {}, cache: {parts: (prompt_parts(conversation) if chat)}.compact,
                 options: {**reply, include_usage: stream_options['include_usage'], reuse: flag.('cache_prompt', true), seed: seed, stops: stops,
                           effort: effort, thinking: chat && effort != 'off', budget: reasoning_budget(data), passes: passes})
       end
@@ -253,7 +255,7 @@ module Citron
         options = job.options
         reason, usage = run_completion(timings, job.ids, job.limit, options[:seed], job.sampling, options[:stops], job.conversation,
                                        options[:thinking], options[:reuse], job.key, pause, cache: replica.cache, header: job.header,
-                                       loops: job.loops) { |field,value| out.call(field,value,timings.to_h) }
+                                       loops: job.loops, cache_options: job.cache || {}) { |field,value| out.call(field,value,timings.to_h) }
         stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
         stats[:gpu] = replica.gpu_index if replicas.size > 1
         stats[:loop_passes] = options[:passes]
@@ -263,6 +265,18 @@ module Citron
         warn request_line(job.id, replicas.size > 1 ? replica.label : nil, ticket.wait_ms, stats, timings, job.key, options[:effort],
                           usage, job.ids, ended)
         [reason, usage, stats]
+      end
+
+      # Which message each token of the prompt belongs to, to explain a cache
+      # miss; nil for a vocabulary without the token that starts a message.
+      def prompt_parts(conversation)
+        marker = (@message_start ||= @specials.find { |_, text, _| text == '<|im_start|>' }&.first) or return
+        CacheMiss::Parts.new(marker, conversation.messages) { |ids| prompt_text(ids) }
+      end
+
+      # The text of a few prompt tokens; negative ones stand for an image.
+      def prompt_text(ids)
+        ids.map { |id| id.negative? ? '' : Vocab.piece(@vocab, id) }.join.b.force_encoding(Encoding::UTF_8).scrub
       end
 
       # The sampling parameters that a request sets.
@@ -503,7 +517,8 @@ module Citron
                   generated_tokens: stats[:predicted_n].to_i, reasoning_tokens: reasoning, budget_ended: ended || nil,
                   decode_ms: stats[:predicted_ms].to_f.round, decode_per_second: stats[:predicted_per_second].to_f.round(1),
                   cache_path: stats[:cache_path], cache_reason: stats[:cache_reason], cache_diverged_at: stats[:cache_diverged_at],
-                  cache_restored_at: stats[:cache_restored_at], draft_n: stats[:draft_n], draft_accepted: stats[:draft_n_accepted],
+                  cache_restored_at: stats[:cache_restored_at], cache_part: stats[:cache_part], cache_cause: stats[:cache_cause],
+                  cache_lost_tokens: stats[:cache_lost_tokens], draft_n: stats[:draft_n], draft_accepted: stats[:draft_n_accepted],
                   draft_batched_n: stats[:draft_batched_n], loop_passes: (entry[:loop_passes] if entry[:loop_passes].to_i > 1)}
         request_log.add(record.compact)
         true

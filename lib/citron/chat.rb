@@ -15,6 +15,9 @@ module Citron
     CLOSE = "\xFE".b.freeze
     attr_reader :tools
 
+    # The request's messages (to name the one a cache miss is about).
+    attr_reader :messages
+
     # The bytes of each image in the last prompt, in order of appearance.
     attr_reader :images
 

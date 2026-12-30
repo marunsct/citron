@@ -370,7 +370,7 @@ module Citron
           cause = @entries.size > count ? 'count' : 'bytes'
           entry = @entries.shift
           discard(entry, cache) unless overflow(entry)
-          @stats.evicted(cause, entry.key)
+          @stats.evicted(cause, entry.key, entry.tokens.size)
         end
         while !@pins.empty? && held.call > limit
           @released += @pins.shift.bytes

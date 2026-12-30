@@ -1,3 +1,5 @@
+require_relative 'cache_miss'
+
 module Citron
   # Prompt cache counters for a whole server: every replica of the model
   # shares one, through its SessionStore. They only observe; nothing here
@@ -37,10 +39,18 @@ module Citron
     # pin:      a pin dropped for room or beyond the pin limit
     EVICTIONS = %w[count bytes replaced shadow pin].freeze
 
-    Outcome = Struct.new(:path, :reason, :diverged_at, :restored_at, :recomputed, :discarded) do
+    # Who held the opening that a request prefilled again.
+    HOLDERS = %w[same_gpu_idle same_gpu_busy other_gpu].freeze
+
+    # history: tokens of the history the prompt was compared with; cause
+    # (CacheMiss::CAUSES) and part say what changed; lost: tokens prefilled
+    # that the cache would have served had it not.
+    Outcome = Struct.new(:path, :reason, :diverged_at, :restored_at, :recomputed, :discarded, :history, :cause, :part, :lost) do
       def to_h
         h = {cache_path: path, cache_reason: reason}
         h.merge!(cache_diverged_at: diverged_at, cache_restored_at: restored_at) if diverged_at
+        h.merge!(cache_cause: cause, cache_lost_tokens: lost.to_i) if cause
+        h[:cache_part] = part if part
         h
       end
 
@@ -62,8 +72,16 @@ module Citron
       @counts = Hash.new(0)
       @headers = {}
       @evicted = {}
+      @lost = CacheMiss::CAUSES.to_h { |c| [c, 0] }
+      @duplicated = HOLDERS.to_h { |h| [h, 0] }
+      # Tokens of each key's last evicted history.
+      @evicted_tokens = {}
       @in_flight = Hash.new(0)
     end
+
+    # CacheMiss::Texts that keep the text around each miss
+    # (--cache-explain-text), or nil.
+    attr_accessor :texts
 
     # A request with key starts using the cache; true if another request
     # with the same key is still running (on any replica).
@@ -96,21 +114,32 @@ module Citron
     # The cause key's parked entry was evicted for, forgetting it.
     def take_evicted(key) = key && @lock.synchronize { @evicted.delete(key) }
 
-    def evicted(cause, key = nil)
+    # tokens: how long the entry's history was.
+    def evicted(cause, key = nil, tokens = nil)
       @lock.synchronize do
         @evictions[cause] += 1
         if key
           @evicted.delete(key)
           @evicted[key] = cause
           @evicted.shift while @evicted.size > KEYS
+          @evicted_tokens.delete(key)
+          @evicted_tokens[key] = tokens if tokens
+          @evicted_tokens.shift while @evicted_tokens.size > KEYS
         end
       end
     end
 
+    # How long the history was that key last lost to an eviction, forgetting
+    # it; nil if none was.
+    def take_evicted_tokens(key) = key && @lock.synchronize { @evicted_tokens.delete(key) }
+
+    # Tokens a request prefilled although holder had them on a GPU.
+    def duplicated(holder, tokens) = @lock.synchronize { @duplicated[holder] += tokens }
+
     def parked(key = nil)
       @lock.synchronize do
         @counts[:parks] += 1
-        @evicted.delete(key) if key
+        [@evicted, @evicted_tokens].each { |evicted| evicted.delete(key) } if key
       end
     end
 
@@ -137,6 +166,7 @@ module Citron
         @counts[:recomputed_tokens] += outcome.recomputed.to_i
         @paths[outcome.path] += 1
         @reasons[outcome.reason] += 1
+        @lost[outcome.cause] += outcome.lost.to_i if outcome.cause
         if outcome.discarded
           @counts[:divergences] += 1
           @counts[:discarded_tokens] += outcome.discarded
@@ -155,6 +185,7 @@ module Citron
          paths: @paths.dup, reasons: @reasons.dup,
          parks: c[:parks], restores: c[:restores], branches: c[:branches], disk_restores: c[:disk_restores], disk_overflows: c[:disk_overflows], pin_restores: c[:pin_restores], moves: c[:moves],
          evictions: @evictions.dup,
+         lost_tokens: @lost.except('none'), duplicate_opening_tokens: @duplicated.dup,
          divergences: c[:divergences], divergence_discarded_tokens: c[:discarded_tokens],
          key_busy: c[:key_busy], shared_restores: c[:shared_restores], opening_pins: c[:opening_pins],
          generation: {prefill_seconds: (c[:prefill_ms]/1000.0).round(3), decode_seconds: (c[:decode_ms]/1000.0).round(3),
@@ -209,6 +240,12 @@ module Citron
               [[{}, h[:divergences]]])
       metric.('prompt_cache_divergence_discarded_tokens_total', 'counter',
               'Cached tokens past the divergence position of those requests.', [[{}, h[:divergence_discarded_tokens]]])
+      metric.('prompt_cache_lost_tokens_total', 'counter',
+              'Prompt tokens computed again that the cache would have served had nothing changed, by what did.',
+              h[:lost_tokens].map { |cause, n| [{cause: cause}, n] })
+      metric.('prompt_cache_duplicate_opening_tokens_total', 'counter',
+              'Prompt tokens computed while a conversation in another GPU slot held them or was computing them, by where it was.',
+              h[:duplicate_opening_tokens].map { |holder, n| [{holder: holder}, n] })
       metric.('prompt_cache_key_busy_total', 'counter', 'Requests that arrived while another request used their key.',
               [[{}, h[:key_busy]]])
       if (s = h[:store])
