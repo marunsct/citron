@@ -1128,7 +1128,7 @@ module Citron
         next if n - start < SHARE_MIN || n >= boundary || (@grid && n % @grid != 0)
         prefix = ids[0, n]
         next if prefix.any?(&:negative?)
-        found = n if @store.sighted(prefix, ids[n..].hash, @pin_limit)
+        found = n if @store.sighted(prefix, ids[n..].hash, @pin_limit, layout)
       end
       @opening = found
     end

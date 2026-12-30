@@ -505,7 +505,7 @@ module Citron
         return if @pins_restored[layout]
         @pins_restored[layout] = true
         @disk.take_pins(layout).each do |pin|
-          @pins.delete_if { |old| old.tokens == pin.tokens }
+          @pins.delete_if { |old| same_layout?(old.layout, pin.layout) && old.tokens == pin.tokens }
           @pins << pin
         end
         drop_pins(limit)
