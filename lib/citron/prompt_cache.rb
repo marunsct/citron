@@ -397,6 +397,7 @@ module Citron
       raise LoopError, "a looped prompt may have #{@loop_context} tokens" if loops > 1 && ids.size > @loop_context
       capacity = loops > 1 ? @loop_context : @capacity
       key = PromptCache.loop_key(key, loops)
+      forget_dropped_shadows
       stats = @store.stats
       busy_key = stats.begin_key(key)
       sampling = sampling.for_generation(@vocab, ids)
@@ -575,7 +576,14 @@ module Citron
          (stop % FINE_SPACING == 0 && stop >= boundary - FINE_WINDOW))
     end
 
+    # Let go of the background copies that the store dropped for room, often
+    # for another GPU: it no longer counts their rows (up to 1.9 GB each).
+    private def forget_dropped_shadows
+      @shadows.each_with_index { |shadow, s| @shadows[s] = nil if shadow && !@store.shadow?(shadow) }
+    end
+
     private def publish
+      forget_dropped_shadows
       return @residents = [].freeze unless @target
       @chains ||= {}
       @residents = (0...@slots).map do |s|

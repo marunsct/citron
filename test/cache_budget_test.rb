@@ -58,4 +58,47 @@ class CacheBudgetTest < Minitest::Test
       assert_operator store.held_bytes, :<=, store.budget
     end
   end
+
+  # GPU 0 copied its idle conversation to the store; GPU 1's parks push the
+  # copy out. GPU 0 must not go on holding its rows, which nothing counts.
+  def test_a_dropped_background_copy_is_let_go
+    fake_caches(gpus: 2, slots: 2, sync: true, sessions: 1000, state: STATE, kv: KV, store: fake_store(ram_mib: 2048)) do |(a, b), _, store|
+      mine = text(100_000)
+      warm(a, mine, 'A')
+      a.instance_variable_get(:@checkpoints).clear # Leaves the budget to the copy.
+      nil while a.sync_step
+      held = -> { a.instance_variable_get(:@shadows).compact }
+      assert_equal [99_999], held.call.map { |shadow| shadow.kv.size }
+      3.times do |i|
+        warm(b, text(60_000), "B#{i}")
+        b.instance_variable_get(:@checkpoints).clear
+      end
+      2.times { |i| warm(b, text(10), "C#{i}") }
+      assert_equal 1, store.stats.to_h[:evictions]['shadow']
+      warm(a, mine+[5, 6, 7], 'A')
+      assert_equal 0, held.call.size
+      # The conversation itself is whole.
+      slot = a.residents.find { |r| r.key == 'A' }
+      assert a.move_out(slot.slot, 'A', slot.size)
+      assert_equal 'hit', warm(b, mine+[5, 6, 7, 8], 'A').reason
+    end
+  end
+
+  # One opening pinned for plain and for looped requests.
+  def test_the_pins_of_two_layouts_survive_a_restart
+    Dir.mktmpdir('citron-disk') do |dir|
+      disk = -> { Citron::DiskTier.new(dir, max_mib: 8, ttl_hours: 1, fingerprint: 'm') }
+      opening = text(8192)
+      saved = disk.call
+      [[16, 1], [48, 1, 'loop3']].each do |layout|
+        2.times { assert saved.save(Citron::PromptCache::Parked.new(nil, opening, [opening.pack('q*')], 0, nil, {}, 100, false, layout), 'pin') }
+      end
+      assert_equal 2, saved.size
+      store = fake_store
+      store.disk = disk.call
+      [[16, 1], [48, 1, 'loop3']].each { |layout| store.restore_pins(layout, 8) }
+      [[16, 1], [48, 1, 'loop3']].each { |layout| assert_equal layout, store.pin_for(opening+[9, 9], 0, 8193, layout).layout }
+      store.close
+    end
+  end
 end

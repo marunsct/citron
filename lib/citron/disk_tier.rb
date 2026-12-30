@@ -95,7 +95,7 @@ module Citron
           end.each { |m| remove(m) }
         end
         if kind == 'pin'
-          @index.values.select { |m| m.kind == 'pin' && m.tokens == meta.tokens }.each { |m| remove(m) }
+          @index.values.select { |m| m.kind == 'pin' && m.layout == meta.layout && m.tokens == meta.tokens }.each { |m| remove(m) }
         end
         @index[id] = meta
         expire
