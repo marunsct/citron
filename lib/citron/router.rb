@@ -29,8 +29,9 @@ module Citron
     MOVE_MARGIN = 2
     MOVE_TOKENS = 65_536
 
-    def initialize(replicas)
-      @replicas = replicas
+    # loop_queue: looped requests that may wait for a place (#admit_loop).
+    def initialize(replicas, loop_queue: 0)
+      @replicas, @loop_queue = replicas, loop_queue
       @loop_lock = Mutex.new
       @places = []
       @claims = []
@@ -49,7 +50,8 @@ module Citron
     # it at once), says when it starts to wait and which replica it got, and
     # gives the place back. One that never starts, because its response was
     # dropped, loses the place after CLAIM_TIMEOUT seconds, somewhat later
-    # than its place in line (Scheduler's claim_timeout).
+    # than its place in line (Scheduler's claim_timeout). There are loop_queue
+    # places more than replicas; who holds one of those waits in line.
     Place = Struct.new(:at, :started, :replica)
     CLAIM_TIMEOUT = 15
 
@@ -57,7 +59,7 @@ module Citron
       @loop_lock.synchronize do
         now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         @places.reject! { |place| !place.started && now - place.at > CLAIM_TIMEOUT }
-        next if @places.size >= loop_slots
+        next if loop_slots.zero? || @places.size >= loop_slots + @loop_queue
         @places << (place = Place.new(now, false, nil))
         place
       end
@@ -73,6 +75,8 @@ module Citron
     def loop_slots = @replicas.count { |replica| !replica.failed? }
     # Looped requests that wait or run.
     def looping = @loop_lock.synchronize { @places.size }
+    # Those among them that wait for one of the others to end.
+    def loops_queued = [looping - loop_slots, 0].max
 
     # free: [[replica index, busy slots], ...] as Scheduler passes them.
     def choose(free, request = nil) = plan(free, request)&.replica

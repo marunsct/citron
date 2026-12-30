@@ -96,6 +96,8 @@ module Citron
       # either). retry_check: called with the replica before an attempt; false
       # skips it. By default: whether plan fits the GPU (Service#room?).
       # retry_after: the Retry-After of a refused request, in seconds or :auto.
+      # loop_queue: looped requests that may wait for a GPU to loop on.
+      # loop_quantum: as quantum, for them.
       def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: nil,
                      cache_limit: nil,
                      cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
@@ -107,7 +109,8 @@ module Citron
                      draft_copy: false, thinking_guard: false, reasoning_budget: nil, answer_reserve: DEFAULT_ANSWER_RESERVE,
                      thinking_loop_detect: 'log', tool_call_recovery: 'safe', guided_output: false, guided_fallback: 'fail',
                      config: nil, plan: nil, engine: nil,
-                     gpu_fail_after: Replica::FAIL_AFTER, gpu_retry: GPU_RETRY_SECONDS, retry_check: nil, retry_after: nil, **sampling_options)
+                     gpu_fail_after: Replica::FAIL_AFTER, gpu_retry: GPU_RETRY_SECONDS, retry_check: nil, retry_after: nil,
+                     loop_queue: 0, loop_quantum: nil, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
         @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
         @started_at = Time.now
@@ -123,9 +126,10 @@ module Citron
         @model = GGUF.new(path)
         raise ArgumentError, 'parallel must be a positive integer' unless parallel.is_a?(Integer) && parallel.positive?
         raise ArgumentError, 'quantum must be a positive integer' unless quantum.is_a?(Integer) && quantum.positive?
+        raise ArgumentError, 'loop-quantum must be a positive integer' unless loop_quantum.nil? || (loop_quantum.is_a?(Integer) && loop_quantum.positive?)
         # Like llama-server, the slots split the context between them.
         @capacity = context_size / parallel
-        @quantum = quantum
+        @quantum, @loop_quantum = quantum, loop_quantum || quantum
         Generation.validate_model(@model, @capacity) unless engine
         @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
         @draft = draft
@@ -181,7 +185,7 @@ module Citron
                       gpu_index: gpu, state: multi ? :loading : :ready, fail_after: gpu_fail_after)
         end
         @replicas.each { |replica| replica.on_failed = method(:settle) }
-        @router = Router.new(@replicas)
+        @router = Router.new(@replicas, loop_queue: loop_queue)
         # The queue admits requests in order, one per slot, into the replica
         # the router picks; that replica's slot scheduler then gives the
         # admitted ones turns on its GPU.

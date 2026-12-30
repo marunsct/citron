@@ -91,7 +91,7 @@ module Citron
             output = Output.new(stops, &emit)
           end
           cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
-                          pause: pause, quantum: @quantum, header: header, **(loops > 1 ? {loops: loops} : {}), **cache_options) do |id|
+                          pause: pause, quantum: loops > 1 ? @loop_quantum || @quantum : @quantum, header: header, **(loops > 1 ? {loops: loops} : {}), **cache_options) do |id|
             timings.record_token
             if thinking && !closed
               reasoning_tokens += 1

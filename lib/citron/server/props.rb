@@ -49,7 +49,8 @@ module Citron
       def loop_properties
         return {passes: loop_passes} unless @looped
         return {passes: loop_passes, slots: @scheduler.slots, n_ctx: @capacity} unless @loop_context
-        {passes: loop_passes, slots: router.loop_slots, busy: router.looping, n_ctx: @loop_context,
+        queued = router.loops_queued
+        {passes: loop_passes, slots: router.loop_slots, busy: router.looping - queued, queued: queued, n_ctx: @loop_context,
          prefill_batch: Qwen4PromptGraph::LOOP_BATCH}
       end
     end

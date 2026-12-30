@@ -322,7 +322,8 @@ module Citron
     # may go on.
     #
     # A looped request always takes the slot that holds a looped
-    # conversation, if there is one: only one can keep its state here.
+    # conversation, if there is one: only one can keep its state here. Others
+    # take that slot last.
     private def acquire(key, ids, reuse, loops = 1)
       free = (0...@slots).reject { |s| @busy[s] }
       raise 'no free slot' if free.empty?
@@ -350,9 +351,10 @@ module Citron
         end.max
         slot = best&.last
       end
+      free << free.delete(@loop_slot) if free.include?(@loop_slot)
       slot ||= free.find { |s| slot_tokens(s).empty? }
       slot ||= free.find { |s| @store.released?(slot_key(s)) }
-      slot ||= free.min_by { |s| @used[s] }
+      slot ||= free.min_by { |s| [s == @loop_slot ? 1 : 0, @used[s]] }
       @busy[slot] = true
       @used[slot] = (@clock += 1)
       slot

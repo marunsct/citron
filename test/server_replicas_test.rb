@@ -115,7 +115,7 @@ class ServerReplicasTest < Minitest::Test
     @server.instance_variable_set(:@looped, true)
     @server.instance_variable_set(:@loop_context, 100)
     @caches.each { |cache| cache.define_singleton_method(:generate) { |*a, loops: 1, **kw, &b| (@loops ||= []) << loops; super(*a, **kw, &b) } }
-    loop_info = {'passes' => [1, 3], 'slots' => 2, 'busy' => 0, 'n_ctx' => 100, 'prefill_batch' => 128}
+    loop_info = {'passes' => [1, 3], 'slots' => 2, 'busy' => 0, 'queued' => 0, 'n_ctx' => 100, 'prefill_batch' => 128}
     assert_equal loop_info, get('/props')['loop']
     assert_equal [1, 3], get('/v1/models')['data'][0]['loop_passes']
     a = Thread.new { post(prompt_cache_key: 'a', loop_passes: 3) }

@@ -213,6 +213,9 @@ module Citron
       option 'slot-quantum', Integer, arg: 'N', to: :server, key: :quantum, default: 32, check: POSITIVE,
              help: 'Tokens before a request yields the GPU to another',
              more: 'Decoded tokens before a request yields the GPU to one in another slot.'
+      option 'loop-quantum', Integer, arg: 'N', to: :server, shown: '--slot-quantum', check: POSITIVE,
+             help: 'The same for a request with several passes',
+             more: 'With --loop-on-request. Looped tokens take longer, so fewer of them make a turn of the same length.'
       option 'gpu-fail-after', Integer, arg: 'N', to: :server, default: 3, check: NONNEGATIVE,
              help: 'Failures in a row that take a GPU out of service',
              more: 'The other GPUs then serve alone. 0 never takes one out.'
@@ -225,6 +228,9 @@ module Citron
       option 'queue-depth', Integer, arg: 'N', to: :server, default: 8, check: NONNEGATIVE,
              help: 'Requests that may wait; more get 503',
              more: 'With a preset, twice the number of slots.'
+      option 'loop-queue', Integer, arg: 'N', to: :server, default: 0, check: NONNEGATIVE,
+             help: 'Looped requests that may wait; more get 503',
+             more: 'With --loop-on-request, each GPU runs one looped request at a time. So many more wait in line, where others may pass them.'
       option 'retry-after', String, arg: 'SECONDS|auto', to: :server, parse: method(:parse_retry_after), shown: '1',
              help: 'Retry-After of a request refused while busy',
              more: 'In seconds. auto estimates it from the queue, at most 30.'

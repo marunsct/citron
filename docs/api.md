@@ -27,7 +27,7 @@ An error reply is a JSON object:
 | 500 | `null` | The engine failed. The request was tried twice if a GPU was the cause | Report it; the server's log has the cause under `request_id` |
 | 500 | `guided_output_failed` | The model gave no continuation that the requested format allows ([output.md](output.md#its-limits)). No GPU failed, and the request was not tried twice | Send it again, with another `seed` if it has one, or start the server with `--guided-fallback relax` |
 | 503 | `queue_full` | Every slot is busy and the queue is full | Wait `Retry-After` seconds and send it again |
-| 503 | `loop_busy` | Every GPU already runs a request with several passes | The same |
+| 503 | `loop_busy` | Every GPU already runs a request with several passes, and `--loop-queue` more wait | The same |
 | 503 | `gpu_reset` | The GPU was reset, twice, by other requests' failures | The same |
 | 503 | `unavailable` | No GPU is in service | The same. Without `Retry-After` the server will not try again by itself |
 | 503 | `shutting_down` | The server is stopping | Send it again once the server is back |
