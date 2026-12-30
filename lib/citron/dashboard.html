@@ -103,6 +103,8 @@ tr.idle td { color: var(--ink-2); } tr.open > * { border-bottom-color: transpare
 /* Phases: a swatch, and the same fills in bars. */
 .sw { display: inline-block; width: 11px; height: 11px; border-radius: 2px; vertical-align: -1px; margin-right: 6px; flex: none; }
 .p-wait { background: repeating-linear-gradient(135deg, var(--wait) 0 2.5px, var(--card) 2.5px 5px); box-shadow: inset 0 0 0 1px var(--wait); }
+.p-queue { background: repeating-linear-gradient(45deg, var(--wait) 0 2.5px, var(--card) 2.5px 5px); box-shadow: inset 0 0 0 1px var(--wait); }
+.p-away { background: repeating-linear-gradient(90deg, var(--wait) 0 2px, var(--card) 2px 4px); box-shadow: inset 0 0 0 1px var(--wait); }
 .p-setup { background: var(--setup); } .p-prefill { background: var(--prefill); } .p-decode { background: var(--decode); } .p-rest { background: var(--rest); }
 .p-prefill-w { background: repeating-linear-gradient(135deg, var(--prefill) 0 2.5px, var(--card) 2.5px 5px); box-shadow: inset 0 0 0 1px var(--prefill); }
 .p-decode-w { background: repeating-linear-gradient(135deg, var(--decode) 0 2.5px, var(--card) 2.5px 5px); box-shadow: inset 0 0 0 1px var(--decode); }
@@ -319,7 +321,7 @@ dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: f
         const {value, sign = String(value), ...attrs} = cell && cell.value !== undefined ? cell : {value: cell};
         if (!row.cells[i]) {
           const label = options.labels && options.labels[i];
-          row.cells[i] = el(attrs.tag || 'td', {'data-label': label, scope: attrs.tag === 'th' ? 'row' : null});
+          row.cells[i] = el(attrs.tag || 'td', {'data-label': label, scope: attrs.tag === 'th' ? 'row' : null, colspan: attrs.span});
           row.node.append(row.cells[i]);
         }
         const look = [attrs.class, options.wide && options.wide.includes(i) && 'wide'].filter(Boolean).join(' '), now = sign + '|' + look;
@@ -337,6 +339,8 @@ dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: f
     parent.kept = kept;
     return kept;
   }
+  // Put what make() gives into node, unless it is drawn for the same data already.
+  const redraw = (node, data, make) => { const sign = JSON.stringify(data); if (node.sign === sign) return; node.sign = sign; node.replaceChildren(...make()); };
   const none = (parent, columns, words) => { parent.kept = null; parent.replaceChildren(el('tr', {}, el('td', {colspan: columns, class: 'l muted full'}, words))); };
   const heads = (body) => [...body.parentNode.querySelectorAll('th')].filter(th => th.getAttribute('scope') === 'col').map(th => th.textContent);
 
@@ -355,13 +359,13 @@ dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: f
 
   // The terms of a request's time, in order: name, fill, and whether it waited.
   const TERMS = {
-    parse: ['Receiving and tokenizing', 'p-rest'], queue: ['Waiting for a slot', 'p-wait', true], lost: ['Lost on a GPU that failed', 'p-wait', true],
-    move: ['Waiting to leave another GPU', 'p-wait', true], gpu_wait: ['Waiting for the GPU', 'p-wait', true], setup: ['Restoring the conversation', 'p-setup'],
+    parse: ['Receiving and tokenizing', 'p-rest'], queue: ['Waiting for a slot', 'p-queue', true], lost: ['Lost on a GPU that failed', 'p-away', true],
+    move: ['Waiting to leave another GPU', 'p-away', true], gpu_wait: ['Waiting for the GPU', 'p-wait', true], setup: ['Restoring the conversation', 'p-setup'],
     prefill_own: ['Prefill', 'p-prefill'], prefill_blocked: ['Waiting during prefill', 'p-prefill-w', true],
     decode_own: ['Decode', 'p-decode'], decode_blocked: ['Waiting during decode', 'p-decode-w', true], tail: ['Finishing', 'p-rest'],
   };
   const PHASES = {
-    queued: ['waiting for a slot', 'p-wait'], moving: ['waiting to leave another GPU', 'p-wait'], waiting_gpu: ['waiting for the GPU', 'p-wait'],
+    queued: ['waiting for a slot', 'p-queue'], moving: ['waiting to leave another GPU', 'p-away'], waiting_gpu: ['waiting for the GPU', 'p-wait'],
     restoring: ['restoring', 'p-setup'], prefill: ['prefill', 'p-prefill'], decode: ['decode', 'p-decode'],
   };
   // cache_cause: short, and as a sentence about one request.
@@ -462,7 +466,7 @@ dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: f
     const out = [['Is it full?', full.busy_share == null ? '–' : `${pct(full.busy_share)} used`,
       full.busy_share == null ? 'No reading of the slots yet: the first one comes within a minute.'
         : `${taken.length > 1 ? taken.map(g => `${g.gpu} ${pct(g.busy_share)}`).join(', ') + ' of slot time.' : 'Of the slot time.'} ` +
-          (fullest.full_share >= 0.005 ? `${taken.length > 1 ? `On ${fullest.gpu} all` : 'All'} slots were taken ${pct(fullest.full_share)} of the time.` : 'A slot was always free.') +
+          (!fullest ? '' : fullest.full_share >= 0.005 ? `${taken.length > 1 ? `On ${fullest.gpu} all` : 'All'} slots were taken ${pct(fullest.full_share)} of the time.` : 'A slot was always free.') +
           (full.reserved ? ` ${plural(full.reserved, 'slot')} ${full.reserved === 1 ? 'is' : 'are'} kept for high priority; ${num(full.queue_mean, 1)} other requests waited on average.` : '') + turned, 'speed']];
 
     const slow = w.slow_first_tokens;
@@ -608,7 +612,7 @@ dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: f
       rows(card.body, [...slots, ...early], s => s.slot != null ? 's' + s.slot : s.live.id, s => slotCells(s, g), {labels: SLOT_LABELS, row: (node, s) => { node.className = s.live ? '' : 'idle'; }});
     }
     const m = now.last_minute;
-    text($('now-sub'), m && m.seconds >= 5 ? `In the last ${m.seconds >= 55 ? 'minute' : span(m.seconds)}: ${num(m.generated_per_second)} tokens/s written, slots ${now.gpus.map((g, i) => `${now.gpus.length > 1 ? g.label + ' ' : ''}${pct(m.busy_share[i], 0)}`).join(', ')} used` : '');
+    text($('now-sub'), m && m.seconds >= 5 ? `In the last ${m.seconds >= 55 ? 'minute' : span(m.seconds)}: ${num(m.generated_per_second)} tokens/s written, slots ${now.gpus.map((g, i) => `${now.gpus.length > 1 ? g.label + ' ' : ''}${pct(m.busy_share[i], 0)}`).join(', ')} used.${now.loops ? ` Requests with several passes: ${now.loops.busy} of ${now.loops.slots} places taken${now.loops.queued ? `, ${now.loops.queued} waiting` : ''}.` : ''}` : '');
     const waiting = now.live.filter(r => r.phase === 'queued');
     show($('waiting'), waiting.length > 0);
     text($('waiting-h'), `${plural(waiting.length, 'request')} waiting for a slot (${now.queue.depth} may)`);
@@ -699,17 +703,16 @@ dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: f
   function renderWindow() {
     const w = sums, s = w.summary, sat = w.saturation;
     for (const node of document.querySelectorAll('[data-window]')) text(node, `${plural(s.requests, 'request')} in ${covered(w)}`);
-    $('answers').replaceChildren(...answers(w).map(([question, figure, sentence, section, long]) => el('div', {class: 'answer'}, el('h2', {}, question), el('p', {class: 'figure' + (long ? ' words' : '')}, figure), el('p', {}, sentence, ' ', el('a', {href: '#' + section}, 'Details')))));
+    const found = answers(w);
+    redraw($('answers'), found, () => found.map(([question, figure, sentence, section, long]) => el('div', {class: 'answer'}, el('h2', {}, question), el('p', {class: 'figure' + (long ? ' words' : '')}, figure), el('p', {}, sentence, ' ', el('a', {href: '#' + section, 'aria-label': `Details: ${question}`}, 'Details')))));
 
-    const p = (label, q, f = secs) => [label, q, f];
-    rows($('percentiles'), [p('To the first token', s.first_token_ms), p('To the first token of the answer', s.first_content_ms), p('In all', s.duration_ms), p('Waiting for a slot', s.queue_ms)], r => r[0],
-      ([label, q, f]) => [{value: label, class: 'l', tag: 'th'}, ...['p50', 'p90', 'p95', 'max'].map(k => q ? f(q[k]) : '–')]);
-    const d = s.decode_per_second;
-    $('percentiles').append(el('tr', {}, el('th', {scope: 'row', class: 'l'}, 'Reply, tokens per second'), el('td', {colspan: 4}, d ? `${num(d.p50)} in the middle, ${num(d.p10)} for the slowest tenth, ${num(d.p90)} for the fastest` : '–')),
-      el('tr', {}, el('th', {scope: 'row', class: 'l'}, 'All replies together'), el('td', {colspan: 4}, `${num(s.generated_per_second)} tokens per second, ${s.generated_tokens ? pct(s.reasoning_tokens / s.generated_tokens, 0) : '–'} of them reasoning`)));
+    const d = s.decode_per_second, times = [['To the first token', s.first_token_ms], ['To the first token of the answer', s.first_content_ms], ['In all', s.duration_ms], ['Waiting for a slot', s.queue_ms],
+      ['Reply, tokens per second', d ? `${num(d.p50)} in the middle, ${num(d.p10)} for the slowest tenth, ${num(d.p90)} for the fastest` : '–'],
+      ['All replies together', `${num(s.generated_per_second)} tokens per second, ${s.generated_tokens ? pct(s.reasoning_tokens / s.generated_tokens, 0) : '–'} of them reasoning`]];
+    rows($('percentiles'), times, r => r[0], ([label, q]) => [{value: label, class: 'l', tag: 'th'}, ...(typeof q === 'string' ? [{value: q, span: 4}] : ['p50', 'p90', 'p95', 'max'].map(k => q ? secs(q[k]) : '–'))]);
 
     const share = w.time_share;
-    $('share').replaceChildren(...(share ? [parts(termParts(share)), el('ul', {class: 'parts'}, Object.keys(TERMS).filter(k => share[k] >= 0.0005 || !['lost', 'move'].includes(k)).map(k => el('li', {}, swatch(TERMS[k][1]), TERMS[k][0], el('b', {}, pct(share[k])))))]
+    redraw($('share'), [share, !!s.requests], () => (share ? [parts(termParts(share)), el('ul', {class: 'parts'}, Object.keys(TERMS).filter(k => share[k] >= 0.0005 || !['lost', 'move'].includes(k)).map(k => el('li', {}, swatch(TERMS[k][1]), TERMS[k][0], el('b', {}, pct(share[k])))))]
       : [el('p', {class: 'muted'}, s.requests ? 'The records of this window are of an older server, which did not note it.' : 'No finished requests in this window.')]));
 
     const c = w.series, tokens = (v) => num(v) + ' tokens/s', slots = w.saturation.gpus.reduce((n, g) => n + g.slots, 0);
@@ -793,7 +796,7 @@ dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: f
 
   function renderAdvice() {
     const a = sums.advice;
-    $('advice-list').replaceChildren(...(a.items.length ? a.items.map(i => el('li', {}, el('h3', {}, el('span', {class: 'chip ' + (i.level === 'warn' ? 'warn' : '')}, i.level === 'warn' ? 'Worth fixing' : 'Good to know'), ' ', i.title), el('p', {}, i.text), el('p', {}, el('b', {}, i.try))))
+    redraw($('advice-list'), a, () => (a.items.length ? a.items.map(i => el('li', {}, el('h3', {}, el('span', {class: 'chip ' + (i.level === 'warn' ? 'warn' : '')}, i.level === 'warn' ? 'Worth fixing' : 'Good to know'), ' ', i.title), el('p', {}, i.text), el('p', {}, el('b', {}, i.try))))
       : [el('li', {class: 'muted'}, a.requests < a.needed ? `Not enough to go by: ${a.requests} finished requests in this window, and it takes ${a.needed}.` : `Nothing stands out in ${plural(a.requests, 'finished request')}.`)]));
   }
 
@@ -839,6 +842,7 @@ dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: f
     let at = null;
     const read = (i, px, py) => {
       const b = blocks[at = i];
+      box.reading = b.id;
       fill(mark, {x: x(b.t[0]) - 1, y: y(b.l) - 1, width: Math.max(4, x(b.t[5]) - x(b.t[0]) + 2), visibility: 'visible'}, []);
       const lines = [...phases(b).filter(([, v]) => v >= 0.01).map(([k, v]) => [k, secs(1000 * v)]), ...(b.stalls ? [['Stood still in its reply', secs(1000 * b.stalls.reduce((n, s) => n + s[1], 0))]] : [])];
       const title = `${b.label || b.key || 'no key'}, ${b.running ? 'running' : b.status}, from ${clock(t.from + b.t[0])}`;
@@ -857,10 +861,13 @@ dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: f
       const lane = blocks[at].l + (e.key === 'ArrowUp' ? -1 : 1), near = blocks.map((b, i) => [i, b]).filter(([, b]) => b.l === lane).sort((a, b) => Math.abs(a[1].t[0] - blocks[at].t[0]) - Math.abs(b[1].t[0] - blocks[at].t[0]))[0];
       if (near) go(near[0]);
     }}}, []);
-    const focused = document.activeElement && document.activeElement.parentNode === box;
+    // Whoever reads it goes on where they were: at the same block, and on a
+    // narrow screen at the same place, which is the newest at first.
+    const focused = document.activeElement && document.activeElement.parentNode === box, before = box.reading, left = box.drawnOnce ? box.scrollLeft : 1e6;
     unhover();
     box.replaceChildren(root);
-    if (focused) root.focus({preventScroll: true});
+    box.scrollLeft = left; box.drawnOnce = true; box.reading = before;
+    if (focused) { root.focus({preventScroll: true}); const i = blocks.findIndex(b => b.id === before); if (i >= 0) go(i); }
   }
 
   // --- the list of requests

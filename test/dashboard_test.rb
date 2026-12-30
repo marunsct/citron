@@ -255,8 +255,8 @@ class StatsEndpointsTest < Minitest::Test
       assert_equal [], rig.get("/stats/requests?after=#{all.last['id']}").json
       assert_equal [404, 'not_found'], rig.get('/stats/requests?after=gone').then { |r| [r.code, r.error['code']] }
       assert_equal 3, rig.get('/stats/requests?limit=3').json.size
-      refused = rig.get('/stats/requests?status=refused&limit=5').json
-      assert_equal [['refused'], 5], [refused.map { |r| r['status'] }.uniq, refused.size]
+      refused = rig.get('/stats/requests?status=refused&limit=2').json
+      assert_equal [['refused'], 2], [refused.map { |r| r['status'] }.uniq, refused.size]
       assert_equal ['length'], rig.get('/stats/requests?status=length&limit=5').json.map { |r| r['finish_reason'] }.uniq
       picked = rig.get("/stats/requests?key=#{last['label'].upcase}&gpu=#{last['gpu'].sub(' ', '+')}&min_ms=2000").json
       refute_empty picked

@@ -183,7 +183,7 @@ const checks = {
   async 'new rows come in without touching the others'() {
     const page = await Page.open(base), body = page.$('rows');
     await page.pass(1);
-    const first = body.children[0], button = first.querySelector('button'), slots = page.$('gpus').querySelectorAll('tr');
+    const first = body.children[0], button = first.querySelector('button'), slots = page.$('gpus').querySelectorAll('tr'), advice = page.$('advice-list').children;
     button.focus();
     const asked = page.requests.length;
     await page.pass(3);
@@ -194,7 +194,9 @@ const checks = {
     assert.equal(body.children[1], first);
     assert.equal(page.document.activeElement, button);
     assert.match(page.requests.slice(asked).find(r => r.path.startsWith('/stats/requests')).path, /after=/);
-    assert.deepEqual(page.$('gpus').querySelectorAll('tr'), slots);
+    assert.ok(page.$('gpus').querySelectorAll('tr').every((row, i) => row === slots[i]));
+    await page.pass(11);
+    assert.ok(page.$('advice-list').children.every((item, i) => item === advice[i]));
   },
 
   async 'how often it asks'() {
@@ -255,7 +257,11 @@ const checks = {
     for (const key of ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowLeft', 'ArrowLeft']) line.fire('keydown', {key});
     await page.pass(1.1);
     assert.match(page.text('say'), /^GPU [12] slot \d: .*(Decode|Prefill)/);
-    line.fire('keydown', {key: 'Enter'});
+    const at = page.text('say').split(',')[0];
+    await page.pass(11);
+    assert.equal(page.document.activeElement, page.$('timeline').querySelector('svg'));
+    assert.equal(page.text('say').split(',')[0], at, 'still at the same request');
+    page.document.activeElement.fire('keydown', {key: 'Enter'});
     await page.settle();
     assert.match(page.address, /open=/);
     await page.press('Table', page.$('time'));

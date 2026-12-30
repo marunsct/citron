@@ -119,7 +119,7 @@ class DashboardHistory
   end
 
   def refusals
-    minutes = (@from.to_i/60..@end.to_i/60).map { |m| m*60.0 }.select { |t| t.between?(@from, @end-60) && crowded?(t) && load_at(t) > 0.55 && chance(0.3) }
+    minutes = (0...((@end-@from)/60).floor).map { |m| @from+60*m }.select { |t| crowded?(t) && load_at(t) > 0.55 && chance(0.3) }
     minutes.flat_map do |minute|
       Array.new(rand(1..3)) do
         talk = conversation
