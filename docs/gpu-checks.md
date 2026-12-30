@@ -116,3 +116,12 @@ Pass: read the metrics after a replay of the harness's requests: fewer `reasonin
 ```sh
 bin/citron --listen 8095 --gpu $GPU --model $MODEL --draft $DRAFT --parallel 4 --batch-speculate --thinking-guard --guided-output & server=$!; echo 'Replay against port 8095, read /metrics, then press Enter.'; read -r _; curl -s http://127.0.0.1:8095/metrics | grep -E 'citron_(replies|tool_calls|guided|thinking)'; kill $server
 ```
+
+## The simulator's costs match a card
+
+Minutes: 20
+Pass: read the profile; put the step times at 4 to 8 rows into `SimCosts::TABLE` (`test/support/sim_target.rb`: `step_ms`, `row_ms`). Then `diagnostics/sim-replay --follow` on a day of request logs gives the rows per step and the tokens per second of that day within 10%.
+
+```sh
+diagnostics/bench-rows-long-context --rows 4,5,6,7,8 --context 85000 $MODEL -- --gpu $GPU
+```
