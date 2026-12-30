@@ -7,6 +7,7 @@ Stop the server first, or use a card that it does not. Set these variables:
 | Variable | Value |
 | --- | --- |
 | `GPU` | The card's Vulkan index |
+| `GPUS` | Two cards' indexes, such as `1,2`, for the check that needs both |
 | `MODEL` | The first shard of the target GGUF |
 | `DRAFT` | The Q8_0 DFlash2 drafter |
 | `ADAPTER` | The three-pass adapter (`--looped`) |
@@ -78,4 +79,13 @@ Pass: it exits 0; for each preset, plan and VRAM in use differ by at most 0.3 Gi
 ```sh
 diagnostics/check-memory-plan --gpu $GPU $MODEL -- --draft $DRAFT
 diagnostics/check-memory-plan --gpu $GPU --presets agents-8+loop $MODEL -- --draft $DRAFT --looped $ADAPTER
+```
+
+## A GPU without room for the model is left out, and comes back
+
+Minutes: 10
+Pass: it exits 0; the other GPU answers every request meanwhile. It needs both GPUs of the list to itself.
+
+```sh
+diagnostics/check-gpu-recovery --gpus $GPUS $MODEL
 ```
