@@ -59,6 +59,64 @@ class ServerTest < Minitest::Test
     [res.status,res.body]
   end
 
+  # A request never gets another number of passes than it asked for.
+  def test_loop_passes_the_server_cannot_run_are_refused
+    ask = lambda do |passes, **options|
+      status, body = request({messages: [{role: 'user', content: 'Hi'}], loop_passes: passes, **options}, pieces: ['x'])
+      body = JSON.parse(body)
+      status == 200 ? body.dig('timings', 'loop_passes') : [status, body.dig('error', 'code')]
+    end
+    assert_equal 1, ask.(1)
+    assert_equal 1, ask.(nil)
+    assert_equal [400, 'loop_unsupported'], ask.(3)
+    assert_equal [400, nil], ask.('3')
+    # --looped alone: every request loops.
+    @server.instance_variable_set(:@looped, true)
+    assert_equal 3, ask.(nil)
+    assert_equal 3, ask.(3)
+    assert_equal [400, 'loop_unsupported'], ask.(1)
+    # With --loop-on-request the request chooses, within the looped context.
+    @server.instance_variable_set(:@loop_context, 2)
+    assert_equal 1, ask.(nil)
+    assert_equal [400, 'loop_unsupported'], ask.(2)
+    assert_equal [400, 'loop_context_exceeded'], ask.(3)
+    @server.instance_variable_set(:@loop_context, 10)
+    request({messages: [{role: 'user', content: 'Hi'}], loop_passes: 3, max_tokens: 50}, pieces: ['x']) do |_, _, limit|
+      assert_equal 8, limit
+    end
+  end
+
+  # One request at a time runs several passes; others may run beside it.
+  def test_a_second_looped_request_is_told_to_come_back
+    @server.instance_variable_set(:@looped, true)
+    @server.instance_variable_set(:@loop_context, 100)
+    ask = lambda do |passes|
+      _, body = request({messages: [{role: 'user', content: 'Hi'}], loop_passes: passes}, pieces: ['x'])
+      body = JSON.parse(body)
+      body.dig('error', 'code') || body.dig('timings', 'loop_passes')
+    end
+    assert_equal({passes: [1, 3], slots: 1, busy: 0, n_ctx: 100, prefill_batch: 128}, @server.send(:loop_properties))
+    place = @server.send(:loop_place)
+    claim = place.take
+    assert_nil place.take
+    assert_equal 1, @server.send(:loop_properties)[:busy]
+    assert_equal ['loop_busy', 1], [ask.(3), ask.(1)]
+    place.release(claim)
+    assert_equal [3, 3], [ask.(3), ask.(3)]
+    # A full queue gives the place back.
+    @server.instance_variable_get(:@scheduler).stub(:enqueue, -> { raise Citron::Scheduler::Full, 'full' }) do
+      2.times { assert_equal 'queue_full', ask.(3) }
+    end
+    # So does a request that never came to wait, after a while.
+    place.take.at -= 60
+    assert_equal 3, ask.(3)
+    # One that did start keeps the place however long it takes.
+    claim = place.take
+    place.start(claim)
+    claim.at -= 60
+    assert_nil place.take
+  end
+
   def test_request_overrides_server_defaults_for_one_turn
     @server.instance_variable_set(:@reasoning, 'low')
     @server.instance_variable_set(:@sampling_options, {temperature: 0.6, min_p: 0.1})

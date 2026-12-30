@@ -135,6 +135,44 @@ module Citron
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
     DEFAULT_QUEUE_DEPTH = 8
+    # A loop_passes that this server cannot serve, or not now. Never answered
+    # with another number of passes: the caller chose, and compares.
+    class LoopRefused < StandardError
+      attr_reader :status, :code
+      def initialize(message, code, status = 400)
+        super(message)
+        @status, @code = status, code
+      end
+    end
+    # Tokens a looped request may hold with --loop-on-request.
+    DEFAULT_LOOP_CONTEXT = 65_536
+    # The one place for a request with several passes. A request takes it
+    # before it queues (nil when it is taken, so that the caller can refuse at
+    # once), says when it starts to wait, and gives it back. One that never
+    # starts, because its response was dropped, loses it after CLAIM_TIMEOUT
+    # seconds, somewhat later than its place in line (Scheduler's
+    # claim_timeout).
+    class LoopPlace
+      Claim = Struct.new(:at, :started)
+      CLAIM_TIMEOUT = 15
+
+      def initialize
+        @lock = Mutex.new
+      end
+
+      def take
+        @lock.synchronize do
+          now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          @claim = nil if @claim && !@claim.started && now - @claim.at > CLAIM_TIMEOUT
+          @claim = Claim.new(now, false) unless @claim
+        end
+      end
+
+      def start(claim) = @lock.synchronize { claim.started = true }
+      def release(claim) = @lock.synchronize { @claim = nil if claim.equal?(@claim) }
+      # Looped requests that wait or run.
+      def busy = @claim ? 1 : 0
+    end
     PROGRESS = Object.new.freeze
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
@@ -157,12 +195,15 @@ module Citron
       $stderr = $stderr.instance_variable_get(:@io) if $stderr.is_a?(RequestLog::Tee)
     end
 
+    # loop_context: with looped, the adapter runs only for requests that ask
+    # for it (loop_passes: 3), up to this many tokens each; without it, for all.
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
                    cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
                    queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2, draft_batch_adapt: false,
                    cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
                    cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true,
-                   share_prefixes: true, stable_prefill: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS, **sampling_options)
+                   share_prefixes: true, stable_prefill: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS,
+                   loop_context: nil, loop_draft: true, **sampling_options)
       # A directory, or a RequestLog that Server.listen made.
       @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
       @started_at = Time.now
@@ -180,6 +221,10 @@ module Citron
       Generation.validate_model(@model, @capacity)
       @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       @draft, @gpu_index = draft, gpu_index
+      raise ArgumentError, 'loop-on-request needs an adapter: add --looped FILE' if loop_context && !looped
+      @looped = !!looped
+      @loop_context = [loop_context, @capacity].min if loop_context
+      @loop_place = LoopPlace.new
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       # Longest first, the order in which llama.cpp matches them.
@@ -189,7 +234,7 @@ module Citron
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
                                storage:cache_storage,images:@images,slots:parallel,batched:batch_decode,
                                draft_batch_min:draft_batch_min,draft_batch_adapt:draft_batch_adapt,share:share_prefixes,
-                               stable:(PromptCache::FINE_SPACING if stable_prefill))
+                               stable:(PromptCache::FINE_SPACING if stable_prefill),loop_context:@loop_context,loop_draft:loop_draft)
       if cache_disk
         raise ArgumentError, 'cache-disk needs --cache-storage ram' if cache_storage == :file
         @cache.disk = DiskTier.new(cache_disk, max_mib: cache_disk_mib, ttl_hours: cache_disk_ttl,
@@ -369,7 +414,7 @@ module Citron
       res['Content-Type'] = 'application/json'
       route = req.path
       method = req.request_method
-      model = {id: @name, object: 'model', created: @created, owned_by: 'citron'}
+      model = {id: @name, object: 'model', created: @created, owned_by: 'citron', loop_passes: loop_passes}
       result = case route
                when '/health' then {status: 'ok'}
                when '/props' then properties
@@ -405,6 +450,9 @@ module Citron
       res.body = JSON.generate(result)
     rescue JSON::ParserError
       error(res, 400, 'Invalid JSON')
+    rescue LoopRefused => e
+      res['Retry-After'] = '1' if e.status == 503
+      error(res, e.status, e.message, e.code)
     rescue Scheduler::Closed
       error(res, 503, 'The server is shutting down', 'shutting_down')
     rescue Scheduler::Full
@@ -430,13 +478,46 @@ module Citron
       out << %(citron_slots{state="busy"} #{busy}\ncitron_slots{state="idle"} #{[@scheduler.slots - busy, 0].max}\n)
       out << "# HELP citron_queued_requests Requests waiting for a slot.\n# TYPE citron_queued_requests gauge\n"
       out << "citron_queued_requests #{@scheduler.queued}\n"
+      if @loop_context
+        looping = loop_place.busy
+        out << "# HELP citron_loop_slots The place for a request with three passes, by state.\n# TYPE citron_loop_slots gauge\n"
+        out << %(citron_loop_slots{state="busy"} #{looping}\ncitron_loop_slots{state="idle"} #{1 - looping}\n)
+      end
+      out
     rescue StandardError
       ''
+    end
+
+    # The loop_passes that requests may name. A server without
+    # --loop-on-request runs every request the same way.
+    def loop_passes
+      return [1] unless @looped
+      @loop_context ? [1, Qwen4Verifier::LOOPS] : [Qwen4Verifier::LOOPS]
+    end
+
+    # How many passes a request asks for, by default one where it may choose.
+    def requested_passes(data)
+      passes = data.fetch('loop_passes', loop_passes.first)
+      raise ArgumentError, 'loop_passes must be an integer' unless passes.is_a?(Integer)
+      return passes if loop_passes.include?(passes)
+      hint = passes == Qwen4Verifier::LOOPS && !@looped ? ' (start it with --looped FILE --loop-on-request)' : ''
+      raise LoopRefused.new("this server runs loop_passes #{loop_passes.join(' or ')}, not #{passes}#{hint}", 'loop_unsupported')
+    end
+
+    # Tests build a server without #initialize.
+    def loop_place = @loop_place ||= LoopPlace.new
+
+    def loop_properties
+      return {passes: loop_passes} unless @looped
+      return {passes: loop_passes, slots: @scheduler.slots, n_ctx: @capacity} unless @loop_context
+      {passes: loop_passes, slots: 1, busy: loop_place.busy, n_ctx: @loop_context,
+       prefill_batch: Qwen4PromptGraph::LOOP_BATCH}
     end
 
     def properties
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: @scheduler.slots,
        queue: {depth: @scheduler.depth, queued: @scheduler.queued},
+       loop: loop_properties,
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
@@ -484,6 +565,9 @@ module Citron
       raise ArgumentError, 'timings_per_token must be boolean' unless [true,false].include?(live_timings)
       progress = data.fetch('return_progress', false)
       raise ArgumentError, 'return_progress must be boolean' unless [true,false].include?(progress)
+      passes = requested_passes(data)
+      # Several passes for this request alone, in the looped place.
+      looping = !!@loop_context && passes > 1
       options = data.slice(*SAMPLE_FIELDS).transform_keys(&:to_sym)
       options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
       raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
@@ -497,7 +581,10 @@ module Citron
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
       ids = with_images(ids, conversation.images) if chat
-      room = @capacity - ids.length
+      if looping && ids.length >= @loop_context
+        raise LoopRefused.new("prompt has #{ids.length} tokens; with loop_passes #{passes} a request may hold #{@loop_context}", 'loop_context_exceeded')
+      end
+      room = (looping ? @loop_context : @capacity) - ids.length
       raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
       limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', @max_output_tokens || room) } }
@@ -524,13 +611,24 @@ module Citron
       header = [sampling.header_effort, conversation.tools].hash if chat
       timings = Timings.new
       # Take a place in line before any response starts, so a full queue is a 503.
-      ticket = @scheduler.enqueue
+      if looping
+        place = loop_place.take or raise LoopRefused.new('another request with several passes is running; retry later', 'loop_busy', 503)
+      end
+      begin
+        ticket = @scheduler.enqueue
+      rescue StandardError
+        loop_place.release(place) if place
+        raise
+      end
       entry = {id: base[:id], started: Time.now.to_f, key: cache_key && Digest::SHA256.hexdigest(cache_key)[0, 8],
-                    effort: effort, stream: stream, prompt_tokens: ids.size, limit: limit, timings: timings}
+                    effort: effort, stream: stream, prompt_tokens: ids.size, limit: limit, timings: timings,
+                    loop_passes: passes}
       socket = req.instance_variable_get(:@socket) if req.instance_variable_defined?(:@socket)
+      loops = looping ? passes : 1
       generate = proc do |on_position = nil, &emit|
         # Shown on the dashboard while it runs; logged when it ends.
         track(entry)
+        loop_place.start(place) if place
         failure = nil
         ticket.run(cancelled: -> { Server.disconnected?(socket) }, on_position: on_position) do
           # Prefill progress is written by the requesting thread, like tokens.
@@ -541,8 +639,9 @@ module Citron
           work = lambda do |pause, out|
             timings.on_progress = report && ->(fields) { out.call(PROGRESS, fields) }
             reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key,
-                                           pause, header: header) { |field,value| out.call(field,value,timings.to_h) }
+                                           pause, header: header, loops: loops) { |field,value| out.call(field,value,timings.to_h) }
             stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
+            stats[:loop_passes] = passes
             ended = Server.budget_ended?(budget, usage)
             record_generation(stats, usage, ended)
             entry[:logged] = log_request(entry, reason, usage, stats, ended)
@@ -555,6 +654,7 @@ module Citron
         failure = e
         raise
       ensure
+        loop_place.release(place) if place
         untrack(entry, failure)
       end
       begin
@@ -566,6 +666,7 @@ module Citron
         end
       rescue Exception
         ticket.cancel
+        loop_place.release(place) if place
         raise
       end
     end
@@ -738,7 +839,7 @@ module Citron
                 decode_ms: stats[:predicted_ms].to_f.round, decode_per_second: stats[:predicted_per_second].to_f.round(1),
                 cache_path: stats[:cache_path], cache_reason: stats[:cache_reason], cache_diverged_at: stats[:cache_diverged_at],
                 cache_restored_at: stats[:cache_restored_at], draft_n: stats[:draft_n], draft_accepted: stats[:draft_n_accepted],
-                draft_batched_n: stats[:draft_batched_n]}
+                draft_batched_n: stats[:draft_batched_n], loop_passes: (entry[:loop_passes] if entry[:loop_passes].to_i > 1)}
       request_log.add(record.compact)
       true
     rescue StandardError
@@ -787,6 +888,7 @@ module Citron
       notes = []
       notes << "key #{Digest::SHA256.hexdigest(key)[0, 8]}" if key
       notes << "effort #{effort}" if effort
+      notes << "#{stats[:loop_passes]} passes" if stats[:loop_passes].to_i > 1
       reasoning = usage.dig(:completion_tokens_details, :reasoning_tokens)
       notes << "reasoning #{reasoning}#{ended ? ' (budget ended it)' : ''}" if reasoning&.positive?
       if stats[:draft_n]
@@ -807,7 +909,7 @@ module Citron
       ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil, header: nil)
+    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil, header: nil, loops: 1)
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
@@ -816,7 +918,7 @@ module Citron
       reasoning_tokens = 0
       reason = catch(:stop) do
         @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
-                        pause: pause, quantum: @quantum, header: header) do |id|
+                        pause: pause, quantum: @quantum, header: header, **(loops > 1 ? {loops: loops} : {})) do |id|
           timings.record_token
           reasoning_tokens += 1 if thinking
           if call_bytes && id == @tool_end
