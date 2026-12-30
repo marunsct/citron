@@ -12,6 +12,20 @@ class RefusalsTest < Minitest::Test
 
   def count(rig, reason) = rig.get('/metrics').body[/^citron_refusals_total\{reason="#{reason}"\} (\d+)$/, 1]&.to_i
 
+  # Also under a key whose last effort is there to compare with.
+  def test_an_effort_that_does_not_exist
+    ServerRig.open(reasoning: 'high') do |rig|
+      rig.engine.reply = rig.tokens('</think>Hello.')
+      2.times do
+        [{}, {reasoning_budget_tokens: 10}].each do |budget|
+          response = rig.chat(prompt_cache_key: 'k', reasoning_effort: 'huge', **budget)
+          assert_equal [400, 'invalid_request', 'unknown reasoning effort'], [response.code, *response.error.values_at('code', 'message')]
+        end
+        assert_equal 200, rig.chat(prompt_cache_key: 'k').code
+      end
+    end
+  end
+
   def test_every_refusal_is_counted_and_recorded
     ServerRig.open(queue_depth: 0, context_size: 100) do |rig|
       app = rig.app

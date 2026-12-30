@@ -457,7 +457,7 @@ module Citron
         if prior && prior != 'off' && effort
           if off
             kept = prior
-          elsif effort != prior && Sampling::EFFORTS.index(prior) > Sampling::EFFORTS.index(effort) && reasoning_budget(data)
+          elsif effort != prior && (rank = Sampling::EFFORTS.index(effort)) && Sampling::EFFORTS.index(prior) > rank && reasoning_budget(data)
             kept = prior
           end
         end
