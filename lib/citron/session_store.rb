@@ -306,13 +306,16 @@ module Citron
     # Histories kept per key in the store: one per agent sharing the key.
     BRANCHES = 4
 
-    # Tokens a and b share from the start.
+    # Tokens a and b share from the start, compared in blocks: 100K tokens
+    # one by one take 3 ms of Ruby, during which no other thread runs.
     def self.common_prefix(a, b)
       n = 0
       max = [a.size, b.size].min
+      n += PREFIX_BLOCK while n + PREFIX_BLOCK <= max && a[n, PREFIX_BLOCK] == b[n, PREFIX_BLOCK]
       n += 1 while n < max && a[n] == b[n]
       n
     end
+    PREFIX_BLOCK = 512
 
     # A newer history replaces an older one only if it loses at most this
     # much of it (and at most half): what a resume would then recompute.

@@ -311,9 +311,7 @@ module Citron
       if !slot && reuse && !key
         best = free.filter_map do |s|
           next unless slot_key(s).nil? && loops(s) == loops
-          tokens = slot_tokens(s)
-          n = 0
-          n += 1 while n < tokens.size && n < ids.size && tokens[n] == ids[n]
+          n = SessionStore.common_prefix(slot_tokens(s), ids)
           [n,s] if n.positive?
         end.max
         slot = best&.last
@@ -936,9 +934,7 @@ module Citron
     # the cache can resume from: all of tokens if they match whole, or else
     # the last checkpoint within the shared prefix.
     def match(tokens, checkpoints, ids, boundary)
-      n = 0
-      max = [tokens.size,boundary].min
-      n += 1 while n < max && ids[n] == tokens[n]
+      n = [SessionStore.common_prefix(tokens, ids), boundary].min
       # With a grid, even a whole match resumes from a checkpoint: the rows
       # past it may come from decode steps or shorter dispatches.
       return [n,n] if n == tokens.size && !@grid
@@ -1002,7 +998,11 @@ module Citron
         # Another key's conversation that opens the same way.
         start = [pin ? pin.tokens.size : 0, position].max
         opening = 0
-        donor, from = @store.donor(key, start + SHARE_MIN - 1, layout) do |entry|
+        least = start + SHARE_MIN - 1
+        donor, from = @store.donor(key, least, layout) do |entry|
+          # Of no use to copy from or to plan an opening by. Most entries go
+          # here, when this conversation goes on past what it shares with them.
+          next if entry.tokens.size <= least || entry.tokens[least] != ids[least]
           common = [SessionStore.common_prefix(entry.tokens, ids), boundary].min
           opening = common if common > opening
           entry.checkpoints.keys.select { |n| n <= common }.max
