@@ -21,7 +21,7 @@ A model may stop inside its thinking block. The client then gets `finish_reason:
 
 With `--thinking-guard`, the probability of an end token goes to `</think>` while the model is thinking, so that it goes on to answer. The reasoning also gets a budget: the reply's limit less `--answer-reserve`, or half of a limit too small for that. A smaller budget in the request holds. A tool call that the model writes inside its reasoning may still end the reply.
 
-Reasoning that repeats itself is looked for from 3,000 tokens on: the same 20 tokens, four times within the last 1,024. `log` counts it (`citron_thinking_loops_total`, and `thinking_loop_at` in the log record). `act` also closes the thinking block, as an exhausted budget does.
+Reasoning that repeats itself is looked for from 3,000 tokens on: at least a quarter of the last 1,024 tokens has to lie in pieces of 20 tokens that occur at least four times. A table's rule or a path that is named often is not enough. `log` counts it (`citron_thinking_loops_total`, and `thinking_loop_at` in the log record). `act` also closes the thinking block, as an exhausted budget does.
 
 ### Ending the reasoning of a running request
 
