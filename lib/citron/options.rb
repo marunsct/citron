@@ -255,6 +255,9 @@ module Citron
       option 'queue-age-limit', Float, arg: 'SECONDS', to: :server, default: 30, check: NONNEGATIVE,
              help: 'Wait after which a request is as urgent as any',
              more: 'Requests may say how urgent they are (docs/api.md, Priority). One that has waited this long lets nobody else pass, so that none waits for ever. If most wait longer than this anyway, urgent ones gain little: raise it. 0 keeps the line in arrival order.'
+      option 'client-priority-hints', :switch, to: :server, default: false,
+             help: 'Heed what coding agents say of urgency',
+             more: "The requests of their subagents then have low priority, and OpenAI's service_tier counts: priority as high, flex as low. Without it only citron.priority and X-Citron-Priority count, which nobody sends unasked. An agent that waits for its subagents gets slower by it while every slot is taken. See docs/clients.md."
       option 'reserve-slots', Integer, arg: 'N', to: :server, default: 0, check: NONNEGATIVE,
              help: 'Slots that only requests of high priority take',
              more: 'Of all GPUs together. The others run in the rest, so a chat that sends high priority starts at once beside any number of agents. The slot is idle otherwise: one of eight costs the agents about 6% of their requests per hour (simulated). See docs/operations.md.'

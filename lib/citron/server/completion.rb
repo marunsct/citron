@@ -116,7 +116,7 @@ module Citron
         tokenize_ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
         ids = with_images(ids, conversation.images) if chat
         extensions = extensions(data)
-        priority = Priority.asked(data, headers) || 'normal'
+        priority = Priority.asked(data, headers, hints: @client_priority_hints) || 'normal'
         # Ignored without --honor-parallel-tool-calls, as it always was.
         single = @honor_parallel_tool_calls && !flag.('parallel_tool_calls', true)
         pin = extensions['cache_pin']

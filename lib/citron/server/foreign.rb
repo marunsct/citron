@@ -21,10 +21,11 @@ module Citron
       def common(data) = data.slice(*FIELDS)
 
       # How urgent a request is by what the client's own headers say of it,
-      # unless the request says so in words that are meant for it.
+      # unless the request says so in words that are meant for it. Only with
+      # --client-priority-hints.
       def hint(chat, priority, headers)
         own = chat.fetch('citron', {})
-        chat['citron'] = {**own, 'priority' => priority} if own.is_a?(Hash) && !Priority.asked(chat, headers)
+        chat['citron'] = {**own, 'priority' => priority} if own.is_a?(Hash) && !Priority.asked(chat, headers, hints: true)
       end
 
       # Reason with that effort, or if there is none that is known, with the

@@ -26,16 +26,20 @@ module Citron
       # instructions into the same block.
       ATTRIBUTION = /\Ax-anthropic-billing-header:(?:[ \t]*[\w-]+=[^;\s]*(?:;|(?=\s*(?:\n|\z))))+\s*/
 
+      # What Claude Code's x-claude-code-request-class says of a request. The
+      # conversation waits while it is compacted, so that is no less urgent.
+      CLASSES = {'main' => 'normal', 'compaction' => 'normal', 'subagent' => 'low', 'workflow' => 'low', 'auxiliary' => 'low'}.freeze
+
       # A request in the form of /v1/chat/completions. headers: gives request
-      # headers by name.
-      def self.to_chat(data, headers, memory: nil, images: false, guided: false)
+      # headers by name. hints: whether they say how urgent it is.
+      def self.to_chat(data, headers, memory: nil, images: false, guided: false, hints: false)
         data = data.compact
         chat = Foreign.common(data)
         # No key of its own: the agent of the session it comes from.
         session = [headers['x-claude-code-session-id'], headers['x-claude-code-agent-id']].compact
         chat['prompt_cache_key'] ||= session.join(':') unless session.empty?
-        kind = headers['x-claude-code-request-class']
-        Foreign.hint(chat, kind == 'main' ? 'normal' : 'low', headers) if %w[main subagent workflow compaction auxiliary].include?(kind)
+        urgency = CLASSES[headers['x-claude-code-request-class']] if hints
+        Foreign.hint(chat, urgency, headers) if urgency
         transcript = Transcript.new(memory: memory, images: images)
         system(transcript, data['system'])
         messages = data['messages']
@@ -203,7 +207,7 @@ module Citron
       private
 
       def messages(req, res, data, call)
-        chat = Messages.to_chat(data, req, memory: replies, images: !!@images, guided: @guided_output)
+        chat = Messages.to_chat(data, req, memory: replies, images: !!@images, guided: @guided_output, hints: @client_priority_hints)
         chat['return_progress'] = true
         omit = data['thinking'].is_a?(Hash) && data['thinking']['display'] == 'omitted'
         serve(req, res, chat, call, Encoders::Messages.new(@name, memory: replies, omit: omit), {'response_format' => 'output_config.format'})

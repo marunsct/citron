@@ -28,7 +28,7 @@ class PriorityTest < Minitest::Test
   end
 
   def test_who_says_how_urgent_a_request_is
-    ServerRig.open do |rig|
+    ServerRig.open(client_priority_hints: true) do |rig|
       rig.engine.reply = rig.tokens('Hello.')
       order = ran(rig, [['normal'], ['low', {'X-Citron-Priority' => 'low'}], ['body', {'X-Citron-Priority' => 'low'}, {citron: {priority: 'high'}}],
                         ['flex', {}, {service_tier: 'flex'}], ['tier', {}, {service_tier: 'priority'}], ['auto', {}, {service_tier: 'auto'}]]) do
@@ -54,7 +54,7 @@ class PriorityTest < Minitest::Test
 
   # What the headers of the two clients say loses to what is meant for us.
   def test_the_hints_of_clients
-    ServerRig.open do |rig|
+    ServerRig.open(client_priority_hints: true) do |rig|
       rig.engine.reply = rig.tokens('</think>Hello.')
       sub, main = %w[subagent main].map { |kind| {'x-claude-code-request-class' => kind} }
       codex = {'x-openai-subagent' => 'review'}
@@ -63,6 +63,23 @@ class PriorityTest < Minitest::Test
                         ['codex', codex, {input: 'Hi'}, responses], ['fast', codex, {input: 'Hi', service_tier: 'priority'}, responses],
                         ['plain', {}, {input: 'Hi'}, responses]])
       assert_equal %w[asked fast main plain sub codex], order
+    end
+  end
+
+  # What clients say to any server, unasked, moves nobody unless we are told
+  # to listen; what is meant for us always does.
+  def test_the_hints_of_clients_count_only_if_wanted
+    ServerRig.open(queue_depth: 20) do |rig|
+      rig.engine.reply = rig.tokens('</think>Hello.')
+      messages, responses = '/v1/messages', '/v1/responses'
+      each = %w[subagent compaction auxiliary workflow main].map { |kind| [kind, {'x-claude-code-request-class' => kind}, {}, messages] } +
+             [['codex', {'x-openai-subagent' => 'review'}, {input: 'Hi'}, responses], ['flex', {}, {service_tier: 'flex'}],
+              ['tier', {'x-openai-subagent' => 'review'}, {input: 'Hi', service_tier: 'priority'}, responses], ['plain']]
+      assert_equal each.map(&:first), ran(rig, each)
+      each.each { |key,| refute record(rig, key).key?('priority'), key }
+      asked = [['low', {'x-citron-priority' => 'low'}, {input: 'Hi'}, responses], ['none'], ['high', {'x-claude-code-request-class' => 'subagent'}, {citron: {priority: 'high'}}, messages]]
+      rig.engine.requests.clear
+      assert_equal %w[high none low], ran(rig, asked)
     end
   end
 

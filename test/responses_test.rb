@@ -237,7 +237,7 @@ class ResponsesTest < Minitest::Test
   end
 
   def test_the_hints_of_the_headers
-    open do |rig|
+    open(client_priority_hints: true) do |rig|
       rig.engine.reply = rig.tokens('</think>Hello.')
       seen = nil
       rig.app.method(:launch).then { |launch| rig.app.define_singleton_method(:launch) { |job, *rest| launch.call(seen = job, *rest) } }

@@ -64,9 +64,10 @@ Requests wait for a slot in arrival order. A client may say that one is more or 
 | --- | --- |
 | `"citron": {"priority": "high"}` in the body | `high`, `normal`, `low`; anything else is refused |
 | `X-Citron-Priority` header | The same |
-| `service_tier` in the body | `priority` means `high` and `flex` means `low`; others say nothing |
-| Headers that Claude Code and Codex send by themselves ([clients.md](clients.md#who-goes-first)) | `low` for a subagent's request |
+| `service_tier` in the body, with `--client-priority-hints` | `priority` means `high` and `flex` means `low`; others say nothing |
+| Headers that Claude Code and Codex send by themselves, with `--client-priority-hints` ([clients.md](clients.md#who-goes-first)) | `low` for a subagent's request |
 
+* Without `--client-priority-hints` (the default) the last two rows change nothing: clients send them to any server, so nobody meant this one's line by them.
 * It only sorts the line. While a slot is free, it changes nothing, and a request that runs is never interrupted.
 * Requests of the same priority keep arrival order.
 * A request that has waited for `--queue-age-limit` seconds (30) is as urgent as any: only those that came before it still go first. So nobody waits for ever.

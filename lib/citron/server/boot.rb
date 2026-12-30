@@ -107,7 +107,8 @@ module Citron
       # queue_age_limit, reserve_slots: as Scheduler has them. prefill_turn: as
       # PromptCache. max_request_seconds: how long a request may run, its wait
       # in line not counted. honor_parallel_tool_calls: whether a request's
-      # parallel_tool_calls false counts.
+      # parallel_tool_calls false counts. client_priority_hints: whether what
+      # clients say to any server tells how urgent a request is (Priority).
       # loop_quantum: as quantum, for them. admin_token: opens /admin to other
       # machines (Admin).
       def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: nil,
@@ -124,11 +125,12 @@ module Citron
                      api_key: nil, api_key_file: nil, check_host: false, allow_host: nil, model_alias: nil, sse_keepalive: nil,
                      gpu_fail_after: Replica::FAIL_AFTER, gpu_retry: GPU_RETRY_SECONDS, retry_check: nil, retry_after: nil,
                      loop_queue: 0, loop_quantum: nil, admin_token: nil, queue_age_limit: 30, reserve_slots: 0, prefill_turn: nil,
-                     max_request_seconds: nil, honor_parallel_tool_calls: false, **sampling_options)
+                     max_request_seconds: nil, honor_parallel_tool_calls: false, client_priority_hints: false, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
         @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
         @started_at = Time.now
         @max_request_seconds, @honor_parallel_tool_calls = max_request_seconds, honor_parallel_tool_calls
+        @client_priority_hints = client_priority_hints
         @config, @plan = config, plan
         @live, @live_lock, @tally_lock = {}, Mutex.new, Mutex.new
         @gpu_retry, @retry_check, @retry_after = gpu_retry, retry_check, retry_after
