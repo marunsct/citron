@@ -426,11 +426,63 @@ static VALUE r_zero_regions(VALUE self, VALUE ctx, VALUE pairs, VALUE count) {
     return Qnil;
 }
 
+typedef struct DeviceList {
+    DeviceInfo *infos;
+    uint32_t count;
+    int status;
+} DeviceList;
+
+static void set(VALUE hash, const char *key, VALUE value) { rb_hash_aset(hash, ID2SYM(rb_intern(key)), value); }
+
+static void *devices_without_gvl(void *ptr) {
+    DeviceList *list = ptr;
+    list->status = citron_devices(&list->infos, &list->count);
+    return NULL;
+}
+
+static VALUE describe_devices(VALUE ptr) {
+    static const char *const types[] = {"other", "integrated", "discrete", "virtual", "cpu"};
+    const DeviceList *list = (const DeviceList *)ptr;
+    VALUE result = rb_ary_new();
+    for (uint32_t i = 0; i < list->count; ++i) {
+        const DeviceInfo *d = &list->infos[i];
+        VALUE h = rb_hash_new();
+        set(h, "index", UINT2NUM(i));
+        set(h, "name", rb_utf8_str_new_cstr(d->name));
+        set(h, "vendor_id", UINT2NUM(d->vendor_id));
+        set(h, "device_id", UINT2NUM(d->device_id));
+        set(h, "type", ID2SYM(rb_intern(types[d->type < sizeof(types)/sizeof(*types) ? d->type : 0])));
+        set(h, "usable", d->rdna3 ? Qtrue : Qfalse);
+        set(h, "preferred", d->preferred ? Qtrue : Qfalse);
+        set(h, "heap", ULL2NUM(d->heap));
+        set(h, "budget", d->has_budget ? ULL2NUM(d->budget) : Qnil);
+        set(h, "usage", d->has_budget ? ULL2NUM(d->usage) : Qnil);
+        set(h, "pci", d->has_pci ? rb_sprintf("%04x:%02x:%02x.%x", d->pci_domain, d->pci_bus, d->pci_device, d->pci_function) : Qnil);
+        rb_ary_push(result, h);
+    }
+    return result;
+}
+
+static VALUE free_devices(VALUE ptr) {
+    free(((DeviceList *)ptr)->infos);
+    return Qnil;
+}
+
+/* Compute.devices: a hash for each GPU that Vulkan lists, in the order of
+ * its indexes, without opening one; [] without a Vulkan driver. */
+static VALUE r_devices(VALUE self) {
+    DeviceList list = {0};
+    rb_thread_call_without_gvl(devices_without_gvl, &list, NULL, NULL);
+    if (list.status) rb_raise(rb_eRuntimeError, "Vulkan returned %d while listing the GPUs", list.status);
+    return rb_ensure(describe_devices, (VALUE)&list, free_devices, (VALUE)&list);
+}
+
 void citron_init_compute(VALUE citron) {
     VALUE mod = rb_define_module_under(citron, "Compute");
     context_class = rb_define_class_under(mod, "Context", rb_cObject);
     rb_undef_alloc_func(context_class);
     mapping_id = rb_intern("@mapped_buffer");
+    rb_define_singleton_method(mod, "devices", r_devices, 0);
     rb_define_singleton_method(mod, "create", create, -1);
     rb_define_singleton_method(mod, "free", close_context, 1);
     rb_define_singleton_method(mod, "mapped", mapped, 1);

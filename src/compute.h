@@ -2,6 +2,21 @@
 #include <vulkan/vulkan.h>
 
 typedef struct Compute Compute;
+
+/* A GPU that Vulkan lists, at the index that citron_create takes. */
+typedef struct {
+    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    uint32_t vendor_id, device_id, type; /* type: a VkPhysicalDeviceType */
+    int rdna3, preferred;                /* preferred: the one chosen when no index is given */
+    uint64_t heap;                       /* bytes of the heap that arenas come from */
+    int has_budget, has_pci;
+    uint64_t budget, usage;              /* what this process may hold of it, and holds */
+    uint32_t pci_domain, pci_bus, pci_device, pci_function;
+} DeviceInfo;
+/* Every GPU, without opening one. *out is the caller's to free; none
+ * (and VK_SUCCESS) where there is no Vulkan driver. */
+int citron_devices(DeviceInfo **out, uint32_t *count);
+
 void citron_free(Compute *c);
 void citron_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_mask);
 int citron_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);
