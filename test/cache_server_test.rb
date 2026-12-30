@@ -87,6 +87,8 @@ class CacheServerTest < Minitest::Test
       end
     end
     assert_equal [4, ''], limit.()
+    # Nobody asked for the size, so there is nothing to change.
+    assert_equal [8, ''], limit.(gpu_index: [1, 2])
     assert_equal [32, ''], limit.(gpu_index: [1, 2], cache_sessions: 16, cache_ram: 40_960)
     sessions, line = limit.(gpu_index: [1, 2], cache_sessions: 4, cache_ram: 40_960)
     assert_equal 8, sessions
