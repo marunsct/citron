@@ -555,7 +555,13 @@ module Citron
           encoder.start(job)
           # With return_progress, report prefill progress as llama-server does.
           progress = job.options[:return_progress]
-          timings.on_progress = ->(fields) { encoder.progress(prompt_progress: fields) } if progress
+          # A request that lost its GPU starts over: its client hears of it again
+          # once it is past what the first run read.
+          shown = 0
+          timings.on_progress = lambda do |fields|
+            encoder.progress(prompt_progress: fields) if fields[:processed] >= shown
+            shown = [shown, fields[:processed]].max
+          end if progress
           # Report the place in line while queued. With return_progress this is
           # an event that clients can show; otherwise a comment, which also
           # detects a closed connection early.

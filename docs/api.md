@@ -69,7 +69,7 @@ It may also label requests, such as with the run or the stage they belong to: wi
 | `shutdown` | The server stopped first |
 | `refused` | It never ran: `refusal` is the error's code and `http` its status |
 
-`requeued` says that the request lost its GPU before any output and ran again: `gpu_failure` for its own GPU's failure, `gpu_reset` for another request's. Its `queue_ms` covers the lost run, whose time `lost_ms` gives by itself; every other number is that of the run that answered.
+`requeued` says that the request lost its GPU before any output and ran again: `gpu_failure` for its own GPU's failure, `gpu_reset` for another request's. Its `queue_ms` covers the lost run, whose time `lost_ms` gives by itself; every other number is that of the run that answered. A stream with `return_progress` hears nothing of the second run until that is past what the first one read.
 
 [observability.md](observability.md) describes every field of a record.
 

@@ -247,6 +247,21 @@ class ReliabilityTest < Minitest::Test
     end
   end
 
+  # Reading the prompt again is no news to a client that shows progress.
+  def test_the_progress_of_a_request_that_runs_again_never_goes_back
+    open do |rig, *engines|
+      engines.each { |engine| engine.prefill_chunk = 256 }
+      engines[0].fail(lost)
+      engines[1].cached = 300
+      reply = rig.chat('word '*1500, stream: true, return_progress: true)
+      progress = reply.events.grep(Hash).filter_map { |e| e['prompt_progress'] }
+      processed = progress.map { |fields| fields['processed'] }
+      assert_equal processed.sort, processed
+      assert_equal progress.last['total'], processed.last
+      assert_equal [['Hello.', 1], [1, 1]], [[streamed(reply), metric(rig, 'citron_requests_requeued_total{cause="gpu_failure"}')], engines.map { |e| e.requests.size }]
+    end
+  end
+
   # What a client has read cannot be taken back, so the request ends there.
   def test_a_stream_that_has_begun_never_runs_again
     open(gpus: 1) do |rig, engine|
