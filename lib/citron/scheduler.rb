@@ -135,8 +135,12 @@ module Citron
         # A free slot with nobody ahead means the request starts at once.
         raise Unavailable, 'no GPU is available' if @disabled.all?
         now = now_ms
-        ahead = @waiting.count { |other| other.again || urgency(other, now) <= rank }
-        raise Full, 'request queue is full' if ahead >= slots_for(rank.zero?) + @depth
+        ahead, behind = @waiting.partition { |other| other.again || urgency(other, now) <= rank }
+        # Less urgent ones that are about to start take their slots all the
+        # same: whoever was promised one does not have to wait for this one.
+        room = slots_for(rank.zero?) + @depth
+        room -= (starting & behind).size unless behind.empty?
+        raise Full, 'request queue is full' if ahead.size >= room
         ticket = Ticket.new(self, @arrivals += 1, priority, passable)
         change { @waiting << ticket }
         arrange
@@ -265,10 +269,13 @@ module Citron
     end
 
     # See #queued.
-    def waiting
-      return 0 if @waiting.empty?
+    def waiting = @waiting.size - starting.size
+
+    # Those in line that can start now, for all that is ahead of them.
+    def starting
+      return [] if @waiting.empty?
       free, ordinary, blocked = free_slots, slots_for(false), false
-      @waiting.count do |ticket|
+      @waiting.reject do |ticket|
         blocked ||= ticket.held && !ticket.passable
         next true if blocked || ticket.held
         # Those that wait for a slot which is not reserved let others pass.

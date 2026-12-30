@@ -143,6 +143,28 @@ class SchedulerTest < Minitest::Test
     s.enqueue.run {}
   end
 
+  # Whoever was let in to start at once does, though a more urgent request
+  # comes before it has: that one is refused where nobody may wait.
+  def test_zero_depth_with_priorities
+    s = Citron::Scheduler.new(slots: 2, depth: 0)
+    low = s.enqueue(priority: 'low')
+    high = s.enqueue(priority: 'high')
+    %w[high normal low].each { |p| assert_raises(Citron::Scheduler::Full) { s.enqueue(priority: p) } }
+    assert_equal 0, s.queued
+    done = Queue.new
+    threads = [high, low].map { |ticket| Thread.new { ticket.run { done.pop } } }
+    wait_until { s.active == 2 }
+    2.times { done << true }
+    threads.each(&:join)
+    # The reserved slot is free whatever the others do.
+    s = Citron::Scheduler.new(slots: 2, depth: 0, reserve: 1)
+    s.enqueue
+    assert_raises(Citron::Scheduler::Full) { s.enqueue }
+    s.enqueue(priority: 'high')
+    assert_raises(Citron::Scheduler::Full) { s.enqueue(priority: 'high') }
+    assert_equal 0, s.queued
+  end
+
   def test_disconnected_client_leaves_the_queue
     s = Citron::Scheduler.new(depth: 4, poll: 0.01)
     gate = Queue.new
