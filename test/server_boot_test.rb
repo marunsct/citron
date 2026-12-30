@@ -177,7 +177,7 @@ class ServerBootTest < Minitest::Test
       rig.engine.fail(ArgumentError.new('missing checkpoint at 4096'))
       whole = rig.chat
       assert_equal [500, 'Inference failed', 'server_error'], [whole.code, *whole.error.values_at('message', 'type')]
-      rig.engine.fail(RuntimeError.new('Vulkan returned -4'), after: 2)
+      rig.engine.fail(Citron::GpuError.new('Vulkan returned -4'), after: 2)
       *, error, done = rig.chat(stream: true).events
       assert_equal ['Inference failed', '[DONE]'], [error.dig('error', 'message'), done]
       assert_match(/missing checkpoint at 4096.*Vulkan returned -4/m, rig.log)
@@ -186,7 +186,7 @@ class ServerBootTest < Minitest::Test
   end
 
   def test_several_gpus_load_in_turn_and_one_that_fails_is_left_out
-    setup = ->(engine) { engine.fail_load = RuntimeError.new('GPU memory is full') if engine.gpu == 2 }
+    setup = ->(engine) { engine.fail_load = Citron::GpuError.new('GPU memory is full') if engine.gpu == 2 }
     ServerRig.open(gpu_index: [1, 2, 3], setup: setup) do |rig|
       rig.wait_until { rig.get('/props').json['replicas'].none? { |r| r['state'] == 'loading' } }
       assert_equal [[1, 'ready'], [2, 'failed'], [3, 'ready']], rig.get('/props').json['replicas'].map { |r| r.values_at('gpu', 'state') }

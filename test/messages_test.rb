@@ -326,11 +326,11 @@ class MessagesTest < Minitest::Test
       assert_equal full['x-request-id'], full.json['request_id']
       rig.engine.release
       assert_equal 200, running.value.code
-      rig.engine.fail(RuntimeError.new('Vulkan returned -4'))
-      rig.engine.fail(RuntimeError.new('Vulkan returned -4'), on: 2)
+      rig.engine.fail(Citron::GpuError.new('Vulkan returned -4'))
+      rig.engine.fail(Citron::GpuError.new('Vulkan returned -4'), on: 2)
       assert_equal [500, 'api_error'], ask(rig).then { |r| [r.code, r.error['type']] }
       # Once the reply has begun, as an event, and without an end.
-      rig.engine.fail(RuntimeError.new('Vulkan returned -4'), after: 2)
+      rig.engine.fail(Citron::GpuError.new('Vulkan returned -4'), after: 2)
       events = EventStream.read(ask(rig, stream: true).body)
       assert_equal [%w[error], 'api_error'], [types(events).last(1), events.last.dig('error', 'type')]
       refute_includes types(events), 'message_stop'
@@ -343,7 +343,7 @@ class MessagesTest < Minitest::Test
     open do |rig|
       rig.engine.reply = rig.tokens('Hm.</think>Hello.')
       [true, false].each do |stream|
-        rig.engine.fail(RuntimeError.new('Vulkan returned -4'))
+        rig.engine.fail(Citron::GpuError.new('Vulkan returned -4'))
         response = ask(rig, stream: stream, thinking: {type: 'adaptive'})
         assert_equal 200, response.code
         message = stream ? ClaudeCode.new(rig).read(response.body) : response.json

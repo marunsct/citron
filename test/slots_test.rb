@@ -272,6 +272,28 @@ class SlotsTest < Minitest::Test
     cache&.close
   end
 
+  # Every request loses its state with a failed pass, but only those in it
+  # may have caused it. The others run again elsewhere.
+  def test_a_failed_pass_blames_only_its_own_rows
+    [[[3], [1, 1, 1]], [[], [0, 1, 0]]].each do |widths, blamed|
+      cache = Citron::PromptCache.new(nil, nil, 32_768, slots: 3)
+      target = BatchTarget.new(3)
+      target.define_singleton_method(:batch_widths) { widths }
+      target.define_singleton_method(:step_batch) { |_| raise 'rotary positions out of step' }
+      target.define_singleton_method(:step) { |id| id == 1 ? raise('rotary positions out of step') : super(id) }
+      Citron::Qwen4Verifier.stub(:open, ->(*, **, &ready) { ready.call(target) }) do
+        cache.prepare(nil, [0])
+        rows = Array.new(3) { |i| Citron::PromptCache::Row.new(i, i, nil, cache.instance_variable_get(:@lifetime)) }
+        cache.instance_variable_set(:@pending, rows.dup)
+        cache.call
+        assert_equal blamed, rows.map { |row| row.error.instance_of?(RuntimeError) ? 1 : 0 }
+        assert_equal 3-blamed.sum, rows.count { |row| row.error.is_a?(Citron::PromptCache::Stale) }
+      end
+    ensure
+      cache&.close
+    end
+  end
+
   # A drafter whose rings record, per device region, the next position it
   # expects features for (nil: any, after a reset).
   class Drafter

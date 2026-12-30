@@ -70,7 +70,7 @@ class RefusalsTest < Minitest::Test
       assert_equal [503, 'loop_busy', '1'], rig.chat(loop_passes: 3).then { |r| [r.code, r.error['code'], r['retry-after']] }
       rig.engine.release
       running.join
-      rig.engine.fail_prepare = RuntimeError.new('Vulkan returned -4')
+      rig.engine.fail_prepare = Citron::GpuError.new('Vulkan returned -4')
       3.times { rig.chat }
       # Not loop_busy: no GPU loops anything.
       assert_equal ['unavailable']*2, [rig.chat, rig.chat(loop_passes: 3)].map { |r| r.error['code'] }

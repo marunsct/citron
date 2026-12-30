@@ -27,8 +27,15 @@ static void free_handle(void *ptr) {
 static const rb_data_type_t context_type = {
     "Citron::Compute::Context", {NULL, free_handle}, NULL, NULL, RUBY_TYPED_FREE_IMMEDIATELY
 };
-static VALUE context_class;
+static VALUE context_class, gpu_error;
 static ID mapping_id;
+
+/* What to raise for a status that the driver or src/compute.c returned
+ * while the device works: Citron::GpuError, or a plain RuntimeError where
+ * src/compute.c turned the arguments down (as Compute.check has it). */
+static VALUE error_class(int status) {
+    return status == VK_ERROR_INITIALIZATION_FAILED ? rb_eRuntimeError : gpu_error;
+}
 
 static Context **handle(VALUE value) {
     Context **ptr;
@@ -60,7 +67,7 @@ static VALUE create(int argc, VALUE *argv, VALUE self) {
                            RSTRING_LEN(shader), ancestor ? ancestor->gpu : NULL, index, device_error, NUM2INT(profile),
                            NUM2UINT(table), NUM2UINT(shared), NUM2UINT(workspace));
     if (*device_error) rb_raise(rb_eArgError, "%s", device_error);
-    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+    if (status) rb_raise(gpu_error, "Vulkan returned %d", status);
     ctx->parent = ancestor;
     if (ancestor) ++ancestor->references;
     return result;
@@ -368,7 +375,7 @@ static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, V
         KVTransfer t = {c, start+i, host, n, upload};
         rb_thread_call_without_gvl(transfer_kv_without_gvl, &t, NULL, NULL);
         int status = t.status;
-        if (status) rb_raise(rb_eRuntimeError, "KV checkpoint transfer failed (%d)", status);
+        if (status) rb_raise(error_class(status), "KV checkpoint transfer failed (%d)", status);
         if (!upload) {
             if (fd >= 0) citron_transfer_file(fd, pos+i, mapped, n, 0);
             else memcpy(RSTRING_PTR(data)+base+i, mapped, n);
@@ -401,7 +408,7 @@ static VALUE r_swap_regions(VALUE self, VALUE ctx, VALUE triples, VALUE count, V
     memcpy(call.triples, citron_buffer_input(triples, bytes), bytes);
     rb_thread_call_without_gvl(swap_without_gvl, &call, NULL, NULL);
     RB_ALLOCV_END(storage);
-    if (call.status) rb_raise(rb_eRuntimeError, "slot swap failed (%d)", call.status);
+    if (call.status) rb_raise(error_class(call.status), "slot swap failed (%d)", call.status);
     return Qnil;
 }
 
@@ -422,7 +429,7 @@ static VALUE r_zero_regions(VALUE self, VALUE ctx, VALUE pairs, VALUE count) {
     memcpy(call.pairs, citron_buffer_input(pairs, bytes), bytes);
     rb_thread_call_without_gvl(zero_without_gvl, &call, NULL, NULL);
     RB_ALLOCV_END(storage);
-    if (call.status) rb_raise(rb_eRuntimeError, "state reset failed (%d)", call.status);
+    if (call.status) rb_raise(error_class(call.status), "state reset failed (%d)", call.status);
     return Qnil;
 }
 
@@ -473,12 +480,15 @@ static VALUE free_devices(VALUE ptr) {
 static VALUE r_devices(VALUE self) {
     DeviceList list = {0};
     rb_thread_call_without_gvl(devices_without_gvl, &list, NULL, NULL);
-    if (list.status) rb_raise(rb_eRuntimeError, "Vulkan returned %d while listing the GPUs", list.status);
+    if (list.status) rb_raise(gpu_error, "Vulkan returned %d while listing the GPUs", list.status);
     return rb_ensure(describe_devices, (VALUE)&list, free_devices, (VALUE)&list);
 }
 
 void citron_init_compute(VALUE citron) {
     VALUE mod = rb_define_module_under(citron, "Compute");
+    /* The classes of lib/citron/errors.rb, whichever is loaded first. */
+    gpu_error = rb_define_class_under(citron, "GpuError", rb_define_class_under(citron, "EngineError", rb_eStandardError));
+    rb_gc_register_mark_object(gpu_error);
     context_class = rb_define_class_under(mod, "Context", rb_cObject);
     rb_undef_alloc_func(context_class);
     mapping_id = rb_intern("@mapped_buffer");

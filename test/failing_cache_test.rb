@@ -19,13 +19,13 @@ class FailingCacheTest < Minitest::Test
 
     %i[prefill transfer_kv append_kv swap_slot snapshot rewind].each do |name|
       define_method(name) do |*args, **options, &block|
-        raise 'Vulkan returned -4' if Target.fail.call
+        raise Citron::GpuError, 'Vulkan returned -4' if Target.fail.call
         super(*args, **options, &block)
       end
     end
 
     def step(id)
-      raise 'Vulkan returned -4' if Target.fail.call
+      raise Citron::GpuError, 'Vulkan returned -4' if Target.fail.call
       self.script = [0]
       super
       sum = tokens.last(40).each_with_index.sum { |t, i| t*(i+7) } + tokens.size*31

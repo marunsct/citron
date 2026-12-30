@@ -198,13 +198,14 @@ module Citron
         router.start_loop(place) if place
         # Prefill progress is written by the requesting thread, like tokens.
         report = timings.on_progress
-        failure = lost = nil
+        failure = lost = failed_on = nil
         begin
-          run = Attempt.new(job, timings, ticket, place, entry, lost, false)
+          run = Attempt.new(job, timings, ticket, place, entry, lost, false, nil, failed_on)
           run_once(run, encoder, report, gone, on_position)
         rescue StandardError => e
           raise unless lost.nil? && (cause = rerun_cause(e, run))
           lost = run.replica
+          failed_on = lost if e.is_a?(GpuError)
           warn "citron: #{job.id} runs again: #{cause == 'gpu_reset' ? e.message : e.full_message}"
           ticket = @scheduler.requeue(ticket)
           count_requeue(cause)
@@ -227,7 +228,8 @@ module Citron
       # One run of a request on a GPU. avoid: the replica that an earlier run
       # was lost on; replica: the one this run got; delivered: whether the
       # client may have got a part of the reply, or its connection failed.
-      Attempt = Struct.new(:job, :timings, :ticket, :place, :entry, :avoid, :delivered, :replica)
+      # failed_on: avoid, if this request itself met the GPU's error there.
+      Attempt = Struct.new(:job, :timings, :ticket, :place, :entry, :avoid, :delivered, :replica, :failed_on)
 
       # Why a request that failed with error may run again, or nil.
       def rerun_cause(error, run)
@@ -300,7 +302,7 @@ module Citron
             end
             generate_on(replica, job, run.timings, run.ticket, entry, pause, out)
           end
-          replica.run(job.sampling, job.ids, work, cancelled: gone, meter: run.timings, &deliver)
+          replica.run(job.sampling, job.ids, work, cancelled: gone, meter: run.timings, failed_on: run.failed_on, &deliver)
         ensure
           # Before the slot is free, and those that wait for either look.
           router.leave_loop(place) if place

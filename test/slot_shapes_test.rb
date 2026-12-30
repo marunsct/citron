@@ -115,12 +115,12 @@ class SlotShapesTest < Minitest::Test
   # A long request that lost the only GPU that holds it runs there again.
   def test_a_lost_request_runs_again_where_it_fits
     open do |rig, first, second|
-      first.fail(RuntimeError.new('Vulkan returned -4'))
+      first.fail(Citron::GpuError.new('Vulkan returned -4'))
       assert_equal 1, gpu_of(rig.chat(words(1500), max_tokens: 9))
-      second.fail(RuntimeError.new('Vulkan returned -4'))
+      second.fail(Citron::GpuError.new('Vulkan returned -4'))
       assert_equal 1, gpu_of(rig.chat('Hi', max_tokens: 9))
       # Recording its graphs would only fail again.
-      first.fail_prepare = RuntimeError.new('GPU memory is full')
+      first.fail_prepare = Citron::GpuError.new('GPU memory is full')
       assert_equal 500, rig.chat(words(1500), max_tokens: 9).code
       assert_equal 200, rig.chat('Hi', max_tokens: 9).code
     end

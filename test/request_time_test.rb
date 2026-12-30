@@ -81,7 +81,7 @@ class RequestTimeTest < Minitest::Test
       replies = [rig.tokens('One two three four five six.'), rig.tokens("<tool_call>\n<function=f>\n</function>\n</tool_call>"), rig.tokens('more '*60)]
       tools = [{type: 'function', function: {name: 'f', parameters: {type: 'object', properties: {}}}}]
       rig.engines.each { |engine| engine.reply = ->(request) { replies[{1 => 1, 4 => 2, 6 => 1}.fetch(request.key.to_i % 10, 0)] } }
-      rig.engines.each { |engine| engine.fail(RuntimeError.new('Vulkan returned -4'), on: 9, after: 2) }
+      rig.engines.each { |engine| engine.fail(Citron::GpuError.new('Vulkan returned -4'), on: 9, after: 2) }
       numbers, walls = Queue.new.tap { |queue| 100.times { |i| queue << i }; queue.close }, {}
       Array.new(11) do
         Thread.new do

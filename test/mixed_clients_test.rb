@@ -85,7 +85,7 @@ class MixedClientsTest < Minitest::Test
   end
 
   def fail_now_and_then(rig, rng)
-    rig.engines[1].fail(RuntimeError.new('Vulkan returned -4'), on: rng.rand(1..6), after: rng.rand(0..12))
+    rig.engines[1].fail(Citron::GpuError.new('Vulkan returned -4'), on: rng.rand(1..6), after: rng.rand(0..12))
     sleep 0.02
   end
 

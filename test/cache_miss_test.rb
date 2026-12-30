@@ -110,8 +110,8 @@ class CacheMissTest < Minitest::Test
       warm(cache, mine, 'K')
       warm(cache, other, 'L')
       warm(cache, text(3000))
-      gpu.define_singleton_method(:prefill) { |_| raise 'Vulkan returned -4' }
-      assert_raises(RuntimeError) { warm(cache, text(4000), 'M') }
+      gpu.define_singleton_method(:prefill) { |_| raise Citron::GpuError, 'Vulkan returned -4' }
+      assert_raises(Citron::GpuError) { warm(cache, text(4000), 'M') }
       o = warm(cache, mine+[1], 'K')
       assert_equal ['none', 'evicted', 'evicted', 5999], [o.path, o.reason, o.cause, o.lost]
       assert_equal ['evicted', 4999], warm(cache, other, 'L').then { |l| [l.cause, l.lost] }

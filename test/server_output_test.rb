@@ -252,7 +252,7 @@ class ServerOutputTest < Minitest::Test
       once = rig.chat('Hi', response_format: FORMAT, temperature: 0).json
       assert_equal({'ok' => true}, JSON.parse(once.dig('choices', 0, 'message', 'content')))
       assert_operator once.dig('citron', 'guided', 'forced'), :>, 2
-      rig.engines.first.fail(RuntimeError.new('Vulkan returned -4'), after: 3)
+      rig.engines.first.fail(Citron::GpuError.new('Vulkan returned -4'), after: 3)
       again = rig.chat('Hi', response_format: FORMAT, temperature: 0).json
       assert_equal 1, rig.engines.last.requests.size
       assert_equal once['citron'], again['citron']
@@ -292,7 +292,7 @@ class ServerOutputTest < Minitest::Test
       first, second = rig.engines
       first.hold
       second.hold
-      first.fail(RuntimeError.new('Vulkan returned -4'))
+      first.fail(Citron::GpuError.new('Vulkan returned -4'))
       client = Thread.new { rig.chat }
       rig.wait_until { first.requests.size == 1 }
       id = rig.app.live_requests.first[:id]

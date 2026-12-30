@@ -163,7 +163,7 @@ class DrainTest < Minitest::Test
     allowed = false
     open(gpu_retry: 0.05, retry_check: ->(_) { allowed }) do |rig, _, second|
       drain(rig)
-      second.fail_load = RuntimeError.new('GPU memory is full')
+      second.fail_load = Citron::GpuError.new('GPU memory is full')
       assert_equal 202, admin(rig, 'resume').code
       rig.wait_until { states(rig) == %w[ready failed] }
       assert_equal 'GPU memory is full', rig.get('/admin/gpus').json[1]['error']
@@ -179,7 +179,7 @@ class DrainTest < Minitest::Test
     loads = 0
     setup = lambda do |engine|
       next unless engine.gpu == 2
-      engine.fail_load = RuntimeError.new('Vulkan returned -4')
+      engine.fail_load = Citron::GpuError.new('Vulkan returned -4')
       engine.define_singleton_method(:load) { loads += 1; super() }
     end
     open(gpu_retry: 0.02, retry_check: ->(_) { true }, setup: setup) do |rig, _, second|
@@ -387,8 +387,8 @@ class DrainTest < Minitest::Test
   def test_memory_is_freed_when_parking_fails
     fake_caches do |(cache), (target), store|
       warm(cache, text(3000), 'A')
-      target.define_singleton_method(:transfer_kv) { |*| raise 'Vulkan returned -4' }
-      assert_raises(RuntimeError) { cache.unload }
+      target.define_singleton_method(:transfer_kv) { |*| raise Citron::GpuError, 'Vulkan returned -4' }
+      assert_raises(Citron::GpuError) { cache.unload }
       assert_nil cache.instance_variable_get(:@target)
       assert_empty store.entries
     end

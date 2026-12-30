@@ -752,6 +752,7 @@ module Citron
       end
       rows.each_slice(8) do |group|
         group.each_slice(widths.include?(group.size) ? group.size : 1) do |chunk|
+          @stepping = chunk
           if chunk.size == 1
             row = chunk.first
             Profile.time('step/alone') do
@@ -773,13 +774,18 @@ module Citron
         end
       end
       fallback.each do |row,plain|
+        @stepping = [row]
         row.result = [[Profile.time('step resumes/sample') { row.sampling.sample(plain.result,row.rng) }], row.sampling, 0, 0]
       end
     rescue StandardError => e
       # A failed dispatch may already have changed part of the device state.
       lose_graph
-      all.each { |row| row.error ||= e unless row.result }
-      all.each { |row| row.error = Stale.new('GPU state was reset by another request') if row.result }
+      # Which of the rows that shared the pass it was, nobody can tell. The
+      # others lost their state to it.
+      failed = @stepping ? @stepping.map(&:slot) : all.map(&:slot)
+      all.each { |row| row.error ||= failed.include?(row.slot) ? e : Stale.new('GPU state was reset by another request') }
+    ensure
+      @stepping = nil
     end
 
     # True while a decode step waits for #call.
@@ -852,6 +858,7 @@ module Citron
     # target verifies every block in one pass, and each request keeps its
     # accepted prefix as DFlash2.decode would.
     def speculate_round(rows, width)
+      @stepping = rows
       Profile.time("speculate #{rows.size}x#{width}") { speculate_blocks(rows,width) }
     end
 

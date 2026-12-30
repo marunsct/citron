@@ -127,7 +127,7 @@ module Citron
       def gpu_reports(list)
         devices = begin
           Compute.devices
-        rescue RuntimeError
+        rescue GpuError
           []
         end
         list.map do |r|

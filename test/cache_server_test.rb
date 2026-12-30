@@ -188,7 +188,7 @@ class CacheServerTest < Minitest::Test
     serve(cache: {pins: 2}, gpu_index: [1, 2]) do |rig, targets, store|
       rig.wait_until { rig.get('/health').json['status'] == 'ok' }
       read(rig, shared.first(1)+[msg('user', 'Before.')], key: 'warm')
-      targets.first.define_singleton_method(:prefill) { |_| raise 'Vulkan returned -4' }
+      targets.first.define_singleton_method(:prefill) { |_| raise Citron::GpuError, 'Vulkan returned -4' }
       asked = {messages: shared, prompt_cache_key: 'warm', n_predict: 0}
       first, second = rig.chat(**asked, citron: {cache_pin: true}), rig.chat(**asked, messages: shared+[msg('user', 'More.')])
       assert_equal [200, 200], [first.code, second.code]

@@ -219,7 +219,7 @@ class ResponsesTest < Minitest::Test
       assert_equal 'queue_full', rig.app.request_log.records(type: 'request').last['refusal']
       rig.engine.release
       running.join
-      rig.engine.fail(RuntimeError.new('Vulkan returned -4'), after: 2)
+      rig.engine.fail(Citron::GpuError.new('Vulkan returned -4'), after: 2)
       events = EventStream.read(ask(rig, stream: true).body)
       assert_equal ['response.failed', 'failed', 'server_error'],
                    [events.last['type'], events.last.dig('response', 'status'), events.last.dig('response', 'error', 'code')]
