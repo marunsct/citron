@@ -1,0 +1,236 @@
+require 'digest'
+require_relative '../prompt_cache'
+require_relative '../replica'
+require_relative '../request_log'
+require_relative '../scheduler'
+require_relative '../slot_scheduler'
+
+module Citron
+  class Server
+    UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../../#{p}", __dir__) }.freeze
+    DEFAULT_QUEUE_DEPTH = 8
+    # Tokens a looped request may hold with --loop-on-request.
+    DEFAULT_LOOP_CONTEXT = 65_536
+    # Prompt cache budget in MiB: one GPU, and several (one store shared by
+    # them, which may grow to the limit while the host has memory to spare).
+    DEFAULT_CACHE_MIB = 8192
+    DEFAULT_MULTI_GPU_CACHE_MIB = 10240
+    DEFAULT_MULTI_GPU_CACHE_LIMIT_MIB = 20480
+
+    DEFAULT_DISK_MIB = 65_536
+    DEFAULT_DISK_TTL_HOURS = 24
+    # Seconds a shutdown may spend writing the prompt cache to disk. A
+    # process manager must wait longer than SHUTDOWN_GRACE_SECONDS, about as
+    # long again for the cancelled requests to stop, and this, before it
+    # kills the server.
+    DISK_SHUTDOWN_SECONDS = 30
+    # Seconds running requests may take to finish once the server is asked
+    # to stop; then they are cancelled.
+    SHUTDOWN_GRACE_SECONDS = 5
+    # Seconds to wait for cancelled requests to stop (each stops at its next
+    # pause point: after a prefill chunk or a few tokens).
+    CANCEL_WAIT_SECONDS = 15
+
+    def self.listen(path, host: '127.0.0.1', port: 8080, **options)
+      ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
+      raise ArgumentError, 'Build the llama.cpp chat UI with rake chat_ui' unless ui
+      log = RequestLog.new(options.delete(:request_log), hours: options.delete(:request_log_hours) || RequestLog::DEFAULT_HOURS)
+      # The server's own log goes to hourly files beside the request log too.
+      $stderr = log.tee($stderr)
+      app = new(path, request_log: log, **options)
+      server = app.http(host, port, ui)
+      yield server, app if block_given?
+      url_host = host.include?(':') ? "[#{host}]" : host
+      app.start_snapshots
+      warn "Citron chat UI at http://#{url_host}:#{port}/, dashboard at http://#{url_host}:#{port}/dashboard"
+      warn format('citron: request log in %s, kept %g hours (%d records loaded)', log.dir, log.hours, log.size) if log.dir
+      server.start
+    ensure
+      app&.close
+      log&.close
+      $stderr = $stderr.instance_variable_get(:@io) if $stderr.is_a?(RequestLog::Tee)
+    end
+
+    # What a disk entry is only valid for: the model and drafter files and
+    # the options that change the cached states.
+    def self.disk_fingerprint(path, draft, looped, langfix)
+      files = [path, draft, looped].compact.map { |f| [File.expand_path(f), File.size(f), File.mtime(f).to_i] }
+      # Not Array#hash: it is seeded per process.
+      Digest::SHA256.hexdigest(Marshal.dump([DiskTier::FORMAT, files, !!langfix]))
+    end
+
+    # Starting and stopping: the options, the replicas and their loading, the
+    # listener, and writing the prompt cache to disk on the way out.
+    module Boot
+      # gpu_index: one Vulkan GPU index (or nil for the default GPU), or an
+      # array of them. With several, each GPU holds its own replica of the
+      # model with --parallel slots, all parking conversations in one shared
+      # store, and the Router picks the replica for each request. Every
+      # replica loads at startup, one after another; the endpoint serves as
+      # soon as the first is ready.
+      # loop_context: with looped, the adapter runs only for requests that ask
+      # for it (loop_passes: 3), up to this many tokens each; without it, for all.
+      def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: nil,
+                     cache_limit: nil,
+                     cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
+                     queue_depth: DEFAULT_QUEUE_DEPTH, parallel: 1, quantum: 32, batch_decode: true, draft_batch_min: 2, draft_batch_adapt: false,
+                     batch_speculate: false, cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
+                     cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true, cache_disk_overflow: 0,
+                     share_prefixes: true, stable_prefill: false, stable_draft_window: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS,
+                     loop_context: nil, loop_draft: true, **sampling_options)
+        # A directory, or a RequestLog that Server.listen made.
+        @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
+        @started_at = Time.now
+        @cache_disk_save, @shutdown_grace = cache_disk_save, shutdown_grace
+        @stable_header = stable_header
+        @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
+        @sampling_options = sampling_options
+        @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
+        @model = GGUF.new(path)
+        raise ArgumentError, 'parallel must be a positive integer' unless parallel.is_a?(Integer) && parallel.positive?
+        raise ArgumentError, 'quantum must be a positive integer' unless quantum.is_a?(Integer) && quantum.positive?
+        # Like llama-server, the slots split the context between them.
+        @capacity = context_size / parallel
+        @quantum = quantum
+        Generation.validate_model(@model, @capacity)
+        @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
+        @draft = draft
+        raise ArgumentError, 'loop-on-request needs an adapter: add --looped FILE' if loop_context && !looped
+        @looped = !!looped
+        @loop_context = [loop_context, @capacity].min if loop_context
+        gpus = gpu_index.is_a?(Array) ? gpu_index : [gpu_index]
+        raise ArgumentError, 'expected distinct GPU indexes' if gpus.empty? || gpus.uniq.size != gpus.size
+        raise ArgumentError, 'name each GPU by index' if gpus.size > 1 && !gpus.all?(Integer)
+        @vocab = Vocab.open(path)
+        @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
+        # Longest first, the order in which llama.cpp matches them.
+        @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
+        @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
+        @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
+        multi = gpus.size > 1
+        cache_ram ||= multi ? DEFAULT_MULTI_GPU_CACHE_MIB : DEFAULT_CACHE_MIB
+        cache_limit ||= multi ? [DEFAULT_MULTI_GPU_CACHE_LIMIT_MIB, cache_ram].max : cache_ram
+        raise ArgumentError, 'cache-size-max must be at least cache-size' if cache_limit < cache_ram
+        # Background copies make moves cheap for the GPU a conversation leaves.
+        cache_sync = multi if cache_sync.nil?
+        @store = SessionStore.new(ram_mib: cache_ram, max_mib: cache_limit, storage: cache_storage)
+        @store.watch
+        if cache_disk
+          raise ArgumentError, 'cache-disk needs --cache-storage ram' if cache_storage == :file
+          @store.disk = DiskTier.new(cache_disk, max_mib: cache_disk_mib, ttl_hours: cache_disk_ttl,
+                                     fingerprint: Server.disk_fingerprint(path, draft, looped, langfix))
+          # GiB an hour of conversations evicted from RAM written to disk.
+          @store.overflow = (cache_disk_overflow.to_f*1024**3).to_i
+          warn format('citron: prompt cache disk tier at %s, %d entries from earlier runs', cache_disk, @store.disk.size)
+        end
+        @replicas = gpus.each_with_index.map do |gpu, i|
+          # --cache-sessions counts per GPU: the store is shared.
+          cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:cache_sessions*gpus.size,
+                                  store:@store,images:@images,slots:parallel,batched:batch_decode,draft_batch_min:draft_batch_min,
+                                  draft_batch_adapt:draft_batch_adapt,batch_speculate:batch_speculate,sync:cache_sync,
+                                  pins:pin_prefixes,share:share_prefixes,draft_window:stable_draft_window,
+                                  stable:(stable_prefill.is_a?(Integer) ? stable_prefill : (PromptCache::FINE_SPACING if stable_prefill)),
+                                  loop_context:@loop_context,loop_draft:loop_draft)
+          idle = -> { cache.sync_step } if cache_sync
+          # One GPU loads lazily on its first request, as before.
+          Replica.new(i, cache, SlotScheduler.new(parallel, quantum: quantum, name: multi ? "citron-gpu#{gpu}" : 'citron-gpu', idle: idle),
+                      gpu_index: gpu, state: multi ? :loading : :ready)
+        end
+        @router = Router.new(@replicas)
+        # The queue admits requests in order, one per slot, into the replica
+        # the router picks; that replica's slot scheduler then gives the
+        # admitted ones turns on its GPU.
+        @scheduler = Scheduler.new(slots: Array.new(@replicas.size, parallel), depth: queue_depth)
+        @created = Time.now.to_i
+        @loader = Thread.new { load_replicas } if multi
+      end
+
+      # Older callers (and tests) set @cache and @slot_scheduler for one GPU.
+      def replicas = @replicas ||= [Replica.new(0, @cache, @slot_scheduler)]
+      def router = @router ||= Router.new(replicas)
+
+      # Load one replica at a time, so that two model loads never compete for
+      # host memory and disk; each serves requests as soon as it is ready.
+      def load_replicas
+        replicas.each do |replica|
+          break if @closing
+          @scheduler.disable(replica.index) unless replica.load || @closing
+          @scheduler.changed
+        end
+      end
+
+      def close
+        @closing = true
+        persist_cache
+        replicas.each(&:close)
+        @loader&.join
+        @store&.close
+        @images&.close
+        @request_log&.close
+        Vocab.close(@vocab)
+        warn format('citron: stopped in %.1f s', Profile.clock/1000 - @stop_started) if @stop_started
+      end
+
+      # From a signal handler, where nothing may take a lock: the first call
+      # drains the server on a thread of its own and then stops http (whose
+      # #start returns, and Server.listen closes the server, writing the
+      # prompt cache to disk); a later call exits at once.
+      def stop(http)
+        if @stop_requested
+          warn 'citron: second stop signal; exiting without saving the prompt cache'
+          exit!(1)
+        end
+        @stop_requested = true
+        Thread.new do
+          begin
+            drain
+          rescue Exception => e
+            warn "citron: draining failed: #{e.message}"
+          ensure
+            http.shutdown
+          end
+        end
+      end
+
+      # Refuse new requests, send queued ones away (503), give running ones
+      # shutdown_grace seconds to finish, then cancel them, so that the
+      # server stops in seconds instead of after its longest generation.
+      def drain
+        @stop_started = Profile.clock/1000
+        @closing = true
+        queued = @scheduler.queued
+        @scheduler.close
+        running = @scheduler.active
+        warn format('citron: stopping: %d running and %d queued requests; running ones get %.0f s to finish', running, queued, @shutdown_grace)
+        return if wait_idle(@shutdown_grace)
+        cancelled = replicas.sum(&:cancel_all)
+        warn "citron: cancelled #{cancelled} requests"
+        warn 'citron: requests are still running; stopping anyway' unless wait_idle(CANCEL_WAIT_SECONDS)
+      end
+
+      def wait_idle(seconds)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+        until @scheduler.active.zero?
+          return false if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+          sleep 0.05
+        end
+        true
+      end
+
+      def closing? = !!@closing
+
+      # Write the resident conversations, then the parked ones and pins, to
+      # the disk tier before the replicas close (--cache-disk).
+      def persist_cache
+        disk = @store&.disk or return
+        started = Profile.clock
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + (@cache_disk_save || DISK_SHUTDOWN_SECONDS)
+        written = replicas.select(&:ready?).sum { |replica| replica.persist(disk, deadline) }
+        written += @store.persist(deadline)
+        warn format('citron: wrote %d prompt cache entries to %s in %.1f s', written, disk.dir, (Profile.clock-started)/1000)
+      rescue StandardError => e
+        warn "citron: could not write the prompt cache to disk: #{e.message}"
+      end
+    end
+  end
+end
