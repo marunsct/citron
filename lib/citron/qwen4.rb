@@ -56,7 +56,9 @@ module Citron
       @mixer_low = {}
       @recurrent_pack = {}
       @recurrent_gated = {}
-      @matrix_expert_formats = batch >= 4096 ? WIDE_WMMA_EXPERT_FORMATS : WMMA_EXPERT_FORMATS
+      # 2048 rows is also the tile that a 4096-row server prefills with on a
+      # 2048-token grid (--stable-prefill), on the same kernels.
+      @matrix_expert_formats = batch >= 2048 ? WIDE_WMMA_EXPERT_FORMATS : WMMA_EXPERT_FORMATS
       @use_langfix = langfix
       @split_ffn = split_ffn
       @candidates = candidates

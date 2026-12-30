@@ -143,6 +143,7 @@ module Citron
     end
 
     def record_aux_outputs(ctx,width)
+      super
       if @tap_source
         rows = [width,2048].min
         Compute.link(ctx,ctx,@tap*4,(@tap_source+(width-rows)*@emb)*4,rows*@emb*4)
@@ -255,7 +256,9 @@ module Citron
 
     # With penalties the graph always applies the penalty step, and each
     # request sets its strengths through #sampling= (neutral by default).
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, penalties: sampling&.penalties?, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, slots: 1, batched: false, &work)
+    # loop_context: with looped, each sequence runs one pass or three
+    # (#loops=), one of them at a time three, up to loop_context tokens.
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, penalties: sampling&.penalties?, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, loop_context: nil, lifetime: nil, slots: 1, batched: false, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
@@ -266,6 +269,11 @@ module Citron
       raise ArgumentError, 'batched decode uses the fused row kernels (unset CITRON_SPLIT_FFN)' if batched && split_ffn
       options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, cached: !!lifetime, prompt_cache_layer: layers-1, slots: slots}
       options[:batch_rows] = true if batched
+      if loop_context
+        raise ArgumentError, 'invalid loop context' unless loop_context.is_a?(Integer) && loop_context.positive?
+        raise ArgumentError, 'looping on request needs graphs that outlive a prompt' unless lifetime
+        options[:loop_context] = [loop_context,capacity].min
+      end
       head = {logits:true,langfix:langfix,candidates:candidates,penalties:penalties}
       if ordinary
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
@@ -278,10 +286,10 @@ module Citron
       lifetime&.defer { embedding.close }
       bind = lambda do |active,device|
         if active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,penalties: penalties))
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,penalties: penalties,loop_context: options[:loop_context]))
         else
           g = groups.fetch(active.size)
-          prev = [active.last[1],active.last[0].output] unless active.empty?
+          prev = g.source ? [g.source.ctx,g.source.output] : [active.last[1],active.last[0].output] unless active.empty?
           g.run(resident:true,previous:prev,gpu_index:gpu_index,readback:g==groups.last,lifetime:lifetime) do |ctx,arena,name|
             bind.call(active+[[g,ctx,arena]],name)
           end
@@ -292,10 +300,12 @@ module Citron
       embedding&.close unless lifetime
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, penalties: sampling&.penalties?)
-      @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
-      @batch = batch
-      @chain = active.map { |_,ctx,_| ctx }
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, penalties: sampling&.penalties?, loop_context: nil)
+      @embedding, @candidates, @device, @batch = embedding, candidates, device, batch
+      # The groups that work on several sequences at once are those of one pass.
+      @main = View.of(active.reject { |g,_,_| loop_context && g.pass.positive? },capacity,1)
+      @looped = View.of(active,loop_context,LOOPS) if loop_context
+      use(@main)
       @tokens = [] if track
       @initial_history = embedding.checkpoint if track
       @position = 0
@@ -306,6 +316,33 @@ module Citron
     end
 
     attr_reader :candidates
+
+    # The groups that a sequence runs through, and what depends on them.
+    # An adapter that loops on request gives two: all of them, and those
+    # without the second and third pass.
+    View = Struct.new(:active, :chain, :capacity, :loops, :zero_ranges) do
+      def self.of(active, capacity, loops) = new(active, active.map { |_,ctx,_| ctx }, capacity, loops)
+    end
+    # Passes through the looped layers with the adapter.
+    LOOPS = 3
+
+    # Passes that the live sequence runs, 1 or LOOPS.
+    def loops = @view.loops
+
+    # Set for a sequence before its first token, after #rewind(0): the
+    # states of the two kinds differ. Passes two and three hold the state of
+    # one sequence whatever its slot, so at most one slot may loop.
+    def loops=(loops)
+      return if loops == @view.loops
+      raise 'pending verification' if @pending
+      raise ArgumentError, "cannot run #{loops} passes" unless loops == 1 || (@looped && loops == LOOPS)
+      flush_deferred
+      use(loops == 1 ? @main : @looped)
+    end
+
+    private def use(view)
+      @view, @active, @chain, @capacity = view, view.active, view.chain, view.capacity
+    end
 
     # The penalty strengths that the next rows apply. Settings without
     # penalties write neutral values (no presence, repetition 1).
@@ -325,7 +362,8 @@ module Citron
       @rope.sync(@tokens.first(@position)) if @tokens
     end
 
-    def state_bytes = @active.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
+    # loops: for sequences with that many passes (default: the live one).
+    def state_bytes(loops = @view.loops) = (loops == 1 ? @main : @looped).active.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g,_,_| g.kv_bytes(tokens) }
 
     def transfer_kv(tokens, kv, stored_tokens = nil)
@@ -336,10 +374,7 @@ module Citron
     # into: the states of an earlier snapshot that nothing uses any more;
     # their strings are filled again instead of allocating new ones.
     def snapshot(into: nil)
-      if @deferred_restore
-        Compute.check(Compute.run_chain(@chain,@active.size-1,@deferred_restore))
-        @deferred_restore = nil
-      end
+      flush_deferred
       Profile.time('state/save gpu') { Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::SAVE_STATE)) }
       states = Profile.time('state/read host') do
         first = 0
@@ -366,9 +401,9 @@ module Citron
       else
         # A new sequence: fill the live state with zeros on the device.
         Profile.time('state/zero gpu') do
-          @zero_ranges ||= @active[0...-1].map { |g,_,_| Compute.pack_ranges(g.zero) }
+          @view.zero_ranges ||= @active[0...-1].map { |g,_,_| Compute.pack_ranges(g.zero) }
           @active[0...-1].each_with_index do |(g,ctx,_),i|
-            Compute.zero_regions(ctx,@zero_ranges[i],g.zero.size) unless g.zero.empty?
+            Compute.zero_regions(ctx,@view.zero_ranges[i],g.zero.size) unless g.zero.empty?
           end
         end
       end
@@ -383,7 +418,7 @@ module Citron
 
     # Host-side half of a resident sequence; its device half sits in one
     # slot-major region of every group.
-    SlotContext = Struct.new(:tokens, :position, :rope, :history, :penalty_history, :langfix_phase)
+    SlotContext = Struct.new(:tokens, :position, :rope, :history, :penalty_history, :langfix_phase, :loops)
 
     def slots = @active.first.first.slots
 
@@ -398,7 +433,8 @@ module Citron
       @slot_contexts ||= Array.new(slots) { empty_context }
       parked = @slot_contexts[other]
       longer = [@position, parked.position].max
-      @active[0...-1].each { |g,ctx,_| g.swap_slot(ctx,other,longer) }
+      # The state of passes two and three has no region: it stays in place.
+      @main.active[0...-1].each { |g,ctx,_| g.swap_slot(ctx,other,longer) }
       @slot_contexts[other] = live_context
       load_context(parked)
     end
@@ -418,14 +454,15 @@ module Citron
     # Apply a pending commit before anything else reads the live state.
     def flush_deferred
       return unless @deferred_restore
-      Compute.check(Compute.run_chain(@chain,@active.size-1,@deferred_restore))
+      view = @deferred_view
+      Compute.check(Compute.run_chain(view.chain,view.active.size-1,@deferred_restore))
       @deferred_restore = nil
     end
 
     def active_weight_bytes(gguf: false) = @active.sum { |g,_,_| g.active_weight_bytes(gguf:gguf) }
 
     # Widths of #step_batch, empty unless opened with batched: true.
-    def batch_widths = @active.map { |g,_,_| g.batch_widths }.reduce(:&)
+    def batch_widths = @main.active.map { |g,_,_| g.batch_widths }.reduce(:&)
 
     # One decode step for each of 2-8 resident sequences at once. rows:
     # [[region, id], ...] or [[region, id, sampling], ...] with distinct
@@ -443,17 +480,17 @@ module Citron
       flush_deferred
       @slot_contexts ||= Array.new(slots) { empty_context }
       contexts = regions.map { |r| r.zero? ? live_context : @slot_contexts[r] }
-      raise RangeError, 'input exceeds context' if contexts.any? { |c| c.position >= @capacity }
+      raise RangeError, 'input exceeds context' if contexts.any? { |c| c.position >= @main.capacity }
       unless @batch_regions == regions
-        Profile.time('step/host regions') { @active.each { |g,_,arena| g.write_batch_rows(arena,regions) } }
+        Profile.time('step/host regions') { @main.active.each { |g,_,arena| g.write_batch_rows(arena,regions) } }
         @batch_regions = regions
       end
       histories = contexts.map { |c| c.history || @fresh_history }
-      histories = Profile.time('step/host inputs') { @embedding.write_batch_inputs(@active,ids,histories) }
+      histories = Profile.time('step/host inputs') { @embedding.write_batch_inputs(@main.active,ids,histories) }
       positions = contexts.map(&:position).pack('L<*')
-      @active.each { |g,_,arena| arena[g.position*4,positions.bytesize] = positions }
+      @main.active.each { |g,_,arena| arena[g.position*4,positions.bytesize] = positions }
       contexts.each { |c| raise 'rotary positions out of step' unless c.rope.size == c.position }
-      Profile.time('step/host rope') { Qwen4Embedding.write_rope(@active,contexts.zip(ids).map { |c,id| c.rope.append([id]) }.join) }
+      Profile.time('step/host rope') { Qwen4Embedding.write_rope(@main.active,contexts.zip(ids).map { |c,id| c.rope.append([id]) }.join) }
       if @penalty_history
         settings = samplings.map { |s| s ? [s.presence_penalty, s.repetition_penalty] : @penalty_settings }
         graph,_,arena = @active.last
@@ -462,7 +499,7 @@ module Citron
       # Each row's language phase belongs to its own sequence.
       graph,_,arena = @active.last
       graph.write_langfix_rows(arena,contexts.map(&:langfix_phase),ids) if graph.langfix?
-      Profile.time("step/rows #{rows.size}/gpu") { run(Qwen4PromptGraph::BATCH_MODES.fetch(rows.size),true) }
+      Profile.time("step/rows #{rows.size}/gpu") { run(Qwen4PromptGraph::BATCH_MODES.fetch(rows.size),true,view:@main) }
       Profile.time('step/host after') do
         contexts.each_with_index do |c,i|
           c.tokens&.push(ids[i])
@@ -486,6 +523,10 @@ module Citron
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       offset = 0
       widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
+      if @view.equal?(@looped)
+        rows = @active.map { |g,_,_| g.pass.positive? ? g.prefill_rows : @batch }.min
+        widths = widths.select { |width,_| width <= rows }
+      end
       widths.each do |width,mode|
         while offset+width <= ids.size
           Profile.time("turn/prefill/width #{width}") { forward(ids.slice(offset,width),mode,false) }
@@ -545,7 +586,7 @@ module Citron
       if count < ids.size || ids.size > 1
         restore = count.zero? ? Qwen4VerifierGraph::RESTORE : Qwen4VerifierGraph::COMMIT_MODES.fetch(count)
         if defer
-          @deferred_restore = restore
+          @deferred_restore, @deferred_view = restore, @view
         else
           run(restore,false)
         end
@@ -577,18 +618,21 @@ module Citron
     private
 
     def empty_context = SlotContext.new(@tokens && [], 0, RotaryPositions.new(@images), @initial_history || @fresh_history,
-                                        @penalty_history && [], nil)
+                                        @penalty_history && [], nil, 1)
 
-    def live_context = SlotContext.new(@tokens, @position, @rope, @embedding.checkpoint, @penalty_history, @langfix_phase)
+    def live_context = SlotContext.new(@tokens, @position, @rope, @embedding.checkpoint, @penalty_history, @langfix_phase, @view.loops)
 
     def load_context(c)
       @tokens, @position, @rope, @penalty_history, @langfix_phase = c.tokens, c.position, c.rope, c.penalty_history, c.langfix_phase
+      use(c.loops == 1 ? @main : @looped)
       @embedding.restore(c.history || @initial_history || @fresh_history)
       @pending_prompt_features = false
     end
 
-    def run(mode,head,checkpoint:false)
-      Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0))
+    def run(mode,head,checkpoint:false,view:@view)
+      # A deferred commit runs with this pass if it covers the same groups.
+      flush_deferred unless view.equal?(@deferred_view)
+      Compute.check(Compute.run_target(view.chain,view.active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0))
       @deferred_restore = nil
     end
 
