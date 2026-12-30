@@ -191,8 +191,7 @@ module Citron
       tool = @guided_tools&.[](name)
       return tool.valid?(args) if tool&.strict
       @required[name].all? { |key| args.key?(key) } && args.all? do |key, value|
-        schema = @schemas[name][key]
-        types = schema.is_a?(Hash) ? Array(schema['type']) : []
+        types = types(@schemas[name][key])
         types.empty? || json_type?(value, types)
       end
     end
@@ -215,8 +214,8 @@ module Citron
           next
         end
         schema = properties[key]
-        types = schema.is_a?(Hash) ? Array(schema['type']) : []
-        if types.include?('string') && (types - %w[string null]).empty?
+        types = types(schema)
+        if types.include?('string') && (union?(schema) || (types - %w[string null]).empty?)
           val = nil if val == 'null' && types.include?('null')
         elsif !types.empty?
           # Where a string is allowed too, only a listed type replaces it.
@@ -248,6 +247,18 @@ module Citron
     rescue JSON::ParserError, JSON::GeneratorError
       nil
     end
+
+    # The JSON types that a parameter's schema names, in type or in the
+    # branches of anyOf or oneOf. A branch that names none (a $ref, an enum)
+    # may be a string as well as anything else. Empty where nothing is said.
+    def types(schema)
+      return [] unless schema.is_a?(Hash)
+      return Array(schema['type']) if schema['type'] || !union?(schema)
+      union(schema).flat_map { |branch| types(branch).then { |named| named.empty? ? ['string'] : named } }.uniq
+    end
+
+    def union(schema) = schema['anyOf'] || schema['oneOf']
+    def union?(schema) = schema.is_a?(Hash) && !schema['type'] && union(schema).is_a?(Array) && !union(schema).empty?
 
     # val as the JSON value it spells, or val itself when it spells none or
     # one that cannot be written back (1e999 reads as Infinity).

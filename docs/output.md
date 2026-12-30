@@ -42,6 +42,8 @@ POST /v1/chat/completions/control
 
 `lenient` does not accept a call that lacks a required parameter: it was probably cut off. Text that is no call reaches the client as text. The server's log then shows its first 200 bytes.
 
+The model writes every parameter as text. A value becomes a number, boolean, list, object or null where the parameter's `type` says so, or the types of its `anyOf` or `oneOf`: `5` for an integer or null gives `5`, not `"5"`. Where such a union allows a string, or has a branch without a `type` (a `$ref`), the value stays a string, except that `null` is null if that is allowed. Strict tools under `--guided-output` read values by the whole schema.
+
 `citron_tool_calls_total{result}` counts each call once: `parsed`, `recovered`, `schema_invalid` (it parsed, but the tool is unknown, a required parameter is missing or a value has another type; it is passed on unless the tool is unknown) or `unparsed`. A call that the reply's limit cut off is not counted.
 
 ## Guided output

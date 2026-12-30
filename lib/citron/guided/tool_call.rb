@@ -22,7 +22,7 @@ module Citron
         def valid?(arguments) = parameters.valid?(arguments)
 
         # The JSON value that text spells, where the schema takes it as such;
-        # otherwise text itself. (Chat#parse_call goes by "type" alone.)
+        # otherwise text itself. (Chat#parse_call goes by the types alone.)
         def value(key, text)
           parsed = JSON.parse(text)
           return text if parsed.is_a?(String) || !parameter(key)&.valid?(parsed)
