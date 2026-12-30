@@ -1070,11 +1070,12 @@ module Citron
           # Of no use to copy from or to plan an opening by. Most entries go
           # here, when this conversation goes on past what it shares with them.
           next if entry.tokens.size <= least || entry.tokens[least] != ids[least]
-          common = [SessionStore.common_prefix(entry.tokens, ids), boundary].min
+          # Not common, which says below whether the live one is continued.
+          match = [SessionStore.common_prefix(entry.tokens, ids), boundary].min
           # The conversation this request goes on with was #claim's to take.
-          next if entry.key == key && SessionStore.continued?(entry.tokens.size, common)
-          opening = common if common > opening
-          entry.checkpoints.keys.select { |n| n <= common }.max
+          next if entry.key == key && SessionStore.continued?(entry.tokens.size, match)
+          opening = match if match > opening
+          entry.checkpoints.keys.select { |n| n <= match }.max
         end
         if !donor && siblings && (found = sibling_on_disk(key, ids, boundary, least, shared))
           donor, from = found
@@ -1088,11 +1089,18 @@ module Citron
       end
       path = from_disk ? 'disk' : best ? 'parked' : donor ? 'shared' : pin ? 'pin' : position.positive? ? 'live' : 'none'
       from = donor ? from : pin && !best ? pin.tokens.size : position
-      # What the slot itself held is lost to this request only where the slot
-      # turns to another conversation.
-      again = reuse ? held_elsewhere(ids, boundary, from, live: key != @key || fork) : 0
       @outcome = explain(reuse, key, history, from, path, busy, header)
-      blame(@outcome, key, ids, boundary, history, from, again, parts) if reuse
+      if reuse
+        begin
+          # What the slot itself held is lost to this request only where the
+          # slot turns to another conversation.
+          again = held_elsewhere(ids, boundary, from, live: key != @key || fork)
+          blame(@outcome, key, ids, boundary, history, from, again, parts)
+        rescue StandardError => e
+          # An error here would cost every slot its state.
+          warn "citron: could not explain a cache miss: #{e.message}"
+        end
+      end
       @store.stats.count(:branches) if fork || (key && donor && donor.key == key)
       if from_disk
         @store.stats.count(:disk_restores)

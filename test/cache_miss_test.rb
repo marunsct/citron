@@ -150,6 +150,21 @@ class CacheMissTest < Minitest::Test
     end
   end
 
+  # Explaining is no reason to fail a request, or the others' state with it.
+  def test_an_explanation_that_fails_costs_nothing
+    fake_caches do |(cache), _, _|
+      first = text(5000)
+      warm(cache, first, 'K')
+      broken = Object.new
+      def broken.at(*) = raise('no such message')
+      o = nil
+      _, log = capture_io { o = warm(cache, first.first(4500)+text(10), 'K', parts: broken) }
+      assert_match(/could not explain a cache miss: no such message/, log)
+      assert_equal ['diverged', nil, 4096], [o.reason, o.cause, cache.cached_tokens]
+      refute_includes o.to_h.keys, :cache_cause
+    end
+  end
+
   # Prompt tokens computed although another slot had them, or was at it.
   def test_openings_that_another_slot_held_are_counted
     opening = text(24_000)

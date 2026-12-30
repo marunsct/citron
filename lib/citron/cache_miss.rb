@@ -107,7 +107,8 @@ module Citron
         return unless message['role'] == 'tool'
         call = @messages.reverse_each.flat_map { |m| m['role'] == 'assistant' ? Array(m['tool_calls']) : [] }
                         .find { |c| c['id'] && c['id'] == message['tool_call_id'] }
-        call&.dig('function', 'name') || message['name']
+        name = call&.dig('function', 'name') || message['name']
+        name if name.is_a?(String)
       end
 
       def names(message) = Array(message['tool_calls']).filter_map { |call| call.dig('function', 'name') }

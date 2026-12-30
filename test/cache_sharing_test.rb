@@ -141,6 +141,27 @@ class CacheSharingTest < Minitest::Test
     end
   end
 
+  # Without keys, a conversation that a request shares little of is parked and
+  # one it goes on with is not, whatever else the store holds.
+  def test_an_unkeyed_conversation_is_parked_only_when_another_starts
+    live = text(2500)
+    fake_caches(slots: 1, stable: 2048) do |(cache), _, store|
+      other = live.first(1000)+text(500)
+      warm(cache, other+text(30), 'E')
+      warm(cache, live)
+      assert_equal 1, store.size
+      # Shares 1500 tokens with E, but none of its checkpoints.
+      warm(cache, other+text(900))
+      assert_equal [1529, 2499], store.entries.map { |e| e.tokens.size }
+    end
+    fake_caches(slots: 1, stable: 2048) do |(cache), _, store|
+      %w[E F].each { |key| warm(cache, live.first(1100)+text(3000), key) }
+      warm(cache, live)
+      warm(cache, live+text(1500))
+      assert_equal %w[E F], store.entries.map(&:key)
+    end
+  end
+
   # A client that says a conversation is finished: its histories go, plain
   # and looped, parked, copied and on disk.
   def test_a_released_key_gives_its_room_back
