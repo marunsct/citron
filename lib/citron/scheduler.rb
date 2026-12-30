@@ -139,6 +139,18 @@ module Citron
       end
     end
 
+    # Wait until no request holds a slot of group. False if the block, asked
+    # now and then, says to give up first.
+    def wait_idle(group)
+      @lock.synchronize do
+        until @free[group] == @groups[group]
+          return false if yield
+          @changed.wait(@lock, @poll)
+        end
+      end
+      true
+    end
+
     # Take a group out of service, such as a replica that failed to load.
     # Requests there keep their slots until they end.
     def disable(group)

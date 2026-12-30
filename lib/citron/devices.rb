@@ -38,6 +38,14 @@ module Citron
     # Bytes that other processes hold, nil if unknown.
     def used(device) = device[:budget] && [device[:heap]-device[:budget]+device[:usage], 0].max
 
+    # Bytes in use on a GPU now, whoever holds them, nil if unknown. From the
+    # kernel where it tells, as a driver's budget may keep a margin.
+    def in_use(device, root: PCI)
+      Integer(File.read(File.join(root, device[:pci].to_s, 'mem_info_vram_used')))
+    rescue SystemCallError, ArgumentError
+      used(device)
+    end
+
     # The GPUs that --gpu all stands for: every RDNA3 card, the widest link
     # first. An integrated GPU counts only if there is no card.
     def usable(devices, root: PCI)

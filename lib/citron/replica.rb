@@ -12,6 +12,11 @@ module Citron
   # request that succeeded in between mean a GPU that is lost, or has no room
   # for the model any more, and take the replica out of service (:failed)
   # until #load succeeds again.
+  #
+  # Somebody may also want the GPU for something else. #drain keeps new
+  # requests away (:draining), #unload then moves the conversations to the
+  # shared store and frees the GPU's memory (:drained), and #resume with
+  # #load brings it back.
   class Replica
     # Failures in a row that take a GPU out of service.
     FAIL_AFTER = 3
@@ -26,7 +31,7 @@ module Citron
 
     # state: :loading until #load finishes (or :ready when the graphs are
     # recorded lazily by the first request), :failed if loading raised or
-    # the GPU failed since.
+    # the GPU failed since, :draining and :drained as above.
     # fail_after: failures in a row that take it out of service, 0 for never.
     def initialize(index, cache, slot_scheduler, gpu_index: nil, state: :ready, fail_after: FAIL_AFTER)
       @index, @cache, @slot_scheduler, @gpu_index, @state = index, cache, slot_scheduler, gpu_index, state
@@ -41,6 +46,10 @@ module Citron
     def state = @state
     def ready? = @state == :ready
     def failed? = @state == :failed
+    def draining? = @state == :draining
+    def drained? = @state == :drained
+    # Whether it takes requests, or will once it has loaded.
+    def in_service? = %i[ready loading].include?(@state)
     # Whether the last request that says anything about this GPU failed on it.
     def suspect? = @suspect
     # Whether #load may bring it back: not once its GPU thread has ended.
@@ -79,21 +88,69 @@ module Citron
 
     # Load the weights and record the graphs now, on the GPU thread, rather
     # than on the first request. Returns true when the replica is ready. A
-    # failed replica stays failed until this succeeds.
+    # failed replica stays failed until this succeeds, and one that is or was
+    # being drained, also while this loads, stays out until #resume.
     def load
+      return false if draining? || drained?
       started = Profile.clock
       @slot_scheduler.run(@cache.configuration(nil, nil), ->(_pause, _out) { nil }, prepare: -> { @cache.load }, slotless: true)
       @lock.synchronize do
         @streak.clear
         @suspect = false
+        return false if draining? || drained?
         @state, @error = :ready, nil
       end
       warn format('citron %s: ready in %.1f s', label, (Profile.clock-started)/1000)
       true
     rescue StandardError => e
-      before = @lock.synchronize { @error.tap { @state, @error = :failed, e } }
+      before = @lock.synchronize do
+        return false if draining? || drained?
+        @error.tap { @state, @error = :failed, e }
+      end
       # Once for each cause: a GPU that stays away is tried again for days.
       warn "citron #{label}: failed to load, serving without it: #{e.message}" unless before&.message == e.message
+      false
+    end
+
+    # Take no more requests. Those that hold a slot run to their end; then it
+    # is time for #unload. False if its GPU thread has ended: what that holds
+    # is only freed with the process.
+    def drain
+      @lock.synchronize do
+        next false if @slot_scheduler.dead?
+        @state, @error = :draining, nil unless drained?
+        true
+      end
+    end
+
+    # Undo #drain, wherever it is, or try a failed GPU again: it waits for
+    # #load, which has nothing to do if #unload had not begun. False if its
+    # GPU thread has ended.
+    def resume
+      @lock.synchronize do
+        next false if @slot_scheduler.dead?
+        @state, @error = :loading, nil unless ready?
+        true
+      end
+    end
+
+    # Once no request runs here: park the conversations in the shared store
+    # and give the GPU's memory back, unless #resume came first. The GPU
+    # thread runs this and #load one after the other, and it looks at the state
+    # there, so neither undoes what the other is about to rely on.
+    def unload
+      started = Profile.clock
+      work = ->(_pause, _out) { @cache.respond_to?(:unload) ? @cache.unload : [0, 0] if draining? }
+      parked, lost = @slot_scheduler.run(@cache.configuration(nil, nil), work, slotless: true)
+      return false unless parked
+      warn format('citron %s: drained: %d conversations parked%s, and its memory freed, in %.1f s', label, parked,
+                  lost.positive? ? ", #{lost} dropped for want of room" : '', (Profile.clock-started)/1000)
+      @lock.synchronize { @state = :drained if draining? }
+      true
+    rescue StandardError => e
+      warn "citron #{label}: could not keep its conversations: #{e.message}"
+      # PromptCache#unload frees the memory all the same.
+      @lock.synchronize { @state = :drained if draining? }
       false
     end
 
@@ -162,7 +219,7 @@ module Citron
     def prepare(sampling, ids)
       # It was sent here before the replica failed: another may run it, and
       # trying to load the model again is #load's part.
-      raise PromptCache::Stale, "#{label} was taken out of service" if failed?
+      raise PromptCache::Stale, "#{label} was taken out of service" if failed? || drained?
       @cache.prepare(sampling, ids)
     rescue PromptCache::Cancelled, PromptCache::Stale
       raise

@@ -349,6 +349,9 @@ module Citron
              more: 'Without it, citron answers one prompt from stdin. A port alone binds to loopback.'
       option 'model-id', String, arg: 'NAME', to: :server, shown: 'from the GGUF',
              help: 'Model ID that the API reports'
+      option 'admin-token', String, arg: 'TOKEN', to: :server, secret: true, shown: 'this machine only', check: ->(v) { 'needs a token without spaces' unless v.match?(/\A\S+\z/) },
+             help: 'Let whoever sends it use /admin',
+             more: 'From anywhere, as Authorization: Bearer TOKEN; without this option /admin answers only on this machine. /admin takes GPUs out of service and back. Other users of the machine can read a command line, so prefer a config file. See docs/operations.md.'
     end
 
     group 'Logging' do

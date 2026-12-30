@@ -13,7 +13,8 @@ module Citron
   # through the shared store. Everything else goes to the replica with the
   # fewest requests in its slots; ties go to a replica whose last request did
   # not fail, then to the one listed first, so --gpu should name the GPU on
-  # the fastest link first.
+  # the fastest link first. A conversation whose home is being drained moves
+  # whatever the others run.
   class Router
     # What the router knows of a request: its key, PromptCache.chain of its
     # prompt, whether it may reuse cached tokens at all, and how many passes
@@ -59,7 +60,9 @@ module Citron
       @loop_lock.synchronize do
         now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         @places.reject! { |place| !place.started && now - place.at > CLAIM_TIMEOUT }
-        next if loop_slots.zero? || @places.size >= loop_slots + @loop_queue
+        slots = loop_slots
+        # One that still runs on a replica out of service is in nobody's way.
+        next if slots.zero? || @places.count { |p| p.replica.nil? || @replicas.fetch(p.replica).in_service? } >= slots + @loop_queue
         @places << (place = Place.new(now, false, nil))
         place
       end
@@ -72,7 +75,7 @@ module Citron
     def leave_loop(place) = @loop_lock.synchronize { place.replica = nil }
     def end_loop(place) = @loop_lock.synchronize { @places.delete_if { |other| other.equal?(place) } }
 
-    def loop_slots = @replicas.count { |replica| !replica.failed? }
+    def loop_slots = @replicas.count(&:in_service?)
     # Looped requests that wait or run.
     def looping = @loop_lock.synchronize { @places.size }
     # Those among them that wait for one of the others to end.
@@ -93,9 +96,13 @@ module Citron
         [n, request&.looped? && holds_loop?(index) ? 1 : 0, @replicas.fetch(index).suspect? ? 1 : 0, index]
       end.first
       home, resident = home(request) if request&.reuse
+      return Plan.new(least) unless home
+      if busy.key?(home)
+        stays = home == least || busy[home] - busy[least] < MOVE_MARGIN + resident.size / MOVE_TOKENS
       # A home without a free slot cannot hold it idle any more.
-      return Plan.new(least) unless home && busy.key?(home)
-      stays = home == least || busy[home] - busy[least] < MOVE_MARGIN + resident.size / MOVE_TOKENS
+      elsif !@replicas.fetch(home).draining?
+        return Plan.new(least)
+      end
       Plan.new(*(stays ? [home, nil] : [least, home]), resident.slot, resident.key, resident.size)
     end
 
@@ -103,12 +110,13 @@ module Citron
 
     def holds_loop?(index) = @replicas.fetch(index).residents.any? { |r| (r.loops || 1) > 1 && r.size.positive? }
 
-    # The replica and slot that hold the request's conversation idle.
+    # The replica and slot that hold the request's conversation idle. One that
+    # is being drained counts: its conversations can still be fetched.
     def home(request)
       best = keyed = nil
       claimed = @loop_lock.synchronize { @claims.map(&:home) }
       @replicas.each_with_index do |replica, index|
-        next unless replica.ready?
+        next unless replica.ready? || replica.draining?
         replica.residents.each do |r|
           next if r.busy || r.size.zero? || (r.loops || 1) != (request.loops || 1)
           next if claimed.include?([index, r.slot])

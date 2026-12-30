@@ -199,6 +199,30 @@ class ReplicaTest < Minitest::Test
     end
   end
 
+  # Resumed while #unload waits for the GPU thread.
+  def test_unloading_looks_again_before_it_starts
+    scripted do |r|
+      unloads = 0
+      r.cache.define_singleton_method(:unload) { unloads += 1; [0, 0] }
+      gate, started = Queue.new, Queue.new
+      busy = Thread.new { r.run(nil, [1], ->(_, _) { started << 1; gate.pop; :fine }) }
+      started.pop
+      assert r.drain
+      refute r.in_service?
+      unloading = Thread.new { r.unload }
+      Thread.pass until r.slot_scheduler.queued == 1
+      assert r.resume
+      gate << 1
+      assert_equal [:fine, false, 0], [busy.value, unloading.value, unloads]
+      assert r.load
+      assert r.ready?
+      assert r.drain && r.unload
+      assert_equal [true, 1], [r.drained?, unloads]
+      refute r.load
+      assert_equal :draining, r.tap(&:resume).tap(&:drain).state
+    end
+  end
+
   def test_a_dead_gpu_thread_fails_its_replica_for_good
     scripted do |r|
       step = Object.new

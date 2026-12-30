@@ -10,7 +10,8 @@ module Citron
     GPU_RETRY_SOON = 5
 
     # Which GPUs serve: one that keeps failing goes out of service
-    # (Replica#run) and comes back once it loads again.
+    # (Replica#run) and comes back once it loads again. One that somebody
+    # drained (Admin) stays out until they resume it.
     #
     # Locks, outermost first: @load_lock (one model loads at a time),
     # @service_lock (retries and what the queue knows of each GPU), then the
@@ -26,7 +27,7 @@ module Citron
             plan_retry(replica)
           else
             retries.delete(replica.index)
-            @scheduler.enable(replica.index)
+            replica.in_service? ? @scheduler.enable(replica.index) : @scheduler.disable(replica.index)
           end
         end
       end
@@ -37,13 +38,15 @@ module Citron
         states = replicas.map(&:state)
         status = if @closing then 'stopping'
                  elsif states.include?(:ready)
-                   if states.include?(:failed) then 'degraded'
+                   if !(states & %i[failed draining drained]).empty? then 'degraded'
                    else states.include?(:loading) ? 'loading' : 'ok'
                    end
-                 else states.include?(:loading) ? 'loading' : 'failed'
+                 elsif states.include?(:loading) then 'loading'
+                 # Nothing is wrong with the GPUs, but none may serve.
+                 else states.include?(:failed) ? 'failed' : 'drained'
                  end
         gpus = replicas.map { |r| {gpu: r.gpu_index, state: r.state, error: (r.error&.message if r.failed?)}.compact }
-        [%w[failed stopping].include?(status) ? 503 : 200, {status: status, gpus: gpus}]
+        [%w[failed drained stopping].include?(status) ? 503 : 200, {status: status, gpus: gpus}]
       end
 
       private
@@ -59,7 +62,7 @@ module Citron
         return if @closing || !@gpu_retry&.positive?
         retries[replica.index] ||= Retry.new(monotonic + @gpu_retry, 0)
         # With no GPU left every request is refused: do not wait that long.
-        if replicas.all?(&:failed?)
+        if replicas.none?(&:in_service?)
           retries.each_value { |r| r.at = [r.at, monotonic + [GPU_RETRY_SOON * 2**[r.tries, 10].min, @gpu_retry].min].min }
         end
         @service_changed.broadcast
@@ -123,7 +126,7 @@ module Citron
       def service_metrics
         out = +"# HELP citron_replica_state State of each GPU: 1 for the one it is in.\n# TYPE citron_replica_state gauge\n"
         replicas.each do |r|
-          %i[loading ready failed].each { |state| out << %(citron_replica_state{gpu="#{gpu_name(r)}",state="#{state}"} #{r.state == state ? 1 : 0}\n) }
+          %i[loading ready failed draining drained].each { |state| out << %(citron_replica_state{gpu="#{gpu_name(r)}",state="#{state}"} #{r.state == state ? 1 : 0}\n) }
         end
         out << "# HELP citron_gpu_failures_total Times work on a GPU failed: a dispatch, or loading the model for a request.\n"
         out << "# TYPE citron_gpu_failures_total counter\n"

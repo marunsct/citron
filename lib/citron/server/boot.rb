@@ -97,7 +97,8 @@ module Citron
       # skips it. By default: whether plan fits the GPU (Service#room?).
       # retry_after: the Retry-After of a refused request, in seconds or :auto.
       # loop_queue: looped requests that may wait for a GPU to loop on.
-      # loop_quantum: as quantum, for them.
+      # loop_quantum: as quantum, for them. admin_token: opens /admin to other
+      # machines (Admin).
       def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: nil,
                      cache_limit: nil,
                      cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
@@ -110,7 +111,7 @@ module Citron
                      thinking_loop_detect: 'log', tool_call_recovery: 'safe', guided_output: false, guided_fallback: 'fail',
                      config: nil, plan: nil, engine: nil,
                      gpu_fail_after: Replica::FAIL_AFTER, gpu_retry: GPU_RETRY_SECONDS, retry_check: nil, retry_after: nil,
-                     loop_queue: 0, loop_quantum: nil, **sampling_options)
+                     loop_queue: 0, loop_quantum: nil, admin_token: nil, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
         @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
         @started_at = Time.now
@@ -129,7 +130,7 @@ module Citron
         raise ArgumentError, 'loop-quantum must be a positive integer' unless loop_quantum.nil? || (loop_quantum.is_a?(Integer) && loop_quantum.positive?)
         # Like llama-server, the slots split the context between them.
         @capacity = context_size / parallel
-        @quantum, @loop_quantum = quantum, loop_quantum || quantum
+        @quantum, @loop_quantum, @admin_token = quantum, loop_quantum || quantum, admin_token
         Generation.validate_model(@model, @capacity) unless engine
         @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
         @draft = draft
@@ -226,8 +227,7 @@ module Citron
         stop_retrying
         persist_cache
         replicas.each(&:close)
-        @loader&.join
-        @retrier&.join
+        [@loader, @retrier, *admin_tasks].compact.each(&:join)
         @store&.close
         @images&.close
         @request_log&.close
@@ -289,7 +289,8 @@ module Citron
         disk = @store&.disk or return
         started = Profile.clock
         deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + (@cache_disk_save || DISK_SHUTDOWN_SECONDS)
-        written = replicas.select(&:ready?).sum { |replica| replica.persist(disk, deadline) }
+        # What is being drained may still hold conversations.
+        written = replicas.select { |r| r.ready? || (r.draining? && !r.residents.empty?) }.sum { |replica| replica.persist(disk, deadline) }
         written += @store.persist(deadline)
         warn format('citron: wrote %d prompt cache entries to %s in %.1f s', written, disk.dir, (Profile.clock-started)/1000)
       rescue StandardError => e

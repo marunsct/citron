@@ -150,6 +150,13 @@ class OptionsTest < Minitest::Test
     assert_raises(Options::Error) { resolve('--listen --model M --slots 5 --context-size 4').check! }
   end
 
+  def test_the_admin_token_is_not_shown
+    config = resolve('--listen --model M --admin-token hunter2')
+    assert_equal 'hunter2', config.server_arguments.last[:admin_token]
+    refute_match(/hunter2/, config.table + config.to_h.to_s)
+    assert_raises(OptionParser::ParseError) { resolve("--admin-token 'a b'") }
+  end
+
   def test_a_config_file_reads_values_as_flags_do
     # YAML by itself makes 12 of 1,2 and false of off.
     config = file("listen: 0.0.0.0:8080\nmodel: ~/target.gguf\ngpu: 1,2\nreasoning: off\nstable-prefill: true\nbatch-decode: no\nseed: 0x10\n")

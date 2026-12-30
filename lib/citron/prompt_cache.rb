@@ -189,6 +189,35 @@ module Citron
       recycle(entry.target.first) if entry.owned && entry.target.is_a?(Array)
     end
 
+    # Before the GPU is given to something else: park the conversations in the
+    # slots, the most recently used last so that it is the last to be dropped
+    # for room, and free the GPU's memory. #load records the graphs again.
+    # Runs on the GPU thread while no request does. Returns how many were
+    # parked, and how many had no room in the store.
+    def unload
+      parked = dropped = 0
+      if @target
+        (0...@slots).sort_by { |s| @used[s] }.each do |s|
+          size = slot_tokens(s).size
+          next if size.zero? || @store.released?(slot_key(s))
+          activate(s)
+          if park(@session_limit)
+            parked += 1
+          else
+            dropped += 1
+            @store.stats.lost(@key, size)
+          end
+          # Its checkpoints would count twice while the others are parked.
+          empty_slot(s)
+        end
+      end
+      release_graph
+      [parked, dropped]
+    rescue StandardError
+      lose_graph
+      raise
+    end
+
     private def release_graph
       @residents = [].freeze
       @chains = nil

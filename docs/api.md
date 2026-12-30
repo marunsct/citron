@@ -63,9 +63,22 @@ A client may send an `X-Request-Id` of its own, up to 128 printable ASCII charac
 | --- | --- | --- |
 | `ok` | 200 | Every GPU serves |
 | `loading` | 200 | One is still loading; requests wait if none is ready yet |
-| `degraded` | 200 | At least one GPU serves and at least one is out of service |
-| `failed` | 503 | No GPU is in service |
+| `degraded` | 200 | At least one GPU serves and at least one is out of service: `failed`, `draining` or `drained` |
+| `failed` | 503 | No GPU is in service, and one or more failed |
+| `drained` | 503 | Every GPU was [drained](operations.md#take-a-gpu-out-and-bring-it-back) |
 | `stopping` | 503 | The server is shutting down |
+
+## GPUs
+
+`GET /admin/gpus` lists the GPUs with their state and memory, and `POST /admin/gpus/INDEX/drain` and `/resume` take one out of service and back. [operations.md](operations.md#take-a-gpu-out-and-bring-it-back) describes them. Look for `admin_gpus` in `citron.features` of `GET /props`. Their own errors:
+
+| Status | `code` | Meaning |
+| --- | --- | --- |
+| 401 | `unauthorized` | The `--admin-token` is missing or wrong |
+| 403 | `unauthorized` | Without `--admin-token`, only the machine itself may ask |
+| 404 | `not_found` | The server has no such GPU |
+| 409 | `last_gpu` | No other GPU is ready; `?force=1` drains it all the same |
+| 409 | `gpu_stopped` | The GPU's thread has ended; only a restart of the server brings it back |
 
 ## Prompt cache
 

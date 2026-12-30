@@ -38,4 +38,21 @@ class LoopQueueTest < Minitest::Test
       assert_equal [0, 0], rig.get('/props').json['loop'].values_at('busy', 'queued')
     end
   end
+
+  def test_a_place_to_loop_is_lost_with_its_gpu
+    open do |rig, *engines|
+      looping(rig)
+      engines.each(&:hold)
+      a = ask(rig, 5, loop_passes: 3, max_tokens: 5)
+      rig.wait_until { engines.sum { |e| e.requests.size } == 1 }
+      gpu = engines.index { |e| e.requests.size == 1 }
+      rig.post("/admin/gpus/#{gpu+1}/drain", '')
+      # The one that runs there is in nobody's way.
+      b = ask(rig, 5, loop_passes: 3, max_tokens: 5)
+      rig.wait_until { engines[1-gpu].requests.size == 1 }
+      assert_equal 'loop_busy', rig.chat('Hi', loop_passes: 3).error['code']
+      engines.each(&:release)
+      assert_equal [200, 200], [a, b].map { |t| t.value.code }
+    end
+  end
 end

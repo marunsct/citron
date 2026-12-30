@@ -107,6 +107,7 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 | --- | --- | --- |
 | `--listen [ENDPOINT]` | Serve HTTP on PORT or HOST:PORT. Without it, citron answers one prompt from stdin. A port alone binds to loopback. | 127.0.0.1:8080 |
 | `--model-id NAME` | Model ID that the API reports. | from the GGUF |
+| `--admin-token TOKEN` | Let whoever sends it use /admin. From anywhere, as Authorization: Bearer TOKEN; without this option /admin answers only on this machine. /admin takes GPUs out of service and back. Other users of the machine can read a command line, so prefer a config file. See docs/operations.md. | this machine only |
 
 ## Logging
 

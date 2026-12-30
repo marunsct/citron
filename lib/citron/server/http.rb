@@ -27,7 +27,7 @@ module Citron
         server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
           DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
             'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
-        %w[/v1 /props /slots /health /tools /metrics /stats /dashboard].each do |prefix|
+        %w[/v1 /props /slots /health /tools /metrics /stats /dashboard /admin].each do |prefix|
           server.mount_proc(prefix) { |req,res| handle(req,res) }
         end
         server.mount_proc('/') { |req,res| handle(req,res) } unless ui
@@ -63,6 +63,7 @@ module Citron
                    return export_requests(req, res)
                  when '/stats/misses/text' then return miss_texts(req, res)
                  when '/slots' then slots
+                 when %r{\A/admin/} then return admin(req, res)
                  when '/v1/cache/release' then return release_cache(req, res)
                  when '/v1/models' then {object: 'list', data: [model]}
                  when "/v1/models/#{@name}" then model
