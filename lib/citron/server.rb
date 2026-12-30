@@ -1,6 +1,8 @@
 require_relative '../citron'
 require_relative 'timings'
 require_relative 'server/boot'
+require_relative 'server/service'
+require_relative 'server/refusals'
 require_relative 'server/http'
 require_relative 'server/props'
 require_relative 'server/stats'
@@ -13,6 +15,8 @@ module Citron
     Timings = Citron::Timings
 
     include Boot
+    include Service
+    include Refusals
     include Http
     include Props
     include Stats

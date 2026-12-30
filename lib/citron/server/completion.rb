@@ -38,7 +38,8 @@ module Citron
     #                 passes; and for the encoder timings_per_token,
     #                 return_progress and include_usage
     #   extensions    citron's own request fields
-    Job = Struct.new(:id, :conversation, :ids, :sampling, :limit, :stream, :key, :header, :loops, :options, :extensions, keyword_init: true)
+    #   call          its Call, if it came over HTTP
+    Job = Struct.new(:id, :call, :conversation, :ids, :sampling, :limit, :stream, :key, :header, :loops, :options, :extensions, keyword_init: true)
 
     # Whether the budget ended the reasoning: past the budget, every token
     # of the thinking block (its </think> counted) was forced.
@@ -53,9 +54,13 @@ module Citron
       private
 
       # chat: whether data is a /v1/chat/completions request; otherwise it is
-      # a /v1/completions one.
-      def completion(req, res, data, chat)
+      # a /v1/completions one. call: what Http#handle knows of it.
+      def completion(req, res, data, chat, call = open_call(req, chat))
+        call.key = data['prompt_cache_key'] if data['prompt_cache_key'].is_a?(String)
         job = parse(data, chat, req)
+        job.id, job.call = call.id, call
+        call.parse_ms = ((monotonic - call.at) * 1000).round
+        call.prompt_tokens, call.key, call.stream = job.ids.size, job.key, job.stream
         launch(job, (chat ? Encoders::ChatCompletions : Encoders::Completions).new(@name), req, res)
       end
 
@@ -109,7 +114,9 @@ module Citron
         timings = Timings.new
         # Take a place in line before any response starts, so a full queue is a 503.
         if job.loops > 1
-          place = router.admit_loop or raise LoopRefused.new('every GPU already has a request with several passes; retry later', 'loop_busy', 503)
+          place = router.admit_loop
+          raise Scheduler::Unavailable, 'no GPU is available' if place.nil? && router.loop_slots.zero?
+          raise LoopRefused.new('every GPU already has a request with several passes; retry later', 'loop_busy', 503) unless place
         end
         begin
           ticket = job.loops > 1 ? @scheduler.enqueue(passable: true) : @scheduler.enqueue
@@ -131,44 +138,113 @@ module Citron
 
       # Wait for a slot and generate the reply there, giving encoder its
       # events on this thread. Returns what Encoder#finish takes.
+      #
+      # A request that loses its GPU before the client got any of the reply
+      # (Replica.fault?, or another request's failure reset it) goes to the
+      # front of the line and runs once more, on another GPU if there is one.
       def generate(job, encoder, timings, ticket, place, gone, on_position)
-        entry = {id: job.id, started: Time.now.to_f, key: job.key && Digest::SHA256.hexdigest(job.key)[0, 8],
+        entry = {id: job.id, started: Time.now.to_f, key: key_name(job.key),
                  effort: job.options[:effort], stream: job.stream, prompt_tokens: job.ids.size, limit: job.limit, timings: timings,
                  loop_passes: job.options[:passes]}
+        entry[:client_id] = job.call.client_id if job.call&.client_id
         # Shown on the dashboard while it runs; logged when it ends.
         track(entry)
+        job.call&.tracked = true
         router.start_loop(place) if place
-        reuse = job.options[:reuse]
-        routing = Router::Request.new(PromptCache.loop_key(job.key, job.loops), replicas.size > 1 && reuse ? PromptCache.chain(job.ids) : nil, reuse, job.loops)
-        plan = failure = nil
-        choose = lambda do |free|
-          plan = router.plan(free, routing)
-          router.begin_loop(place, plan.replica) if place && plan
-          plan&.replica
-        end
-        ticket.run(cancelled: gone, on_position: on_position, choose: choose) do |group|
-          replica = replicas.fetch(group)
-          entry[:gpu] = replica.label if replicas.size > 1
-          # The conversation sits idle on a busier GPU: park it in the shared
-          # store there, so that this one resumes it instead of prefilling.
-          replicas.fetch(plan.move_from).release(plan.slot, plan.key, plan.size) if plan&.move_from
-          # Prefill progress is written by the requesting thread, like tokens.
-          report = timings.on_progress
-          # Timings are read where they change, on the GPU thread. Progress
-          # events carry no timings, so now is optional.
-          deliver = ->(field, value, now = nil) { field.equal?(PROGRESS) ? report.call(value) : encoder.event(field, value, now) }
-          work = lambda do |pause, out|
-            timings.on_progress = report && ->(fields) { out.call(PROGRESS, fields) }
-            generate_on(replica, job, timings, ticket, entry, pause, out)
-          end
-          replica.run(job.sampling, job.ids, work, cancelled: gone, &deliver)
+        # Prefill progress is written by the requesting thread, like tokens.
+        report = timings.on_progress
+        failure = lost = nil
+        begin
+          run = Attempt.new(job, timings, ticket, place, entry, lost, false)
+          run_once(run, encoder, report, gone, on_position)
+        rescue StandardError => e
+          raise unless lost.nil? && (cause = rerun_cause(e, run))
+          lost = run.replica
+          warn "citron: #{job.id} runs again: #{cause == 'gpu_reset' ? e.message : e.full_message}"
+          ticket = @scheduler.requeue(ticket)
+          count_requeue(cause)
+          # Nothing of the lost run counts, whatever it had generated.
+          timings = Timings.new
+          live_lock.synchronize { entry.merge!(timings: timings, requeued: cause) }
+          encoder.start(job) unless job.stream
+          retry
         end
       rescue Exception => e
         failure = e
         raise
       ensure
+        ticket.cancel
         router.end_loop(place) if place
         untrack(entry, failure)
+      end
+
+      # One run of a request on a GPU. avoid: the replica that an earlier run
+      # was lost on; replica: the one this run got; delivered: whether the
+      # client may have got a part of the reply, or its connection failed.
+      Attempt = Struct.new(:job, :timings, :ticket, :place, :entry, :avoid, :delivered, :replica)
+
+      # Why a request that failed with error may run again, or nil.
+      def rerun_cause(error, run)
+        return if run.delivered || run.entry[:logged] || run.replica.nil? || @closing
+        return 'gpu_reset' if error.is_a?(PromptCache::Stale)
+        return unless Replica.fault?(error)
+        # The same GPU would only fail to load the model again.
+        return if error.is_a?(Replica::PrepareFailed) && !another_than(run.replica)
+        'gpu_failure'
+      end
+
+      def another_than(replica) = replicas.any? { |other| other.ready? && !other.equal?(replica) }
+
+      def run_once(run, encoder, report, gone, on_position)
+        job, place, entry = run.job, run.place, run.entry
+        reuse = job.options[:reuse]
+        routing = Router::Request.new(PromptCache.loop_key(job.key, job.loops), replicas.size > 1 && reuse ? PromptCache.chain(job.ids) : nil, reuse, job.loops)
+        plan = nil
+        # Called while the queue is locked: a plan it returns is always taken.
+        choose = lambda do |free|
+          free = free.reject { |index, _| index == run.avoid.index } if run.avoid && another_than(run.avoid)
+          plan = router.plan(free, routing) or next
+          router.claim_home(plan)
+          router.begin_loop(place, plan.replica) if place
+          plan.replica
+        end
+        run.ticket.run(cancelled: gone, on_position: on_position, choose: choose) do |group|
+          run.replica = replica = replicas.fetch(group)
+          entry[:gpu] = replica.label if replicas.size > 1
+          # The conversation sits idle on a busier GPU: park it in the shared
+          # store there, so that this one resumes it instead of prefilling.
+          replicas.fetch(plan.move_from).release(plan.slot, plan.key, plan.size) if plan.move_from
+          # Timings are read where they change, on the GPU thread. Progress
+          # events carry no timings, so now is optional.
+          deliver = lambda do |field, value, now = nil|
+            if field.equal?(PROGRESS)
+              begin
+                report.call(value)
+              rescue StandardError
+                run.delivered = true
+                raise
+              end
+            else
+              # A whole reply is only sent once it is finished.
+              run.delivered = job.stream
+              encoder.event(field, value, now)
+            end
+          end
+          work = lambda do |pause, out|
+            # From its first report on, the replica knows the slot as busy.
+            run.timings.on_progress = lambda do |fields|
+              router.release_home(plan)
+              out.call(PROGRESS, fields) if report
+            end
+            generate_on(replica, job, run.timings, run.ticket, entry, pause, out)
+          end
+          replica.run(job.sampling, job.ids, work, cancelled: gone, &deliver)
+        ensure
+          # Before the slot is free, and those that wait for either look.
+          router.leave_loop(place) if place
+        end
+      ensure
+        router.release_home(plan) if plan
       end
 
       # The part of a request that runs on replica's GPU thread: the reply,
@@ -362,10 +438,11 @@ module Citron
         rescue Errno::EPIPE, Errno::ECONNRESET, IOError, Scheduler::Cancelled, PromptCache::Cancelled
           # Closing the browser stream unwinds the active GPU request or leaves the queue.
           stream_error(encoder, Scheduler::Closed.new) if @closing
-        rescue Scheduler::Closed => e
+        rescue Scheduler::Full, PromptCache::Stale => e
+          # The server stops, no GPU is left, or this one was reset.
           stream_error(encoder, e)
         rescue StandardError => e
-          warn "citron: #{e.full_message}"
+          warn "citron: #{job.id}: #{e.full_message}"
           stream_error(encoder, e)
         ensure
           # WEBrick may never call the body when the client is already gone.
@@ -396,25 +473,29 @@ module Citron
       def untrack(entry, error)
         live_lock.synchronize { @live.delete(entry[:id]) }
         return if entry[:logged]
+        refusal = refusal_of(error)
+        count_refusal(refusal) if refusal
         status = case error
                  when nil then 'ok'
-                 when Scheduler::Full then 'rejected'
+                 when Scheduler::Closed then 'shutdown'
+                 when Scheduler::Full then 'refused'
                  when Scheduler::Cancelled, PromptCache::Cancelled, Errno::EPIPE, Errno::ECONNRESET, IOError
                    @closing ? 'shutdown' : 'cancelled'
-                 when Scheduler::Closed then 'shutdown'
+                 when PromptCache::Stale then 'reset'
                  else 'error'
                  end
         stats = entry[:timings].to_h rescue {}
-        log_request(entry, nil, nil, stats, false, status: status)
+        log_request(entry, nil, nil, stats, false, status: status, refusal: refusal, http: (503 if refusal))
       rescue StandardError
         nil
       end
 
       # One record per request for the dashboard and the 24 h log.
-      def log_request(entry, reason, usage, stats, ended, status: 'ok')
+      # outcome: more fields, of a request that did not end well.
+      def log_request(entry, reason, usage, stats, ended, status: 'ok', **outcome)
         reasoning = usage&.dig(:completion_tokens_details, :reasoning_tokens)
         prompt = stats[:cache_n].to_i + stats[:prompt_n].to_i
-        record = {id: entry[:id], status: status, finish_reason: reason, gpu: entry[:gpu], key: entry[:key], effort: entry[:effort],
+        record = {id: entry[:id], client_id: entry[:client_id], status: status, **outcome, requeued: entry[:requeued], finish_reason: reason, gpu: entry[:gpu], key: entry[:key], effort: entry[:effort],
                   stream: entry[:stream], duration_ms: ((Time.now.to_f - entry[:started]) * 1000).round,
                   queue_ms: stats[:queue_ms]&.round, prompt_tokens: prompt.positive? ? prompt : entry[:prompt_tokens],
                   cached_tokens: stats[:cache_n].to_i, prefill_tokens: stats[:prompt_n].to_i,

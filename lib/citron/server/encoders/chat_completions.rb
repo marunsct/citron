@@ -1,4 +1,5 @@
 require 'json'
+require_relative '../../prompt_cache'
 require_relative '../../scheduler'
 
 module Citron
@@ -20,6 +21,9 @@ module Citron
     #   keepalive(note)               something clients skip, while they wait
     #   error(e)                      instead of finish; e is Scheduler::Closed
     #                                 when the server is shutting down
+    #
+    # A request that lost its GPU before any of its reply was sent runs again:
+    # start is called once more, but for a streamed reply, which has begun.
     #
     # A reply that is not streamed fails before anything was sent, so
     # Http#handle answers for it. An encoder writes to out: the client's
@@ -66,10 +70,11 @@ module Citron
         end
 
         def error(e)
-          error = if e.is_a?(Scheduler::Closed)
-                    {type: 'server_error', code: 'shutting_down', message: 'The server is shutting down'}
-                  else
-                    {type: 'server_error', message: 'Inference failed'}
+          error = case e
+                  when Scheduler::Closed then {type: 'server_error', code: 'shutting_down', message: 'The server is shutting down'}
+                  when Scheduler::Unavailable then {type: 'server_error', code: 'unavailable', message: 'No GPU is in service'}
+                  when PromptCache::Stale then {type: 'server_error', code: 'gpu_reset', message: 'The GPU was reset; retry the request'}
+                  else {type: 'server_error', message: 'Inference failed'}
                   end
           send_event(error: error)
           done

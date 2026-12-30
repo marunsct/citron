@@ -5,6 +5,7 @@ require_relative '../replica'
 require_relative '../request_log'
 require_relative '../scheduler'
 require_relative '../slot_scheduler'
+require_relative 'service'
 
 module Citron
   class Server
@@ -84,6 +85,11 @@ module Citron
       # index, the tokens a slot holds and the slots; by default a PromptCache
       # with the options here. With another engine (test/support/fake_engine.rb)
       # the file at path need only hold a vocabulary.
+      # gpu_fail_after, gpu_retry: failures in a row that take a GPU out of
+      # service, and seconds between attempts to load it again (0: never, for
+      # either). retry_check: called with the replica before an attempt; false
+      # skips it, such as while another program holds the GPU's memory.
+      # retry_after: the Retry-After of a refused request, in seconds or :auto.
       def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: nil,
                      cache_limit: nil,
                      cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
@@ -91,12 +97,15 @@ module Citron
                      batch_speculate: false, cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
                      cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true, cache_disk_overflow: 0,
                      share_prefixes: true, stable_prefill: false, stable_draft_window: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS,
-                     loop_context: nil, loop_draft: true, config: nil, plan: nil, engine: nil, **sampling_options)
+                     loop_context: nil, loop_draft: true, config: nil, plan: nil, engine: nil,
+                     gpu_fail_after: Replica::FAIL_AFTER, gpu_retry: GPU_RETRY_SECONDS, retry_check: nil, retry_after: nil, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
         @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
         @started_at = Time.now
         @config, @plan = config, plan
-        @live, @live_lock = {}, Mutex.new
+        @live, @live_lock, @tally_lock = {}, Mutex.new, Mutex.new
+        @gpu_retry, @retry_check, @retry_after = gpu_retry, retry_check, retry_after
+        @service_lock, @load_lock, @service_changed = Mutex.new, Mutex.new, ConditionVariable.new
         @cache_disk_save, @shutdown_grace = cache_disk_save, shutdown_grace
         @stable_header = stable_header
         @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
@@ -153,8 +162,9 @@ module Citron
           idle = -> { cache.sync_step } if cache_sync
           # One GPU loads lazily on its first request, as before.
           Replica.new(i, cache, SlotScheduler.new(parallel, quantum: quantum, name: multi ? "citron-gpu#{gpu}" : 'citron-gpu', idle: idle),
-                      gpu_index: gpu, state: multi ? :loading : :ready)
+                      gpu_index: gpu, state: multi ? :loading : :ready, fail_after: gpu_fail_after)
         end
+        @replicas.each { |replica| replica.on_failed = method(:settle) }
         @router = Router.new(@replicas)
         # The queue admits requests in order, one per slot, into the replica
         # the router picks; that replica's slot scheduler then gives the
@@ -173,16 +183,18 @@ module Citron
       def load_replicas
         replicas.each do |replica|
           break if @closing
-          @scheduler.disable(replica.index) unless replica.load || @closing
-          @scheduler.changed
+          load_lock.synchronize { replica.load }
+          settle(replica) unless @closing
         end
       end
 
       def close
         @closing = true
+        stop_retrying
         persist_cache
         replicas.each(&:close)
         @loader&.join
+        @retrier&.join
         @store&.close
         @images&.close
         @request_log&.close

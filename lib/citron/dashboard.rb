@@ -26,7 +26,7 @@ module Citron
       requests = log.records(since: from, type: 'request')
       snapshots = log.records(since: from, type: 'snapshot')
       {now: now.round(3), model: server.model_name, started_at: server.started_at.to_f.round(3),
-       retention_hours: log.hours, log_dir: log.dir ? File.expand_path(log.dir) : nil, logged: log.size,
+       retention_hours: log.hours, log_dir: log.dir && File.basename(File.expand_path(log.dir)), logged: log.size,
        minutes: minutes, current: server.snapshot, live: server.live_requests,
        summary: summary(requests, minutes * 60),
        series: series(requests, snapshots, from, now),
@@ -107,6 +107,7 @@ module Citron
         end
       end
       requests.each do |r|
+        next if r['status'] == 'refused' # It never ran.
         t = r['t'].to_f
         i = ((t - from) / width).floor.clamp(0, BUCKETS - 1)
         finished[i] += 1
