@@ -91,6 +91,24 @@ class ServerBootTest < Minitest::Test
     end
   end
 
+  def test_the_media_type_is_read_in_any_case
+    ServerRig.open do |rig|
+      body = {messages: [{role: 'user', content: 'Hi'}]}
+      ['Application/JSON; charset=UTF-8', 'application/json ;charset=utf-8'].each do |type|
+        assert_equal 200, rig.post('/v1/chat/completions', body, 'Content-Type' => type).code, type
+      end
+      assert_equal 415, rig.post('/v1/chat/completions', body, 'Content-Type' => 'text/plain').code
+    end
+  end
+
+  def test_props_say_whether_images_are_accepted
+    ServerRig.open do |rig|
+      assert_equal false, rig.get('/props').json.dig('modalities', 'vision')
+      rig.app.instance_variable_set(:@images, Struct.new(:close).new)
+      assert_equal true, rig.get('/props').json.dig('modalities', 'vision')
+    end
+  end
+
   def test_a_full_queue_is_refused_while_others_run_and_wait
     ServerRig.open(queue_depth: 1) do |rig|
       rig.engine.hold

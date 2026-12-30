@@ -10,7 +10,7 @@ module Citron
          queue: {depth: @scheduler.depth, queued: @scheduler.queued},
          loop: loop_properties,
          replicas: replicas.map { |r| r.to_h.merge(processing: @scheduler.active(r.index)) },
-         modalities: {vision: false, audio: false, video: false},
+         modalities: {vision: !!@images, audio: false, video: false},
          chat_template: @model.metadata['tokenizer.chat_template'],
          chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
          default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed || -1,

@@ -36,4 +36,13 @@ class NativeTest < Minitest::Test
       assert_raises(IOError) { view[0, 1] }
     end
   end
+
+  # The message names options that exist.
+  def test_a_full_gpu_names_the_options_that_shrink_it
+    error = assert_raises(RuntimeError) { Citron::Compute.check(Citron::Compute::OUT_OF_DEVICE_MEMORY) }
+    help = File.read(File.expand_path('../bin/citron', __dir__))
+    named = error.message.scan(/--[a-z-]+/)
+    assert_includes named, '--loop-on-request'
+    named.each { |flag| assert_includes help, "'#{flag} " }
+  end
 end

@@ -64,7 +64,7 @@ module Citron
                  when "/v1/models/#{@name}" then model
                  when '/v1/chat/completions', '/v1/completions'
                    return error(res, 405, 'Use POST') unless method == 'POST'
-                   return error(res, 415, 'Expected application/json') unless req['content-type'].to_s.split(';').first == 'application/json'
+                   return error(res, 415, 'Expected application/json') unless req['content-type'].to_s.split(';').first.to_s.strip.downcase == 'application/json'
                    data = JSON.parse(request_body(req))
                    raise RequestError, 'expected a JSON object' unless data.is_a?(Hash)
                    return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
