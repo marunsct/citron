@@ -206,7 +206,8 @@ class DrainTest < Minitest::Test
     open do |rig, *|
       as = ->(method, path, headers) { rig.public_send(method, path, *('{}' if method == :post), headers) }
       # Another name for this machine: a page whose name was made to point here.
-      [{'Host' => 'evil.example'}, {'X-Forwarded-For' => '10.0.0.1'}].each do |headers|
+      proxied = %w[X-Forwarded-For X-Forwarded-Host X-Real-IP Forwarded Via].map { |name| {name => '10.0.0.1'} } << {'X-Forwarded-Proto' => 'https'}
+      [{'Host' => 'evil.example'}, *proxied].each do |headers|
         assert_equal [403, 'unauthorized'], refusal(as.(:get, '/admin/gpus', headers))
         assert_equal [403, 'unauthorized'], refusal(as.(:post, '/admin/gpus/2/drain', headers))
       end
@@ -217,6 +218,15 @@ class DrainTest < Minitest::Test
       assert_equal [404, 404], [rig.get('/admin/other').code, admin(rig, 'explode').code]
       assert_includes rig.get('/props').json['citron']['features'], 'admin_gpus'
       assert_equal %w[ready ready], states(rig)
+    end
+    # A proxy that adds no header looks like this machine.
+    open(allow_host: ['citron.example']) do |rig, *|
+      assert_equal [403, 'unauthorized'], refusal(rig.get('/admin/gpus'))
+      assert_equal [403, 'unauthorized'], refusal(admin(rig, 'drain'))
+      assert_match(/--admin-token/, rig.get('/admin/gpus').error['message'])
+    end
+    open(admin_token: 's3cret', allow_host: ['citron.example']) do |rig, *|
+      assert_equal 200, rig.get('/admin/gpus', 'Authorization' => 'Bearer s3cret').code
     end
     open(admin_token: 's3cret') do |rig, *|
       assert_equal [401, 'unauthorized'], refusal(rig.get('/admin/gpus'))

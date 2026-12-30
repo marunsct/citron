@@ -93,7 +93,7 @@ It may also label requests, such as with the run or the stage they belong to: wi
 | Status | `code` | Meaning |
 | --- | --- | --- |
 | 401 | `unauthorized` | The `--admin-token` is missing or wrong; without one, the `--api-key` |
-| 403 | `unauthorized` | Without `--admin-token`, only the machine itself may ask |
+| 403 | `unauthorized` | Without `--admin-token`, only the machine itself may ask, and with `--allow-host` nobody |
 | 404 | `not_found` | The server has no such GPU |
 | 409 | `last_gpu` | No other GPU is ready; `?force=1` drains it all the same |
 | 409 | `gpu_stopped` | The GPU's thread has ended; only a restart of the server brings it back |
@@ -160,4 +160,4 @@ Agents that start at the same time with the same opening each prefill it. To pre
 
 The request log also has `history_tokens` (how long the history was), `discarded_tokens` (how much of it lies past the divergence), `openings` (hashes of the first 2K, 4K, 8K and 16K tokens) and `tokenize_ms`.
 
-`GET /stats/misses/text` returns the last 50 misses, newest first, with 24 tokens of text `before` the divergence and the `old` and `new` text after it. It needs `--cache-explain-text`, and since it quotes prompts it answers only on the server's machine and not through a proxy (403 otherwise).
+`GET /stats/misses/text` returns the last 50 misses, newest first, with 24 tokens of text `before` the divergence and the `old` and `new` text after it. It needs `--cache-explain-text`, and since it quotes prompts it answers only on the server's machine, not through a proxy and not with `--allow-host` (403 otherwise).

@@ -111,9 +111,9 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 | `--api-key KEY` | Ask every request for this key. As a bearer token, as x-api-key, or in a browser as the password (the user name does not matter). GET /health needs none. Other users of this machine can read a command line: prefer --api-key-file, or the config file. | off |
 | `--api-key-file FILE` | The same, with the key in a file. The whole file is the key, without the blanks around it. | off |
 | `--[no-]check-host` | Refuse requests for a host name that is not ours. This stops a web page that makes its own name resolve to this machine. Ours are localhost, 127.0.0.1, [::1], the address that a request came to, the --listen host and those of --allow-host. Without it such requests are served, logged once per name and counted in citron_foreign_host_requests_total. | off |
-| `--allow-host NAME[,NAME...]` | Host names that are ours too. Such as the name that a reverse proxy passes on: --allow-host citron.home.arpa. May be given again to add more. | none |
+| `--allow-host NAME[,NAME...]` | Host names that are ours too. Such as the name that a reverse proxy passes on: --allow-host citron.home.arpa. May be given again to add more. /admin then needs --admin-token, because a request that a proxy passes on can look like one from this machine. | none |
 | `--sse-keepalive SECONDS` | Keep-alive on streams silent for so long. 15 for /v1/messages and /v1/responses, 0 (never) for the others. It is there so that a client or a proxy does not give up on a request that waits or prefills. | 15 for newer APIs |
-| `--admin-token TOKEN` | Let whoever sends it use /admin. From anywhere, as Authorization: Bearer TOKEN; without this option /admin answers only on this machine. /admin takes GPUs out of service and back. Other users of the machine can read a command line, so prefer a config file. See docs/operations.md. | this machine only |
+| `--admin-token TOKEN` | Let whoever sends it use /admin. From anywhere, as Authorization: Bearer TOKEN; without this option /admin answers only on this machine, and not with --allow-host. Set it behind a reverse proxy. /admin takes GPUs out of service and back. Other users of the machine can read a command line, so prefer a config file. See docs/operations.md. | this machine only |
 
 ## Logging
 

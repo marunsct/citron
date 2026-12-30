@@ -68,7 +68,7 @@ module Citron
 
       # GET /stats/misses/text: the text around the last cache misses, newest
       # first (--cache-explain-text). It quotes prompts, so only this
-      # machine may read it, and not through a proxy.
+      # machine may read it, as it may use /admin (#local?).
       def miss_texts(req, res)
         return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(req.request_method)
         texts = cache_store&.stats&.texts
@@ -84,13 +84,16 @@ module Citron
       end
 
       LOOPBACK = /\A(?:127(?:\.\d+){3}|::1|::ffff:127(?:\.\d+){3})\z/
+      PROXY_HEADERS = %w[x-forwarded-for x-forwarded-host x-forwarded-proto x-real-ip forwarded via].freeze
       LOCAL_HOST = /\A(?:localhost|127(?:\.\d+){3}|\[::1\])(?::\d+)?\z/i
 
       # Whether a request comes from this machine. A web page that made its
-      # own name resolve to this address still sends that name as Host.
+      # own name resolve to this address still sends that name as Host. A
+      # reverse proxy on this machine looks like it too, unless it says whom it
+      # speaks for; with --allow-host there is one, whatever it says.
       def local?(req)
         address = req.respond_to?(:peeraddr) ? req.peeraddr&.last.to_s : ''
-        LOOPBACK.match?(address) && LOCAL_HOST.match?(req['host'].to_s) && !req['x-forwarded-for'] && !req['forwarded']
+        LOOPBACK.match?(address) && LOCAL_HOST.match?(req['host'].to_s) && Array(@allow_host).empty? && PROXY_HEADERS.none? { |name| req[name] }
       end
     end
   end

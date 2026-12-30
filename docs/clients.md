@@ -40,6 +40,7 @@ Where a client asks for a model by a name of its own that you cannot change, sta
 * **`output_config.format`** needs `--guided-output`, and is refused otherwise.
 * **Images** need `--mmproj`. Without it, and for images given as a link, a note in the prompt says that an image was there. PDFs become such a note too.
 * `stop_sequences`: the first four count.
+* **An assistant message at the end** is the start of the reply: the model writes on from there, and the answer has only what it adds. That is without thinking and without `output_config.format`; with either, the message counts as a finished turn, and a new one begins.
 * `POST /v1/messages/count_tokens` counts a request's tokens without running it, also of one that is too long.
 
 `usage.input_tokens` counts only what the cache did not serve; `cache_read_input_tokens` has the rest.
@@ -68,7 +69,7 @@ wire_api = "responses"
 
 ## What both do for the prompt cache
 
-A reply that comes back in the next request is put into the prompt as the very tokens that were generated, so the cache holds up to the end of the last reply. Citron keeps the tokens of recent replies for this in memory (32 MiB at most) and recognizes a reply by its text, its reasoning and its calls. A reply that it no longer has, such as after a restart, or that the client changed, is rendered from what the client sent; the conversation then misses the cache once from there on.
+A reply that comes back in the next request is put into the prompt as the very tokens that were generated, so the cache holds up to the end of the last reply. Citron keeps the tokens of recent replies for this in memory (32 MiB at most) and recognizes a reply by its text, its reasoning, its calls and all that was said before it. A reply that it no longer has, such as after a restart, or that the client changed, or before which it changed something, is rendered from what the client sent; the conversation then misses the cache once from there on.
 
 Results of parallel tool calls go into the prompt in the order of the calls, whatever order they came in, because the model tells them apart by that order.
 
@@ -95,6 +96,6 @@ bin/citron --listen 0.0.0.0:8080 --api-key-file ~/.config/citron.key --model MOD
 
 The key opens everything but `/admin`, which takes GPUs out of service: that also needs the machine itself, or the `--admin-token` instead of the key ([operations.md](operations.md#who-may-do-this)).
 
-The key travels unencrypted. Beyond a network you trust, put a reverse proxy with TLS in front.
+The key travels unencrypted. Beyond a network you trust, put a reverse proxy with TLS in front, and give the server the proxy's host name with `--allow-host NAME`: `/admin` then needs `--admin-token`. Without either, a proxy on the same machine that adds no header of its own (`X-Forwarded-For`, `X-Real-IP`, `Via` and the like) looks like the machine itself, and whoever has the key can take your GPUs out of service.
 
 A server bound to loopback can still be reached by a web page that you visit, if the page makes its own host name resolve to `127.0.0.1`. `--check-host` refuses requests that name such a host (`421`). Without it they are served, logged once for each name, and counted in `citron_foreign_host_requests_total`; if that stays 0, `--check-host` is safe to turn on. A reverse proxy that passes on the host name of its own needs `--allow-host NAME`.

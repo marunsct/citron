@@ -38,7 +38,9 @@ What happens to its conversations: one that sits idle there moves to another GPU
 
 ### Who may do this
 
-`/admin` answers only requests from the machine itself: from a loopback address, for a host name such as `localhost`, and not through a proxy. Others get `403`.
+`/admin` answers only requests from the machine itself: from a loopback address, for a host name such as `localhost`, and without a header that a proxy adds (`X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `Forwarded`, `Via`). Others get `403`.
+
+A reverse proxy on the same machine that adds none of these headers cannot be told from you. **Behind a proxy, set `--admin-token`.** With `--allow-host` the server takes it that there is one, and `/admin` answers nobody without the token.
 
 On a server with an `--api-key` they need the key, too.
 
