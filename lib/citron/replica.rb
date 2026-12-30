@@ -98,8 +98,11 @@ module Citron
   # --gpu should name the GPU on the fastest link first.
   class Router
     # What the router knows of a request: its key, PromptCache.chain of its
-    # prompt, and whether it may reuse cached tokens at all.
-    Request = Struct.new(:key, :chain, :reuse)
+    # prompt, whether it may reuse cached tokens at all, and how many passes
+    # it runs through the looped layers (nil for one).
+    Request = Struct.new(:key, :chain, :reuse, :loops) do
+      def looped? = !loops.nil? && loops > 1
+    end
     # move_from: the replica (and slot) to park the conversation from first.
     Plan = Struct.new(:replica, :move_from, :slot, :key, :size)
     MOVE_MARGIN = 2
@@ -107,15 +110,49 @@ module Citron
 
     def initialize(replicas)
       @replicas = replicas
+      @loop_lock = Mutex.new
+      @places = []
     end
+
+    # Each replica runs one looped request at a time. A request takes a place
+    # before it queues (nil when none is left, so that the caller can refuse
+    # it at once), says when it starts to wait and which replica it got, and
+    # gives the place back. One that never starts, because its response was
+    # dropped, loses the place after CLAIM_TIMEOUT seconds, somewhat later
+    # than its place in line (Scheduler's claim_timeout).
+    Place = Struct.new(:at, :started, :replica)
+    CLAIM_TIMEOUT = 15
+
+    def admit_loop
+      @loop_lock.synchronize do
+        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        @places.reject! { |place| !place.started && now - place.at > CLAIM_TIMEOUT }
+        next if @places.size >= loop_slots
+        @places << (place = Place.new(now, false, nil))
+        place
+      end
+    end
+
+    def start_loop(place) = @loop_lock.synchronize { place.started = true }
+    def begin_loop(place, index) = @loop_lock.synchronize { place.replica = index }
+    def end_loop(place) = @loop_lock.synchronize { @places.delete_if { |other| other.equal?(place) } }
+
+    def loop_slots = @replicas.count { |replica| !replica.failed? }
+    # Looped requests that wait or run.
+    def looping = @loop_lock.synchronize { @places.size }
 
     # free: [[replica index, busy slots], ...] as Scheduler passes them.
     def choose(free, request = nil) = plan(free, request)&.replica
 
     def plan(free, request = nil)
       busy = free.select { |index, _| @replicas.fetch(index).ready? }.to_h
+      if request&.looped?
+        taken = @loop_lock.synchronize { @places.filter_map(&:replica) }
+        busy = busy.except(*taken)
+      end
       return if busy.empty?
-      least = busy.min_by { |index, n| [n, index] }.first
+      # A new looped conversation rather goes where none has to make way.
+      least = busy.min_by { |index, n| [n, request&.looped? && holds_loop?(index) ? 1 : 0, index] }.first
       home, resident = home(request) if request&.reuse
       # A home without a free slot cannot hold it idle any more.
       return Plan.new(least) unless home && busy.key?(home)
@@ -125,13 +162,15 @@ module Citron
 
     private
 
+    def holds_loop?(index) = @replicas.fetch(index).residents.any? { |r| (r.loops || 1) > 1 && r.size.positive? }
+
     # The replica and slot that hold the request's conversation idle.
     def home(request)
       best = keyed = nil
       @replicas.each_with_index do |replica, index|
         next unless replica.ready?
         replica.residents.each do |r|
-          next if r.busy || r.size.zero?
+          next if r.busy || r.size.zero? || (r.loops || 1) != (request.loops || 1)
           if request.key
             next unless r.key == request.key
             # Agents sharing a key keep a branch each: the longest match wins.

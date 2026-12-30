@@ -10,6 +10,40 @@ class SchedulerTest < Minitest::Test
     end
   end
 
+  # A request that needs a slot in one group lets later ones use the other,
+  # and is first again as soon as any slot is freed.
+  def test_a_passable_request_does_not_hold_up_those_behind_it
+    s = Citron::Scheduler.new(slots: [1, 1], depth: 8, poll: 5)
+    gates = Array.new(2) { Queue.new }
+    order = Queue.new
+    any = ->(free) { free.first.first }
+    holder = s.enqueue
+    holding = Thread.new { holder.run(choose: ->(_) { 1 }) { gates[1].pop } }
+    wait_until { s.active(1) == 1 }
+    picky = s.enqueue(passable: true)
+    waiting = Thread.new { picky.run(choose: ->(free) { 1 if free.to_h.key?(1) }) { |g| order << [:picky, g] } }
+    wait_until { picky.declined }
+    2.times do |i|
+      ticket = s.enqueue
+      ticket.run(choose: any) { |g| order << [i, g] }
+    end
+    assert_equal [[0, 0], [1, 0]], Array.new(2) { order.pop }
+    # Behind it again: both groups are full when the next one queues.
+    blocker = s.enqueue
+    blocking = Thread.new { blocker.run(choose: any) { gates[0].pop } }
+    wait_until { s.active == 2 }
+    late = s.enqueue
+    later = Thread.new { late.run(choose: any) { |g| order << [:late, g] } }
+    gates[1] << :go
+    assert_equal [:picky, 1], order.pop
+    assert_equal :late, order.pop.first
+    gates[0] << :go
+    [holding, waiting, blocking, later].each(&:join)
+    refute s.busy?
+    # An ordinary request still holds its place.
+    refute s.enqueue.passable
+  end
+
   def test_runs_in_arrival_order_one_at_a_time
     s = Citron::Scheduler.new(depth: 8, poll: 0.01)
     gate = Queue.new
