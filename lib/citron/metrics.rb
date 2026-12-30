@@ -43,8 +43,8 @@ module Citron
 
     def initialize
       @lock = Mutex.new
-      @histograms = HISTOGRAMS.transform_values { |_, bounds, _, _| Histogram.new(bounds) }
-      @stalls = Histogram.new(STALLS.last)
+      @histograms = HISTOGRAMS.to_h { |name, (_, bounds)| [name, Histogram.new(bounds, labelled: name == :request_setup_seconds)] }
+      @stalls = Histogram.new(STALLS.last, labelled: true)
       @phases = PHASES.to_h { |phase| [phase, 0.0] }
       @finished = FINISHED.to_h { |pair| [pair, 0] }
     end

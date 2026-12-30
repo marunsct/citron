@@ -13,8 +13,10 @@ class MetricsTest < Minitest::Test
   end
 
   def test_a_histogram_keeps_a_series_for_each_label
-    h = Citron::Histogram.new([1])
-    assert_equal [0, 0, 0.0, 0], h.samples.map(&:last)
+    assert_equal [0, 0, 0.0, 0], Citron::Histogram.new([1]).samples.map(&:last)
+    h = Citron::Histogram.new([1], labelled: true)
+    # A series without the label would end with the first value.
+    assert_empty h.samples
     h.add(2, {path: 'live'})
     h.add(1, {path: 'none'})
     assert_equal [['_count', {path: 'live'}, 1], ['_count', {path: 'none'}, 1]], h.samples.select { |suffix, *| suffix == '_count' }
