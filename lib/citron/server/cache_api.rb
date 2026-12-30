@@ -33,8 +33,22 @@ module Citron
         raise RequestError.new('citron must be an object', param: 'citron') unless fields.is_a?(Hash)
         pin = fields.fetch('cache_pin', false)
         raise RequestError.new('citron.cache_pin must be boolean', param: 'citron.cache_pin') unless [true, false].include?(pin)
+        raise RequestError.new('citron.label must be a string', param: 'citron.label') unless [nil, String].any? { |type| type === fields['label'] }
         fields
       end
+
+      # What the client calls a request, to find it in the request log: the
+      # X-Citron-Label header, citron.label or OpenAI's user, whichever comes
+      # first. Printable characters, at most LABEL_LENGTH of them.
+      def label_of(data, headers)
+        own = data['citron']
+        label = [headers['x-citron-label'], (own['label'] if own.is_a?(Hash)), data['user']].find { |text| text.is_a?(String) && !text.strip.empty? }
+        return unless label
+        label = label.dup.force_encoding(Encoding::UTF_8).scrub('').gsub(/[^[:print:]]/, '').strip[0, LABEL_LENGTH]
+        label unless label.empty?
+      end
+
+      LABEL_LENGTH = 64
 
       # The tokens of a prompt that citron.cache_pin keeps for every
       # conversation that opens the same way: all but the reply's opening,

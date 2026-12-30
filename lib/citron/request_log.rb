@@ -16,6 +16,9 @@ module Citron
     # Records kept in memory, at most (about 1 KB each).
     MEMORY_LIMIT = 200_000
     SNAPSHOT_SECONDS = 60
+    # The v of the records written now. Those without one lack the time
+    # fields of docs/observability.md, which came with 2.
+    VERSION = 2
     PATTERN = /\A(requests|server)-(\d{8})-(\d{2})\.(jsonl|log)\z/
 
     attr_reader :dir, :hours

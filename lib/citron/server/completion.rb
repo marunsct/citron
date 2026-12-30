@@ -66,6 +66,7 @@ module Citron
       # a /v1/completions one. call: what Http#handle knows of it.
       def completion(req, res, data, chat, call = open_call(req, chat))
         call.key = data['prompt_cache_key'] if data['prompt_cache_key'].is_a?(String)
+        call.label = label_of(data, req)
         job = parse(data, chat, req)
         job.id, job.call = call.id, call
         call.parse_ms = ((monotonic - call.at) * 1000).round
@@ -137,6 +138,7 @@ module Citron
       def launch(job, encoder, req, res)
         remember_header(PromptCache.loop_key(job.key, job.loops), job.sampling.header_effort) if job.conversation && job.options[:reuse]
         timings = Timings.new
+        timings.arrived(job.call.at * 1000) if job.call
         # Take a place in line before any response starts, so a full queue is a 503.
         if job.loops > 1
           place = router.admit_loop
@@ -151,6 +153,7 @@ module Citron
           router.end_loop(place) if place
           raise
         end
+        timings.enqueued(ticket.enqueued_at)
         socket = req.instance_variable_get(:@socket) if req.instance_variable_defined?(:@socket)
         gone = -> { Server.disconnected?(socket) }
         run = ->(on_position = nil) { generate(job, encoder, timings, ticket, place, gone, on_position) }
@@ -173,7 +176,7 @@ module Citron
         entry = {id: job.id, started: Time.now.to_f, key: key_name(job.key),
                  effort: job.options[:effort], stream: job.stream, prompt_tokens: job.ids.size, limit: job.limit, timings: timings,
                  loop_passes: job.options[:passes], openings: openings(job.ids), tokenize_ms: job.options[:tokenize_ms]}
-        entry[:client_id] = job.call.client_id if job.call&.client_id
+        entry.merge!({client_id: job.call.client_id, label: job.call.label}.compact) if job.call
         # Shown on the dashboard while it runs; logged when it ends.
         track(entry)
         job.call&.tracked = true
@@ -191,8 +194,8 @@ module Citron
           warn "citron: #{job.id} runs again: #{cause == 'gpu_reset' ? e.message : e.full_message}"
           ticket = @scheduler.requeue(ticket)
           count_requeue(cause)
-          # Nothing of the lost run counts, whatever it had generated.
-          timings = Timings.new
+          # Nothing of the lost run counts, whatever it had generated, but its time.
+          timings = timings.again
           live_lock.synchronize { entry.merge!(timings: timings, requeued: cause) }
           encoder.start(job) unless job.stream
           retry
@@ -251,13 +254,14 @@ module Citron
           plan.replica
         end
         run.ticket.run(cancelled: gone, on_position: on_position, choose: choose) do |group|
+          run.timings.granted(run.ticket.wait_ms)
           run.replica = replica = replicas.fetch(group)
           entry[:gpu] = replica.label if replicas.size > 1
           job = fit_to_slot(job, replica.capacity)
           entry[:limit] = job.limit
           # The conversation sits idle on a busier GPU: park it in the shared
           # store there, so that this one resumes it instead of prefilling.
-          replicas.fetch(plan.move_from).release(plan.slot, plan.key, plan.size) if plan.move_from
+          run.timings.moving { replicas.fetch(plan.move_from).release(plan.slot, plan.key, plan.size) } if plan.move_from
           # Timings are read where they change, on the GPU thread. Progress
           # events carry no timings, so now is optional.
           deliver = lambda do |field, value, now = nil|
@@ -282,7 +286,7 @@ module Citron
             end
             generate_on(replica, job, run.timings, run.ticket, entry, pause, out)
           end
-          replica.run(job.sampling, job.ids, work, cancelled: gone, &deliver)
+          replica.run(job.sampling, job.ids, work, cancelled: gone, meter: run.timings, &deliver)
         ensure
           # Before the slot is free, and those that wait for either look.
           router.leave_loop(place) if place
@@ -299,19 +303,20 @@ module Citron
         options[:guided]&.report&.reset
         reason, usage = run_completion(timings, job.ids, job.limit, options[:seed], job.sampling, options[:stops], job.conversation,
                                        options[:thinking], options[:reuse], job.key, pause, cache: replica.cache, header: job.header,
-                                       loops: job.loops, guided: options[:guided], cache_options: job.cache || {}) { |field,value| out.call(field,value,timings.to_h) }
+                                       loops: job.loops, guided: options[:guided], cache_options: job.cache || {}) { |field,value| out.call(field, value, (timings.to_h if options[:timings_per_token])) }
         reply_stats.add(reply, timings.draft_tally)
         if (failure = options[:guided]&.report&.failed)
           warn "citron #{job.id}: guided output failed: #{failure}"
           raise RequestError.new('the model gave no continuation that the requested format allows', code: 'guided_output_failed', status: 500)
         end
-        stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
+        account = timings.account
+        stats = timings.to_h.merge(queue_ms: ticket.wait_ms, **account.slice(*TIMING_FIELDS).transform_values { |v| tenths(v) })
         stats[:gpu] = replica.gpu_index if replicas.size > 1
         stats[:loop_passes] = options[:passes]
         ended = Server.budget_ended?(options[:budget], usage)
         record_generation(stats, usage, ended)
         stats[:citron] = {guided: reply.guided_to_h} if reply.guided
-        entry[:logged] = log_request(entry, reason, usage, stats, ended)
+        entry[:logged] = log_request(entry, reason, usage, stats, ended, account)
         warn request_line(job.id, replicas.size > 1 ? replica.label : nil, ticket.wait_ms, stats, timings, job.key, options[:effort],
                           usage, job.ids, ended)
         [reason, usage, stats]
@@ -571,6 +576,8 @@ module Citron
 
       def track(entry)
         entry[:started] = Time.now.to_f
+        # How long ago it arrived, a run that lost its GPU and all else included.
+        entry[:arrived] = entry[:started] - entry[:timings].account[:duration_ms]/1000
         live_lock.synchronize { (@live ||= {})[entry[:id]] = entry }
       end
 
@@ -589,35 +596,60 @@ module Citron
                  when PromptCache::Stale then 'reset'
                  else 'error'
                  end
-        stats = entry[:timings].to_h rescue {}
-        log_request(entry, nil, nil, stats, false, status: status, refusal: refusal, http: (503 if refusal))
+        timings = entry[:timings]
+        log_request(entry, nil, nil, timings.started? ? timings.to_h : {}, false, timings.account, status: status, refusal: refusal, http: (503 if refusal))
       rescue StandardError
         nil
       end
 
+      # Fields of TimeAccount#account that a reply's timings have too; the
+      # others stand there under llama-server's names, or are for the log.
+      TIMING_FIELDS = %i[parse_ms lost_ms move_ms gpu_wait_ms setup_ms setup_path setup_bytes prefill_own_ms decode_own_ms tail_ms
+                         blocked_setup_ms blocked_prefill_ms blocked_decode_ms ttft_ms ttfc_ms stalls stall_n stalled_ms slot rows_mean context_peak].freeze
+
+      # Times and means to one decimal, which is finer than they are worth.
+      def tenths(value)
+        case value
+        when Float then value.round(1)
+        when Array then value.map { |v| tenths(v) }
+        else value
+        end
+      end
+
       # One record per request for the dashboard and the 24 h log.
-      # outcome: more fields, of a request that did not end well.
-      def log_request(entry, reason, usage, stats, ended, status: 'ok', **outcome)
+      # account: TimeAccount#account when it ended. outcome: more fields, of a
+      # request that did not end well.
+      def log_request(entry, reason, usage, stats, ended, account = entry[:timings].account, status: 'ok', **outcome)
         reasoning = usage&.dig(:completion_tokens_details, :reasoning_tokens)
-        prompt = stats[:cache_n].to_i + stats[:prompt_n].to_i
-        cache = entry[:timings].cache_outcome if entry[:timings].respond_to?(:cache_outcome)
-        record = {id: entry[:id], client_id: entry[:client_id], status: status, **outcome, requeued: entry[:requeued], finish_reason: reason, gpu: entry[:gpu], key: entry[:key], effort: entry[:effort],
-                  stream: entry[:stream], duration_ms: ((Time.now.to_f - entry[:started]) * 1000).round,
-                  queue_ms: stats[:queue_ms]&.round, prompt_tokens: prompt.positive? ? prompt : entry[:prompt_tokens],
+        # A prompt that was not read to its end counts whole all the same.
+        prompt = entry[:timings].prompt_read? ? stats[:cache_n].to_i + stats[:prompt_n].to_i : 0
+        cache = entry[:timings].cache_outcome
+        time = account.transform_values { |v| tenths(v) }
+        record = {v: RequestLog::VERSION, arrived: entry[:arrived]&.round(3), label: entry[:label], id: entry[:id], client_id: entry[:client_id], status: status, **outcome, requeued: entry[:requeued], finish_reason: reason, gpu: entry[:gpu], key: entry[:key], effort: entry[:effort],
+                  stream: entry[:stream], duration_ms: account[:duration_ms].round,
+                  queue_ms: account[:queue_ms].round, prompt_tokens: prompt.positive? ? prompt : entry[:prompt_tokens],
                   cached_tokens: stats[:cache_n].to_i, prefill_tokens: stats[:prompt_n].to_i,
-                  prefill_ms: stats[:prompt_ms].to_f.round, prefill_per_second: stats[:prompt_per_second].to_f.round(1),
+                  prefill_ms: account[:prefill_ms].round, prefill_per_second: stats[:prompt_per_second].to_f.round(1),
                   generated_tokens: stats[:predicted_n].to_i, reasoning_tokens: reasoning, budget_ended: ended || nil,
-                  decode_ms: stats[:predicted_ms].to_f.round, decode_per_second: stats[:predicted_per_second].to_f.round(1),
+                  decode_ms: account[:decode_ms].round, decode_per_second: stats[:predicted_per_second].to_f.round(1),
                   cache_path: stats[:cache_path], cache_reason: stats[:cache_reason], cache_diverged_at: stats[:cache_diverged_at],
                   cache_restored_at: stats[:cache_restored_at], cache_part: stats[:cache_part], cache_cause: stats[:cache_cause],
                   cache_lost_tokens: stats[:cache_lost_tokens], history_tokens: cache&.history, discarded_tokens: cache&.discarded,
                   openings: (entry[:openings] unless entry[:openings].to_h.empty?), tokenize_ms: entry[:tokenize_ms], draft_n: stats[:draft_n], draft_accepted: stats[:draft_n_accepted],
                   draft_batched_n: stats[:draft_batched_n], loop_passes: (entry[:loop_passes] if entry[:loop_passes].to_i > 1),
-                  **reply_fields(entry[:timings])}
-        request_log.add(record.compact)
+                  **time.except(:duration_ms, :queue_ms, :prefill_ms, :decode_ms), **reply_fields(entry[:timings])}.compact
+        request_log.add(record)
+        count_request(record, account, entry[:timings].stalls)
         true
       rescue StandardError
         false
+      end
+
+      # The record is written: whatever goes wrong here must not repeat it.
+      def count_request(...)
+        metrics.request(...)
+      rescue StandardError => e
+        warn "citron: could not count a request: #{e.message}"
       end
 
       # What the reply held and what became of its drafts.
