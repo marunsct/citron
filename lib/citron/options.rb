@@ -310,6 +310,33 @@ module Citron
              help: 'Factor against tokens that appeared'
     end
 
+    group 'Replies' do
+      option 'thinking-guard', :switch, to: :server, default: false,
+             help: 'An end token while thinking starts the answer',
+             more: 'While a reply is still thinking, an end token closes the thinking block instead of ending the reply, so that an answer follows. See docs/output.md for this group.'
+      option 'reasoning-budget', Integer, arg: 'N', to: :server, shown: '-1', check: ->(v) { 'must be -1 or nonnegative' if v < -1 },
+             help: 'Reasoning tokens before the answer; -1 for no limit',
+             more: 'After them the thinking block is closed, for requests that do not set reasoning_budget_tokens.'
+      option 'answer-reserve', Integer, arg: 'N', to: :server, default: 1024, check: NONNEGATIVE,
+             help: 'Tokens that --thinking-guard keeps for the answer',
+             more: 'Of a reply\'s limit, or half of a small limit.'
+      option 'thinking-loop-detect', %w[off log act], arg: 'MODE', to: :server, default: 'log',
+             help: 'Reasoning that repeats itself: off, log or act',
+             more: 'log counts it; act closes the thinking block too.'
+      option 'tool-call-recovery', %w[off safe lenient], arg: 'MODE', to: :server, default: 'safe',
+             help: 'Tool calls with a missing tag: off, safe or lenient',
+             more: 'safe accepts a whole call without </tool_call> at the end of a reply; lenient also one without </function>, and calls written as JSON.'
+      option 'guided-output', :switch, to: :server, default: false,
+             help: 'Hold JSON answers and tool calls to a schema',
+             more: 'Accept response_format json_object and json_schema, and hold strict and required tool calls to their schemas, choosing among the 64 likeliest tokens.'
+      option 'guided-fallback', %w[fail relax], arg: 'MODE', to: :server, default: 'fail',
+             help: 'Where no token fits the format: fail or relax',
+             more: 'With --guided-output: fail the request, or go on unguided and report valid: false.'
+      option 'draft-copy', :switch, to: :server, default: false,
+             help: 'Also draft by copying from the conversation',
+             more: 'With --draft: a request that decodes alone also proposes what followed the last time its last tokens appeared.'
+    end
+
     group 'API and access' do
       option 'listen', String, arg: '[ENDPOINT]', parse: method(:parse_endpoint), bare: ['127.0.0.1', 8080], shown: '127.0.0.1:8080',
              help: 'Serve HTTP on PORT or HOST:PORT',

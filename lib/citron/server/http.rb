@@ -48,7 +48,7 @@ module Citron
                    return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
                    res['Content-Type'] = 'text/plain; version=0.0.4; charset=utf-8'
                    store = cache_store
-                   res.body = (store ? store.stats.prometheus(store.occupancy) : +'') + slot_metrics + Profile.prometheus
+                   res.body = (store ? store.stats.prometheus(store.occupancy) : +'') + slot_metrics + reply_stats.prometheus + Profile.prometheus
                    return
                  when '/tools' then []
                  when '/dashboard', '/dashboard/'
@@ -77,6 +77,7 @@ module Citron
                    raise RequestError, 'expected a JSON object' unless data.is_a?(Hash)
                    return decline(res, call, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
                    return completion(req, res, data, route == '/v1/chat/completions', call)
+                 when '/v1/chat/completions/control' then return control(req, res)
                  else return error(res, 404, 'Unknown endpoint')
                  end
         return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
