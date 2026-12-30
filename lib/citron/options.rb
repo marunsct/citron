@@ -484,11 +484,18 @@ module Citron
       given
     end
 
+    # Beginnings that were enough for these options, as OptionParser allows,
+    # until others came to share them. Neither help nor the docs list them.
+    SHORT = {'listen' => %w[lis list], 'context-size' => %w[con], 'slot-quantum' => %w[slo slot slot-], 'model-id' => %w[model-],
+             'presence-penalty' => %w[pres prese], 'reasoning-temperature' => %w[reasoning-]}.freeze
+
     def self.define(opts, option, given)
       types = option.valued? && option.type != String ? [option.type] : []
-      opts.on(*option.spellings, *types) do |value|
+      short = SHORT.fetch(option.name, []).map { |name| "--#{name}" }
+      opts.on(*option.spellings, *short, *types) do |value|
         given[option.name] = if value.nil?
-                               BARE
+                               # Said again, --listen keeps the endpoint it has.
+                               option.name == 'listen' ? given.fetch('listen', BARE) : BARE
                              else
                                value = option.parse.call(value) if option.parse
                                problem = option.check&.call(value)

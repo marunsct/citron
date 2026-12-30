@@ -65,6 +65,44 @@ class OptionsTest < Minitest::Test
     assert_equal expected, resolve(line).check!.generation_arguments
   end
 
+  # The first options, and the beginnings that OptionParser took for them. If a
+  # new option takes one of those away, it belongs in Options::SHORT.
+  BEFORE = %w[batch-decode batch-speculate cache-disk cache-disk-overflow cache-disk-save-seconds cache-disk-size cache-disk-ttl
+              cache-sessions cache-size cache-size-max cache-storage cache-sync context-size dflash2-adaptive dflash2-confidence
+              dflash2-width draft draft-batch-adapt draft-batch-min gpu langfix listen loop-draft loop-on-request looped max-output-tokens
+              min-p mmproj model model-id no-batch-decode no-batch-speculate no-cache-sync no-dflash2-adaptive no-draft-batch-adapt
+              no-loop-draft no-share-prefixes no-stable-header no-stable-prefill-draft-window parallel pin-prefixes prefill-batch
+              presence-penalty queue-depth raw-prompt reasoning reasoning-temperature repetition-penalty repetition-penaly request-log
+              request-log-hours seed share-prefixes shutdown-grace slot-quantum stable-header stable-prefill stable-prefill-draft-window
+              temperature top-k top-p].freeze
+
+  # Two that nobody should guess the meaning of: --no-cache-sync and
+  # --no-draft-batch-adapt.
+  SHARED = /\Ano-(c|dr)/
+
+  def test_short_forms_still_work
+    tried = 0
+    BEFORE.each do |name|
+      option = Options::BY_NAME[name.delete_prefix('no-')] || Options::BY_NAME.fetch(name.sub('penaly', 'penalty'))
+      value = {'gpu' => '1', 'reasoning' => 'low', 'cache-storage' => 'ram', 'stable-prefill' => '512', 'mmproj' => __FILE__}.fetch(option.name, '3')
+      (3..name.size).each do |size|
+        short = name[0, size]
+        next if short != name && short.match?(SHARED)
+        next unless short == name || BEFORE.one? { |other| other.start_with?(short) }
+        given = Options.parse(["--#{short}", *(value if option.valued?)])
+        assert_equal [option.name], given.keys, "--#{short}"
+        tried += 1
+      end
+    end
+    assert_operator tried, :>, 350
+    refute_match(/--(lis|list|slot|con)\b(?!-)/, Options.help)
+  end
+
+  def test_listen_said_twice_keeps_its_endpoint
+    ['--listen 2001 --model M --listen', '--listen --model M --listen 2001'].each { |line| assert_equal ['127.0.0.1', 2001], resolve(line)['listen'], line }
+    assert_equal ['127.0.0.1', 8080], resolve('--listen --model M --listen')['listen']
+  end
+
   def test_mistakes_on_the_command_line
     ['--listen 70000', '--listen a:b', '--gpu 1,1', '--gpu 1,', '--stable-prefill 100', '--loop-on-request 0', '--cache-sessions 0', '--context-size 0',
      '--mmproj /nope', '--bogus', '--parallel', '--reasoning loud', '--slots 0', '--slots 4x', '--slots x4', '--slots 1=4,1=5', 'extra'].each do |line|
