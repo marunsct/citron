@@ -15,14 +15,17 @@ At commit `595609a`, Citron achieved the following throughput (tokens/s) with 65
 
 ## Build
 
-Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The chat UI also requires the Ruby `webrick` gem.
+Install Ruby 3.2 or newer and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The server also requires the Ruby `webrick` gem (`bundle install` installs it, Rake and Minitest). The `glslc` of Ubuntu 24.04 (shaderc 2023.8) is too old for 12 of the shaders; the LunarG Vulkan SDK has a newer one.
 
 From the checkout, build Citron with the following commands:
 
 ```sh
 git submodule update --init
+rake doctor
 rake
 ```
+
+`rake doctor` checks the tools and libraries first and says what is missing. `rake test` runs the tests, which need no GPU and no model, and `rake gpu_checks` lists [those that do](docs/gpu-checks.md).
 
 We recommend using the GSQ-RCO models from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF). Save them with the names below:
 

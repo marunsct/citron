@@ -94,3 +94,17 @@ task sanitize: :submodule do
 ensure
   build_native
 end
+
+desc 'Check that the tools and libraries the build needs are here and able'
+task :doctor do
+  require_relative 'ext/citron/doctor'
+  checks = Citron::Doctor.new(__dir__).checks
+  checks.each { |check| puts format('%-5s %s: %s', {true => 'ok', false => 'FAIL', nil => 'note'}[check.ok], check.name, check.message) }
+  exit 1 if checks.any? { |check| check.ok == false }
+end
+
+desc 'Print the checks that need a GPU (docs/gpu-checks.md); RUN=1 runs them, ONLY=TEXT those whose title has it'
+task :gpu_checks do
+  require_relative 'ext/citron/gpu_checks'
+  Citron::GpuChecks.new(File.read(File.join(__dir__, 'docs/gpu-checks.md')), only: ENV['ONLY']).report(run: ENV['RUN'] == '1') or exit 1
+end
