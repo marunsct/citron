@@ -162,6 +162,7 @@ module Citron
 
     def limit = @hard
     def parked_bytes = @lock.synchronize { @entries.sum(&:bytes) }
+    def pin_bytes = @lock.synchronize { @pins.sum(&:bytes) }
 
     # Host bytes of the checkpoints that other caches (replicas) hold for
     # their resident conversations.

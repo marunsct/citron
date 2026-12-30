@@ -1449,13 +1449,16 @@ module Citron
         self.checkpoints = kept
         return
       end
-      held = parked_bytes + idle_checkpoint_bytes + @store.checkpoint_bytes(except: self)
-      full = -> { kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + held > budget }
-      if full.call
+      # Room for this conversation's checkpoints with what is parked in place,
+      # and without: thinned out, they are worth more than the oldest parked
+      # conversations, which #trim_parked then drops. Pins stay.
+      held = idle_checkpoint_bytes + @store.checkpoint_bytes(except: self) + @store.pin_bytes
+      full = ->(parked) { kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + held + parked > budget }
+      if full.call(parked_bytes)
         sparse = PromptCache.thin_checkpoints(kept.keys.select { |n| n % SPACING == 0 }, position)
         kept = kept.select { |n,_| sparse.include?(n) || n >= position - FINE_WINDOW }
       end
-      kept.shift while !kept.empty? && full.call
+      kept.shift while !kept.empty? && full.call(0)
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = snapshot
