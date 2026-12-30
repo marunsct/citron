@@ -389,12 +389,12 @@ module Citron
 
       def track(entry)
         entry[:started] = Time.now.to_f
-        (@live_lock ||= Mutex.new).synchronize { (@live ||= {})[entry[:id]] = entry }
+        live_lock.synchronize { (@live ||= {})[entry[:id]] = entry }
       end
 
       # A request that ended without a reply is logged too, with its status.
       def untrack(entry, error)
-        @live_lock.synchronize { @live.delete(entry[:id]) }
+        live_lock.synchronize { @live.delete(entry[:id]) }
         return if entry[:logged]
         status = case error
                  when nil then 'ok'

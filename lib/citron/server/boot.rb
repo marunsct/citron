@@ -81,6 +81,7 @@ module Citron
         # A directory, or a RequestLog that Server.listen made.
         @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
         @started_at = Time.now
+        @live, @live_lock = {}, Mutex.new
         @cache_disk_save, @shutdown_grace = cache_disk_save, shutdown_grace
         @stable_header = stable_header
         @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens

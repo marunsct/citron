@@ -9,7 +9,7 @@ module Citron
       def model_name = @name
 
       def live_requests
-        list = (@live_lock ||= Mutex.new).synchronize { (@live ||= {}).values.map(&:dup) }
+        list = live_lock.synchronize { (@live ||= {}).values.map(&:dup) }
         now = Time.now.to_f
         list.map do |entry|
           timings = entry.delete(:timings)
@@ -37,6 +37,10 @@ module Citron
       def start_snapshots = request_log.snapshots { snapshot }
 
       private
+
+      # Guards @live. Made when the server is: two first requests that each
+      # made their own would lose one of the entries.
+      def live_lock = @live_lock ||= Mutex.new
 
       # The store (and CacheStats) shared by every replica, if there is one.
       def cache_store
