@@ -53,6 +53,10 @@ module Citron
         {p50: sizes[(sizes.size-1)/2], p99: sizes[(0.99*(sizes.size-1)).round], max: sizes.last}
       end
 
+      # The most tokens that any of them held or brought, whatever became of
+      # it: a slot smaller than that would have refused it or cut it off.
+      def largest(requests) = requests.map { |r| [r['context_peak'].to_i, r['prompt_tokens'].to_i + r['generated_tokens'].to_i].max }.max
+
       # Requests that the cache did not serve whole, by what changed and in
       # which kind of message; the most tokens lost first. Records of older
       # servers have no cause: they are listed by their reason.

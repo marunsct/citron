@@ -31,6 +31,8 @@ module Citron
       FEW = 200
       LEAST_SECONDS = 2.0
       SHARE = 0.0005
+      # An answer that could not be made anew is good for so long again.
+      RETRY_SECONDS = 10.0
       # Windows kept; pages ask for four.
       ENTRIES = 8
 
@@ -40,14 +42,22 @@ module Citron
       end
 
       # What the block gave for name last, or gives now: [value, requests that
-      # it added up]. Callers who come meanwhile wait for the same answer.
-      def fetch(name, minutes)
+      # it added up]. Callers who come meanwhile wait for the same answer. If
+      # the block fails, its last answer stands; that has to say of when it is.
+      # points: how many the window has where that shows.
+      def fetch(name, minutes, points: BUCKETS)
         @lock.synchronize do
           value, till = @entries.delete([name, minutes])
           unless till && @clock.call < till
             started = @work.call
-            value, requests = gently { yield }
-            till = @clock.call + (requests <= FEW ? 0 : [LEAST_SECONDS, minutes*60.0/BUCKETS/2, (@work.call-started)/SHARE].max)
+            begin
+              value, requests = gently { yield }
+              till = @clock.call + (requests <= FEW ? 0 : [LEAST_SECONDS, minutes*60.0/points/2, (@work.call-started)/SHARE].max)
+            rescue StandardError => e
+              raise unless till
+              warn "citron: could not add up #{name} of #{minutes} minutes: #{e.message}"
+              till = @clock.call + RETRY_SECONDS
+            end
           end
           @entries[[name, minutes]] = [value, till]
           @entries.shift while @entries.size > ENTRIES
@@ -85,8 +95,9 @@ module Citron
        recent: log.records(since: now - minutes*60, type: 'request', limit: recent).reverse}
     end
 
-    # GET /stats/window: everything that the page shows about a window.
-    # current is as of now, the rest as of at.
+    # GET /stats/window: everything that the page shows about a window. What
+    # takes adding up all of its requests is as of at (Cache). The rest, which
+    # says whether anything is wrong, is as of now.
     def self.report(server, query = {})
       minutes = [window(query).first, (server.request_log.retention / 60).floor].min
       sums = server.stats_cache.fetch(:window, minutes) do
@@ -94,11 +105,35 @@ module Citron
         requests, snapshots, live, latest = read(server, now, minutes)
         [compute(server, now, minutes, requests, snapshots + [latest], live), requests.size]
       end
-      {**sums, current: server.snapshot}
+      window = {**sums.except(:cards, :day, :counted), **state(server, sums)}
+      window[:advice] = Advice.for({**window, day: sums[:day]}, server.settings)
+      window
     end
 
+    # How the server is and what became of its slots, its refusals and its
+    # memory in the window: from the counters, so that it costs next to nothing.
+    # sums: #compute, some time ago; only what the log got since is looked at.
+    def self.state(server, sums)
+      now = Time.now.to_f
+      from = now - sums[:minutes]*60
+      refused, snapshots = (sums[:counted] + counted(server.request_log.records(since: sums[:at])))
+                             .drop_while { |r| r['t'] < from-RequestLog::SNAPSHOT_SECONDS }.partition { |r| r['refusal'] }
+      current = server.snapshot
+      snapshots << JSON.parse(JSON.generate(t: now, **current))
+      used = Usage.totals(snapshots, from)
+      # The log has at most 60 refusals a minute, the counters have all.
+      logged = refused.filter_map { |r| r['refusal'] if r['t'] >= from }.tally
+      {now: now.round(3), health: server.health.last[:status], saturation: saturation(used, snapshots, sums[:cards]),
+       refused: used[:refusals].merge(logged) { |_, *counts| counts.max }.sort_by { |_, n| -n }.to_h, evictions: used[:evictions].to_h,
+       hardware: server.hardware, hardware_by: server.hardware_by, memory: snapshots.last.slice(*MEMORY).transform_keys(&:to_sym), current: current}
+    end
+    private_class_method :state
+
+    # The records that #state looks at.
+    def self.counted(records) = records.select { |r| r['refusal'] || r['type'] == 'snapshot' }
+    private_class_method :counted
+
     def self.compute(server, now, minutes, requests, snapshots, live)
-      from = now - minutes*60
       done = requests.select { |r| r['status'] == 'ok' }
       window = {at: now.round(3), minutes: minutes, covered_seconds: covered(server, now, minutes).round}
       # Let the GPU threads in between.
@@ -108,24 +143,39 @@ module Citron
       part.(:time_share, Requests.time_share(terms))
       part.(:slow_first_tokens, Requests.slow_first_tokens(done, terms))
       part.(:contexts, Requests.contexts(done))
-      used = Usage.totals(snapshots, from)
-      part.(:saturation, saturation(used, snapshots, done))
-      # The log has at most 60 refusals a minute, the counters have all.
-      logged = requests.filter_map { |r| r['refusal'] }.tally
-      window[:refused] = used[:refusals].merge(logged) { |_, *counts| counts.max }.sort_by { |_, n| -n }.to_h
-      window[:evictions] = used[:evictions].to_h
+      part.(:day, day(server, now))
+      part.(:cards, cards(done))
+      part.(:counted, counted(server.request_log.records(since: now-(minutes+1)*60)).select { |r| r['t'] < window[:at] })
       part.(:misses, Requests.misses(requests))
       %w[key label].each do |field|
         rows, count = Requests.groups(requests, field, terms)
         part.(:"#{field}s", {count: count, rows: rows})
       end
-      window[:hardware], window[:hardware_by] = server.hardware, server.hardware_by
-      window[:memory] = snapshots.last.slice(*MEMORY).transform_keys(&:to_sym)
       part.(:series, recent_series(requests, snapshots, live, now, minutes))
-      window[:advice] = Advice.for(window, server.settings)
       window
     end
     private_class_method :compute
+
+    DAY = 86_400
+
+    # What says how large slots have to be, whatever the window: the size of
+    # the largest request of the last 24 hours. seconds: how far back the log
+    # goes of these; ran: for how many of them a server ran.
+    def self.day(server, now)
+      records = server.request_log.records(since: now-DAY)
+      requests, snapshots = records.partition { |r| r['type'] == 'request' }
+      {seconds: covered(server, now, DAY/60).round, ran: snapshots.size*RequestLog::SNAPSHOT_SECONDS, requests: requests.size, largest: Requests.largest(requests)}
+    end
+    private_class_method :day
+
+    # Of the requests that each GPU finished: how many, and how fast the one in
+    # the middle decoded. nil: of all.
+    def self.cards(done)
+      done.group_by { |r| r['gpu'] }.merge(nil => done).transform_values do |mine|
+        {requests: mine.size, decode_per_second: percentiles(mine.filter_map { |r| r['decode_per_second'] if r['generated_tokens'].to_i > 1 })&.fetch(:p50)}
+      end
+    end
+    private_class_method :cards
 
     MEMORY = %w[store_limit_bytes store_budget_bytes store_bytes host_available_bytes host_floor_bytes].freeze
 
@@ -200,20 +250,19 @@ module Citron
     # How full the slots were, together and for each GPU of the server.
     # Shares are of the time that the counters cover. A GPU's phases are shares
     # of that time too, and what they leave out it was idle.
-    def self.saturation(used, snapshots, done)
+    def self.saturation(used, snapshots, cards)
       seconds, latest = used[:seconds], snapshots.last
       ratio = ->(part, whole) { part.fdiv(whole).round(4) if whole.to_f.positive? }
-      by_gpu = done.group_by { |r| r['gpu'] }
       gpus = latest['gpus'].map do |gpu|
         u = used[:gpus].fetch(gpu['label'], {})
-        mine = by_gpu[gpu['label']] || (latest['gpus'].one? ? done : [])
+        mine = cards[gpu['label']] || (latest['gpus'].one? ? cards[nil] : {requests: 0})
         rows = u[:rows].to_h.sort.to_h
         steps = rows.values.sum
-        {gpu: gpu['label'], state: gpu['state'], slots: gpu['slots'], n_ctx: gpu['n_ctx'], requests: mine.size,
+        {gpu: gpu['label'], state: gpu['state'], slots: gpu['slots'], n_ctx: gpu['n_ctx'], requests: mine[:requests],
          busy_share: ratio.(u[:busy_slot_seconds], u[:slot_seconds]), full_share: ratio.(u[:full_seconds], seconds),
          phases: u[:phases].to_h { |phase, s| [phase, ratio.(s, seconds)] }, rows: rows,
          rows_mean: (rows.sum { |n, count| n*count }.fdiv(steps).round(2) if steps.positive?),
-         decode_per_second: percentiles(mine.filter_map { |r| r['decode_per_second'] if r['generated_tokens'].to_i > 1 })&.fetch(:p50)}.compact
+         decode_per_second: mine[:decode_per_second]}.compact
       end
       {seconds: seconds.round, gpus: gpus, reserved: latest['reserved_slots'], busy_share: ratio.(used[:gpus].sum { |_, u| u[:busy_slot_seconds] }, used[:gpus].sum { |_, u| u[:slot_seconds] }),
        all_full_share: ratio.(used[:all_full_seconds], seconds), queue_seconds: used[:queue_seconds].round(1), queue_mean: ratio.(used[:queue_seconds], seconds),

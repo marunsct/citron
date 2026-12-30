@@ -9,6 +9,9 @@ module Citron
       MOST_SECONDS = 6*3600
       # Blocks in an answer, the newest ones.
       BLOCKS = 2000
+      # An answer is kept for half of one part in so many (Dashboard::Cache),
+      # which is a few pixels.
+      POINTS = 150
       # Shorter waits for a slot are no queue.
       WAIT_MS = 50
 

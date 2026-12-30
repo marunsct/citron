@@ -157,6 +157,24 @@ class DashboardTest < Minitest::Test
     assert_equal 27, ask.(15, 900)
     assert_equal 0, Thread.current.priority
   end
+
+  # A sum that fails costs as much as one that does not.
+  def test_an_answer_that_fails_is_not_tried_again_at_once
+    now, asked, broken = 0.0, 0, false
+    cache = Dashboard::Cache.new(clock: -> { now }, work: -> { 0.0 })
+    ask = -> { cache.fetch(:window, 60) { (asked += 1) && broken ? raise('out of order') : ["answer #{asked}", 1000] } }
+    broken = true
+    2.times { assert_raises(RuntimeError) { ask.() } }
+    broken = false
+    assert_equal 'answer 3', ask.()
+    broken, now = true, 31.0
+    _, said = capture_io { 3.times { assert_equal 'answer 3', ask.() } }
+    assert_equal [4, 1], [asked, said.scan(/out of order/).size]
+    now += Dashboard::Cache::RETRY_SECONDS
+    broken = false
+    assert_equal 'answer 5', ask.()
+    assert_equal 0, Thread.current.priority
+  end
 end
 
 class StatsEndpointsTest < Minitest::Test
@@ -287,6 +305,55 @@ class StatsEndpointsTest < Minitest::Test
       %w[/stats/window?minutes=0 /stats/window?minutes=x /stats/timeline?seconds=-1 /stats/timeline?seconds=x].each { |path| assert_equal 400, rig.get(path).code, path }
       # A window longer than the log is as long as the log.
       assert_equal 1440, rig.get('/stats/window?minutes=99999').json['minutes']
+    end
+  end
+
+  # The sums of a large window are kept for a while. What says that something
+  # is wrong is not.
+  def test_what_is_wrong_shows_at_once
+    with do |rig, app|
+      get = -> { rig.get('/stats/window?minutes=60').json }
+      before = get.()
+      assert_operator before['summary']['requests'], :>, Citron::Dashboard::Cache::FEW
+      scheduler = app.instance_variable_get(:@scheduler)
+      holding = Array.new(8) { Thread.new { scheduler.enqueue.run(choose: ->(free) { free.first.first }) { sleep } } }
+      rig.wait_until { scheduler.active == 8 }
+      waiting = Array.new(6) { scheduler.enqueue }
+      5.times { assert_equal 503, ask(rig, 'late').code }
+      sleep 0.05
+      after = get.()
+      assert_equal before['at'], after['at'], 'the sums are the same'
+      assert_operator after['now'], :>, before['now']
+      assert_equal before['refused'].fetch('queue_full', 0)+5, after['refused']['queue_full']
+      assert_equal before.dig('summary', 'statuses'), after.dig('summary', 'statuses')
+      assert_operator after['saturation']['queue_seconds'], :>, before['saturation']['queue_seconds']
+      assert_includes after['advice']['items'].map { |item| item['id'] }, 'full'
+      app.send(:replicas).last.stub(:state, :drained) { assert_equal 'degraded', get.()['health'] }
+      waiting.each(&:cancel)
+      holding.each(&:kill).each(&:join)
+      # Only what the page shows.
+      assert_empty after.keys & %w[day cards counted]
+    end
+  end
+
+  # However it ended, and whatever the window.
+  def test_the_largest_request_of_a_day_counts
+    with(history: false) do |_, app|
+      now = Time.now.to_f
+      app.request_log.add(t: now-80_000, status: 'cancelled', prompt_tokens: 70_000, generated_tokens: 900)
+      app.request_log.add(t: now-60, status: 'ok', prompt_tokens: 10_000, context_peak: 12_000)
+      day = Citron::Dashboard.send(:day, app, now)
+      assert_equal [2, 70_900, 80_000], day.values_at(:requests, :largest, :seconds)
+      assert_nil Requests.largest([])
+    end
+  end
+  Requests = Citron::Dashboard::Requests
+
+  def test_long_timelines_are_kept
+    with do |rig, _|
+      get = ->(seconds) { rig.get("/stats/timeline?seconds=#{seconds}").json['to'] }
+      assert_equal get.(3600), get.(3600)
+      refute_equal get.(60), get.(60)
     end
   end
 

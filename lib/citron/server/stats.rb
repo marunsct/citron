@@ -37,8 +37,10 @@ module Citron
         end.sort_by { |e| e[:started] }
       end
 
-      # Kept answers of /stats and /stats/window.
+      # Kept answers of /stats and /stats/window. Those of /stats/timeline have
+      # a place of their own: they do not wait until a day is added up.
       def stats_cache = @stats_cache || live_lock.synchronize { @stats_cache ||= Dashboard::Cache.new }
+      def timeline_cache = @timeline_cache || live_lock.synchronize { @timeline_cache ||= Dashboard::Cache.new }
       # The options in force, by name.
       def settings = @config&.dig(:values) || {}
       # What the sensors of each GPU said last (GpuSysfs#read).
@@ -139,10 +141,12 @@ module Citron
       def timeline(query)
         seconds = Float(query.fetch('seconds', 600), exception: false)
         raise RequestError.new('seconds must be a positive number', param: 'seconds') unless seconds&.finite? && seconds.positive?
-        now = Time.now.to_f
         seconds = [seconds, Dashboard::Timeline::MOST_SECONDS].min
-        ran = request_log.records(since: now-seconds, type: 'request')
-        Dashboard::Timeline.build(now, seconds, ran + running_records, replicas.map { |r| [r.label, r.slots] })
+        timeline_cache.fetch(:timeline, seconds/60, points: Dashboard::Timeline::POINTS) do
+          now = Time.now.to_f
+          ran = request_log.records(since: now-seconds, type: 'request')
+          [Dashboard::Timeline.build(now, seconds, ran + running_records, replicas.map { |r| [r.label, r.slots] }), ran.size]
+        end
       end
 
       # The requests that run now, as their records would be if they ended now.

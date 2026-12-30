@@ -7,7 +7,7 @@ module Citron
   # title (one line), text (the numbers and what they mean) and try (what to
   # do about it, naming the option or the preset).
   module Advice
-    # Fewer finished requests than this say nothing.
+    # Fewer finished requests than this say nothing about requests.
     ENOUGH = 50
     FULL_SHARE, FULL_WAIT_MS = 0.30, 2000
     WAIT_SHARE = 0.40
@@ -17,7 +17,13 @@ module Citron
     DRAFT_ACCEPTANCE = 0.25
     # Cards that decode at speeds this far apart with about the same rows.
     CARD_GAP, ROWS_GAP = 0.15, 0.10
-    SMALL_CONTEXT, SMALL_CONTEXT_MINUTES = 0.50, 1440
+    SMALL_CONTEXT = 0.50
+    # Slots become smaller only on the word of a whole day, of which the server
+    # ran for some hours, and stay so much larger than its largest request.
+    DAY_SECONDS, RAN_SECONDS, SPARE = 0.9*86_400, 6*3600, 0.20
+    # Presets with more slots than usual, and the tokens of each.
+    ROOMIER = {'agents-16' => [8, 85_000], 'agents-12' => [6, 113_000]}.freeze
+    MOST_SLOTS = 8
     IDLE_SHARE = 0.50
     HOT_DEGREES = 5
     GIB = 1024.0**3
@@ -35,24 +41,36 @@ module Citron
       'evicted' => ['Conversations are dropped before they return', nil]
     }.freeze
 
-    Rules = %i[full sharing cache evictions length_caps drafts cards hot small_contexts idle].freeze
+    # These need no number of finished requests: a server that refuses all has none.
+    ALWAYS = %i[unserved full hot].freeze
+    Rules = [*ALWAYS, *%i[sharing cache evictions length_caps drafts cards small_contexts idle]].freeze
 
-    # window: Dashboard.report, with symbol keys. settings: the options in
-    # force, by name (Config#to_h), or {}.
+    # window: Dashboard.report, with symbol keys, and as day what the last 24
+    # hours held (Dashboard.day). settings: the options in force, by name
+    # (Config#to_h), or {}.
     # Returns {requests:, needed:, items: [...]}, the gravest item first.
     def self.for(window, settings = {})
       done = window[:summary][:ok]
-      items = done < ENOUGH ? [] : Rules.filter_map { |rule| send(rule, window, settings || {})&.then { |item| {id: rule, **item} } }
+      items = (done < ENOUGH ? ALWAYS : Rules).filter_map { |rule| send(rule, window, settings || {})&.then { |item| {id: rule, **item} } }
       {requests: done, needed: ENOUGH, items: items.sort_by.with_index { |item, i| [item[:level] == 'warn' ? 0 : 1, i] }}
     end
 
     class << self
       private
 
+      # More room would not have helped these: no GPU served, or those that did
+      # had only smaller slots.
+      def unserved(window, _settings)
+        n = window[:refused]['unavailable'].to_i
+        return unless n.positive?
+        {level: 'warn', title: 'Requests found no GPU to serve them', text: "#{count(n, 'request')} #{n == 1 ? 'was' : 'were'} refused while no GPU was in service, or none with slots as long as the prompt.",
+         try: 'Look at the GPUs under Now: one that failed or was drained can be brought back there.'}
+      end
+
       def full(window, settings)
-        s, wait = window[:saturation], window[:summary][:queue_ms]&.fetch(:p95)
+        s, wait = window[:saturation], (window[:summary][:queue_ms]&.fetch(:p95) if window[:summary][:ok] >= ENOUGH)
         busiest = s[:gpus].filter_map { |g| g[:full_share] }.max
-        refused = window[:refused].slice('queue_full', 'unavailable').values.sum
+        refused = window[:refused]['queue_full'].to_i
         looped = window[:refused]['loop_busy'].to_i
         # Behind slots that are kept for urgent requests, others wait while a
         # slot is free: then only the waiting tells.
@@ -67,20 +85,42 @@ module Citron
         text << "Every slot of a GPU was in use #{percent(busiest)} of the time." if busiest
         text << "#{format('%.1f', s[:queue_mean])} requests waited on average, while #{count(kept, 'slot')} #{kept == 1 ? 'was' : 'were'} kept for high priority." if kept.positive? && s[:queue_mean]
         text << "One request in 20 waited more than #{seconds(wait)} for a slot." if wait.to_f >= 100
-        text << "#{count(refused, 'request')} #{refused == 1 ? 'was' : 'were'} refused." if refused.positive?
+        text << "#{count(refused, 'request')} #{refused == 1 ? 'was' : 'were'} refused because the queue was full." if refused.positive?
         {level: 'warn', title: 'The server is too small for its load at times', text: text.join(' '), try: more_room(window, settings, refused)}
       end
 
-      # More slots if the contexts allow it, a longer queue if not.
+      # A longer queue if requests were refused, and more slots if they are
+      # long enough for every request of a day.
       def more_room(window, settings, refused)
-        peak = window[:contexts]&.fetch(:p99)
-        preset = {'agents-12' => [6, 113_000], 'agents-16' => [8, 85_000]}.select { |_, (_, tokens)| peak && peak < 0.9*tokens }
-        most = window[:saturation][:gpus].map { |g| g[:slots].to_i }.max.to_i
-        name, (slots, tokens) = preset.to_a.reverse.find { |_, (n, _)| n > most }
-        queue = "--queue-depth #{[2*settings['queue-depth'].to_i, 16].max}"
-        return "Raise #{queue} so that requests wait instead of being refused, or add slots: --print-config shows what fits." unless name
-        "Try --preset #{name} (#{slots} slots of #{thousands(tokens)} tokens per GPU): 99% of the requests here stayed under #{thousands(peak)} tokens." \
-          "#{" Or let more wait with #{queue}." if refused.positive?}"
+        ways = []
+        ways << "Raise --queue-depth to #{[2*settings['queue-depth'].to_i, 16].max} so that requests wait instead of being refused." if refused.positive?
+        day, name = window[:day], roomier(window)
+        if name
+          ways << more_slots(name, day)
+        elsif day && known?(day)
+          ways << "More slots would be shorter ones, and the largest request of the last 24 hours held #{thousands(day[:largest])} tokens." if most_slots(window) < MOST_SLOTS
+        else
+          ways << 'Whether more and shorter slots would do takes a day of requests to tell.'
+        end
+        ways << 'Send fewer requests at once, or say which are urgent (docs/api.md, Priority).' unless refused.positive? || name
+        ways.join(' ')
+      end
+
+      def known?(day) = day[:seconds] >= DAY_SECONDS && day[:ran] >= RAN_SECONDS && day[:requests] >= ENOUGH && day[:largest].to_i.positive?
+      def most_slots(window) = window[:saturation][:gpus].map { |g| g[:slots].to_i }.max.to_i
+
+      # The preset with the most slots that would have held every request of
+      # the last 24 hours with some to spare, if it has more than now.
+      def roomier(window)
+        day = window[:day]
+        return unless day && known?(day)
+        ROOMIER.find { |_, (slots, tokens)| slots > most_slots(window) && day[:largest] <= (1-SPARE)*tokens }&.first
+      end
+
+      def more_slots(name, day)
+        slots, tokens = ROOMIER.fetch(name)
+        "Try --preset #{name} instead of --slots, --parallel and --context-size: #{slots} slots of #{thousands(tokens)} tokens per GPU. That it is faster is estimated, not measured on your cards. " \
+          "The largest request of the last 24 hours held #{thousands(day[:largest])} tokens, prompt and reply. A prompt longer than a slot is refused, and a reply that does not fit is cut off."
       end
 
       def sharing(window, settings)
@@ -178,23 +218,20 @@ module Citron
       end
 
       def small_contexts(window, settings)
-        contexts = window[:contexts]
-        return unless contexts && window[:minutes] >= SMALL_CONTEXT_MINUTES && window[:covered_seconds] >= 0.9*SMALL_CONTEXT_MINUTES*60
-        slot = window[:saturation][:gpus].filter_map { |g| g[:n_ctx] }.max or return
-        return unless contexts[:max] < SMALL_CONTEXT*slot
-        {level: 'info', title: 'Slots are larger than any request', text: "The largest request of the day held #{thousands(contexts[:max])} tokens, #{percent(contexts[:max].fdiv(slot))} of a slot.",
-         try: "The same memory can hold more slots: #{more_slots(contexts[:max], settings)}. --print-config shows whether a choice fits."}
-      end
-
-      def more_slots(peak, _settings)
-        name = {'agents-16' => 85_000, 'agents-12' => 113_000}.find { |_, tokens| peak < 0.9*tokens }&.first
-        name ? "try --preset #{name}" : 'try more --slots with fewer tokens each'
+        # Then that is what to begin with.
+        return if full(window, settings) || unserved(window, settings)
+        day = window[:day]
+        slot = window[:saturation][:gpus].filter_map { |g| g[:n_ctx] }.max
+        return unless day && slot && known?(day) && day[:largest] < SMALL_CONTEXT*slot && most_slots(window) < MOST_SLOTS
+        name = roomier(window)
+        {level: 'info', title: 'Slots are larger than any request', text: "The largest request of the last 24 hours held #{thousands(day[:largest])} tokens, #{percent(day[:largest].fdiv(slot))} of a slot. The same memory can hold more slots.",
+         try: name ? "If requests wait for a slot: #{more_slots(name, day)}" : "If requests wait for a slot, try more --slots of #{thousands((day[:largest]/(1-SPARE)/1000).ceil*1000)} tokens or more; --print-config shows whether a choice fits. That it is faster is estimated, not measured on your cards."}
       end
 
       def idle(window, _settings)
         s = window[:saturation]
         busy = s[:busy_share] or return
-        return unless busy < IDLE_SHARE && s[:queue_seconds].to_f < 1 && window[:refused].slice('queue_full', 'unavailable').empty?
+        return unless [nil, 'ok'].include?(window[:health]) && busy < IDLE_SHARE && s[:queue_seconds].to_f < 1 && window[:refused].slice('queue_full', 'unavailable').empty?
         {level: 'info', title: 'The server has room to spare', text: "Slots were in use #{percent(busy)} of the time and hardly anything waited. If work feels slow, the server is not what limits it.",
          try: 'Let the clients send more requests at once.'}
       end
