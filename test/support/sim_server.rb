@@ -162,23 +162,26 @@ class SimServer
   # shape: [[slots, tokens per slot], ...], one pair per GPU. The other
   # defaults are those of a server with two GPUs, a drafter, batch speculation
   # and a stable prefill grid. reserve: tokens of reply that a request needs
-  # room for, as far as any slot has them.
+  # room for, as far as any slot has them. The rest is for the scheduler, the
+  # slot schedulers and the prompt caches, by the names they have there.
   def initialize(shape, costs: SimCosts.new, draft: true, batch_speculate: true, stable: 2048, pins: 8, sync: true, cache_mib: 40_960,
-                 sessions: 16, protect: true, queue_depth: 8, quantum: 32, reserve: Citron::Router::REPLY_ROOM, seed: 0)
+                 sessions: 16, protect: true, queue_depth: 8, quantum: 32, reserve: Citron::Router::REPLY_ROOM, seed: 0,
+                 age_limit: 30, reserve_slots: 0, prefill_turn: nil)
     @shape, @quantum, @queue_depth, @reserve = shape, quantum, queue_depth, reserve
     # No request is refused here: #crowded counts those a server would refuse.
-    @scheduler = Citron::Scheduler.new(slots: shape.map(&:first), depth: 1_000_000)
+    @scheduler = Citron::Scheduler.new(slots: shape.map(&:first), depth: 1_000_000, age_limit: age_limit, reserve: reserve_slots)
     # Not this machine's free memory: the budget alone.
     @store = Citron::SessionStore.new(ram_mib: cache_mib, meminfo: '')
     @targets = shape.each_with_index.map { |(slots, capacity), gpu| SimTarget.new(slots, capacity, costs, gpu: gpu) }
     @replicas = shape.each_with_index.map do |(slots, capacity), gpu|
       cache = Citron::PromptCache.new(@targets[gpu], nil, capacity, draft: (seed if draft), gpu_index: gpu, sessions: sessions*shape.size, store: @store,
-                                      slots: slots, sync: sync, batch_speculate: draft && batch_speculate, pins: pins, stable: stable, protect: protect)
+                                      slots: slots, sync: sync, batch_speculate: draft && batch_speculate, pins: pins, stable: stable || nil, protect: protect,
+                                      prefill_turn: prefill_turn)
       idle = -> { cache.sync_step } if sync
       Citron::Replica.new(gpu, cache, SimServer.fibers { Citron::SlotScheduler.new(slots, quantum: quantum, name: "sim#{gpu}", idle: idle) }, gpu_index: gpu, capacity: capacity)
     end
     @router = Citron::Router.new(@replicas)
-    @records, @accounts = [], []
+    @records, @accounts, @stalls = [], [], []
     @since, @time = now, Array.new(shape.size) { Hash.new(0.0) }
     @decoding = Array.new(shape.size, 0)
     @changed = Array.new(shape.size, now)
@@ -210,17 +213,21 @@ class SimServer
 
   # One request, from the calling fiber, as Server's Completion runs it. limit
   # is how many tokens the reply has. nil if no slot could hold the prompt,
-  # which a server answers with context_length_exceeded.
-  def request(ids, limit, key: nil)
+  # which a server answers with context_length_exceeded. ends: tokens after
+  # which the client's side ends the reply, as at a stop string or a deadline.
+  # from: whose waits #summary tells apart, by default those of each priority.
+  def request(ids, limit, key: nil, priority: 'normal', ends: nil, from: priority)
     if ids.size >= @shape.map(&:last).max
       @too_long += 1
       return
     end
-    @crowded += 1 if @scheduler.queued >= @queue_depth
+    queued = @scheduler.queued
     arrived = now
     need = [ids.size+@reserve, @shape.map(&:last).max].min
     routing = Citron::Router::Request.new(key, @replicas.size > 1 ? Citron::PromptCache.chain(ids) : nil, true, 1, ids.size, need)
-    ticket = @scheduler.enqueue(passable: @router.picky?(routing))
+    ticket = @scheduler.enqueue(passable: @router.picky?(routing), priority: priority)
+    # Those of high priority only see the others of theirs ahead.
+    @crowded += 1 if (ticket.high? ? @scheduler.position(ticket) : queued) >= @queue_depth
     plan = nil
     choose = lambda do |free|
       plan = @router.plan(free, routing) or next
@@ -244,6 +251,7 @@ class SimServer
                                pause: pause, quantum: @quantum) do |id|
           first ||= now.tap { decoding(group, 1) }
           timings.record_token
+          break if tokens.size == ends
           tokens << id
         end
       ensure
@@ -252,10 +260,11 @@ class SimServer
       replica.run(nil, ids, work, meter: timings)
       t = timings.to_h
       @accounts << timings.account
+      @stalls.concat(timings.stalls.map { |_, ms, _| ms })
       @records << {t: now, key: key, gpu: group, prompt_tokens: ids.size, cached_tokens: t[:cache_n], prefill_tokens: t[:prompt_n],
                    generated_tokens: tokens.size, queue_ms: ticket.wait_ms, first_token_ms: (first-arrived)*1000, duration_ms: (now-arrived)*1000,
                    cache_path: t[:cache_path], cache_reason: t[:cache_reason], cache_diverged_at: t[:cache_diverged_at],
-                   cache_cause: t[:cache_cause], cache_lost_tokens: t[:cache_lost_tokens]}
+                   cache_cause: t[:cache_cause], cache_lost_tokens: t[:cache_lost_tokens], from: from}
       Reply.new(tokens, @records.last)
     end
   ensure
@@ -269,6 +278,7 @@ class SimServer
     @time.each(&:clear)
     @records.clear
     @accounts.clear
+    @stalls.clear
     @crowded = @too_long = 0
     @base = totals
   end
@@ -291,6 +301,11 @@ class SimServer
      rows_a_step: steps.sum { |n, k| n*k }.fdiv(steps.values.sum),
      busy: spent.values.sum/card, phases: spent.transform_values { |ms| ms/card },
      queue_ms: quantiles(list.(:queue_ms)), first_token_ms: quantiles(list.(:first_token_ms)), duration_ms: quantiles(list.(:duration_ms)),
+     stalls_a_request: @stalls.size.fdiv(@records.size), stall_ms: quantiles(@stalls.sort),
+     stalled: @stalls.sum.fdiv(@accounts.sum { |account| account[:decode_ms] }),
+     from: @records.group_by { |r| r[:from] }.sort.to_h do |from, records|
+       [from, {requests: records.size, **%i[queue_ms first_token_ms duration_ms].to_h { |f| [f, quantiles(records.map { |r| r[f] }.sort)] }}]
+     end,
      crowded: @crowded, too_long: @too_long, moves: change[[:stat, :moves]].to_i,
      evictions: change.select { |(kind, _), n| kind == :eviction && n.positive? }.transform_keys(&:last),
      lost: change.select { |(kind, _), n| kind == :lost && n.positive? }.transform_keys(&:last),
@@ -356,6 +371,7 @@ class AgentWorkload
     subagents: 3..6,          # assumed
     subagent_task: [6000, 0.8], # assumed
     subagent_turns: 3,        # assumed
+    subagent_priority: 'normal', # what a harness gives the subagents' requests
     compact_to: 0.35          # assumed: a conversation that no slot can hold starts again with this much of it
   }.freeze
 
@@ -412,7 +428,7 @@ class AgentWorkload
         ids = opening + text(own, length(own, :subagent_task))
         geometric(own, @options[:subagent_turns]).times do |i|
           sleep pause(own) if i.positive?
-          ids = turn(own, key, ids)
+          ids = turn(own, key, ids, @options[:subagent_priority])
         end
         done << text(own, 400)
       end
@@ -421,16 +437,17 @@ class AgentWorkload
   end
 
   # One request; returns the next prompt.
-  def turn(rng, key, ids)
+  def turn(rng, key, ids, priority = 'normal')
     limit = [length(rng, :reply), @options[:reply_limit]].min
-    until (reply = @server.request(ids, limit, key: key))
+    until (reply = @server.request(ids, limit, key: key, priority: priority))
       ids = ids.first(ids.size*@options[:compact_to]/2) + text(rng, ids.size*@options[:compact_to]/2)
     end
     answer = reply.tokens.drop((reply.tokens.size*@options[:reasoning]).round)
     ids + answer + text(rng, length(rng, :tool))
   end
 
-  def text(rng, size) = Array.new(size) { rng.rand(SimTarget::VOCABULARY) }
+  def text(rng, size) = self.class.text(rng, size)
+  def self.text(rng, size) = Array.new(size) { rng.rand(SimTarget::VOCABULARY) }
   def pause(rng) = -Math.log(1-rng.rand)*@options[:think]
   def geometric(rng, mean) = (Math.log(1-rng.rand)/Math.log(1-1.0/mean)).floor + 1
 
@@ -439,4 +456,32 @@ class AgentWorkload
     normal = Math.sqrt(-2*Math.log(1-rng.rand))*Math.cos(2*Math::PI*rng.rand)
     [(mean*Math.exp(sigma*normal - sigma*sigma/2)).round, 16].max
   end
+end
+
+# Somebody who chats beside the agents: a message every minute or so, unless
+# the last answer is still being written. All of it is assumed: 1,500 tokens of
+# instructions, messages of about 200 and answers of about 600, and a new
+# conversation after ten messages.
+class ChatWorkload
+  def initialize(server, priority: 'normal', every: 60.0, seed: 0)
+    @server, @priority, @every, @rng = server, priority, every, Random.new(seed*1000 + 998)
+  end
+
+  def start
+    Fiber.schedule do
+      instructions = text(1500)
+      at, ids = 0.0, nil
+      (0..).each do |n|
+        at += -Math.log(1-@rng.rand)*@every
+        sleep [at-@server.now, 0].max
+        ids = instructions if (n % 10).zero?
+        ids += text(50 + @rng.rand(300))
+        ids += @server.request(ids, 200 + @rng.rand(800), key: "chat#{n / 10}", priority: @priority, from: 'chat').tokens
+      end
+    end
+  end
+
+  private
+
+  def text(size) = AgentWorkload.text(@rng, size)
 end

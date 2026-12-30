@@ -21,7 +21,7 @@ require 'stringio'
 require_relative '../test/support/sim_server'
 
 shape = [[4, 170_000]]*2
-hours, warm, seed, runs, follow, json = 2.0, 0.5, 0, nil, false, false
+hours, warm, seed, runs, chat, follow, json = 2.0, 0.5, 0, nil, nil, false, false
 costs, workload, server = {}, {}, {}
 pair = lambda do |text|
   name, value = text.split('=', 2)
@@ -37,12 +37,13 @@ parser = OptionParser.new do |opts|
   end
   opts.on('--follow', 'Send a key\'s next request as long after its last reply as in the log, not at the recorded time') { follow = true }
   opts.on('--synthetic RUNS', Integer, 'Simulate this many agent runs at a time instead of a log') { |v| runs = v }
+  opts.on('--chat PRIORITY', Citron::Scheduler::PRIORITIES, 'With --synthetic: also a person who sends a chat message a minute (high, normal or low)') { |v| chat = v }
   opts.on('--hours H', Float, "With --synthetic: hours to count (default #{hours})") { |v| hours = v }
   opts.on('--warm H', Float, "Hours to run first, uncounted (default #{warm}; a log: 0)") { |v| warm = v }
   opts.on('--seed N', Integer) { |v| seed = v }
   opts.on('--cost NAME=VALUE', 'Change a cost, such as row_ms=0.8') { |v| costs.store(*pair.(v)) }
   opts.on('--workload NAME=VALUE', 'Change the made-up runs, such as think=30 or task=[24000,0.7]') { |v| workload.store(*pair.(v)) }
-  opts.on('--server NAME=VALUE', 'Change the server, such as pins=0, stable=1024, sessions=8, cache_mib=20480 or protect=false') { |v| server.store(*pair.(v)) }
+  opts.on('--server NAME=VALUE', 'Change the server, such as pins=0, stable=1024, sessions=8, protect=false, reserve_slots=1 or age_limit=120') { |v| server.store(*pair.(v)) }
   opts.on('--costs', 'Print the costs and where they come from') { puts SimCosts.describe; exit }
   opts.on('--json', 'Print the result as JSON') { json = true }
 end
@@ -112,6 +113,7 @@ begin
       sim = SimServer.new(shape, costs: SimCosts.new(**costs), seed: seed, **server)
       if runs
         AgentWorkload.new(sim, runs, seed: seed, **workload).start
+        ChatWorkload.new(sim, priority: chat, seed: seed).start if chat
         sleep warm*3600
         sim.start_counting
         sleep hours*3600
@@ -145,6 +147,8 @@ puts "SIMULATED: #{shape.map { |n, c| "#{n}x#{c}" }.join(' + ')}, #{runs ? "#{ru
  'wait for a slot' => seconds.(result[:queue_ms]),
  'first token' => seconds.(result[:first_token_ms]),
  'whole request' => seconds.(result[:duration_ms]),
+ 'replies that stood still' => "#{percent.(result[:stalled])} of their time, #{format('%.1f', result[:stalls_a_request])} times each, #{seconds.(result[:stall_ms])}",
+ **result[:from].reject { |_, own| result[:from].one? }.to_h { |name, own| ["#{name}: #{own[:requests]}, wait; first token", "#{seconds.(own[:queue_ms])}; #{seconds.(own[:first_token_ms])}"] },
  'arrived with a full queue' => "#{result[:crowded]} (a server with --queue-depth #{server.fetch(:queue_depth, 8)} refuses them)",
  'longer than any slot' => result[:too_long],
  'moves between GPUs' => result[:moves],

@@ -114,13 +114,19 @@ module Citron
     # copies the opening they share (#adopt) instead of taking the entry out.
     # draft_copy: with a drafter, a request that decodes alone may also draft
     # from its own conversation (CopyDraft).
+    # prefill_turn: tokens of prompt to read before others may take the GPU,
+    # where a checkpoint interval has more: a multiple of the prefill batch, so
+    # that the dispatches are the same ones. With a grid, every grid point is
+    # such a pause already.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil, sync: false,
                    draft_batch_adapt: false, batch_speculate: false, pins: 0, share: true, stable: nil, draft_window: false,
-                   loop_context: nil, loop_draft: true, protect: true, draft_copy: false)
+                   loop_context: nil, loop_draft: true, protect: true, draft_copy: false, prefill_turn: nil)
       raise ArgumentError, 'draft-copy needs a drafter: add --draft FILE' if draft_copy && !draft
       # Each slot's index of its conversation, made by its first request.
       @copy_drafts = Array.new(slots) if draft_copy
+      raise ArgumentError, 'prefill turn must be positive' unless prefill_turn.nil? || prefill_turn.positive?
+      @prefill_turn = prefill_turn
       # The drafter's features only reach back FINE_SPACING rows of a dispatch.
       raise ArgumentError, "stable grid must divide #{FINE_SPACING}" unless !stable || (stable.positive? && (FINE_SPACING % stable).zero?)
       @grid = stable
@@ -554,10 +560,11 @@ module Citron
         # the drafter read of the earlier prompt until it reads its own.
         window = @grid && !@draft_window ? 0 : stop - 2048
         @drafter.rewind(nil) if @drafter && pos < window
-        (pos...stop).step(loops > 1 ? LOOP_TURN : stop-pos) do |from|
+        turn = loops > 1 ? LOOP_TURN : (@prefill_turn unless @grid) || stop-pos
+        (pos...stop).step(turn) do |from|
           yield_gpu.call if from > pos
           Profile.time('turn/prefill') do
-            @target.prefill(ids[from...(loops > 1 ? [from+LOOP_TURN,stop].min : stop)]) do |first,n|
+            @target.prefill(ids[from...[from+turn,stop].min]) do |first,n|
               timings&.advance_prompt(n)
               next unless @drafter
               offset = [window-first,0].max

@@ -105,20 +105,50 @@ class PrefillPathsTest < Minitest::Test
     end
   end
 
+  # Pausing more often changes when the dispatches of a prompt run, never
+  # which ones: also from a position in the middle of an interval.
+  def test_a_shorter_prefill_turn_runs_the_same_dispatches
+    recorded do |verifier, _, _|
+      prompt = (1..40_001).to_a
+      runs = [nil, 2048, 4096, 6144].to_h do |turn|
+        with_cache(verifier, nil, prefill_turn: turn) do |cache, target|
+          pauses = 0
+          list = [100, 2049, 6143, 8193, 8200, 10_241, 16_385, 23_456, 40_001].map do |n|
+            [n, dispatches(cache, target, prompt.first(n), 1, pause: -> { pauses += 1 })]
+          end
+          # 5000 tokens of a history, and 20,000 more.
+          target.clear
+          start = prompt.first(5000)
+          cache.generate(start, 0, sampling: Citron::Sampling.new, seed: 1, reuse: true, key: 'k')
+          target.dispatches.clear
+          cache.generate(start + prompt.last(20_000), 0, sampling: Citron::Sampling.new, seed: 1, reuse: true, key: 'k')
+          assert_equal 4999, target.dispatches.first.first
+          [turn, [pauses, list << target.dispatches.dup]]
+        end
+      end
+      runs.each { |turn, (_, list)| assert_equal runs[nil].last, list, "turns of #{turn.inspect}" }
+      assert_equal runs.values.map(&:first).sort, runs.values_at(nil, 6144, 4096, 2048).map(&:first)
+      assert_operator runs[4096].first, :>, runs[nil].first
+      # A grid pauses at each of its points as it is.
+      widths = [nil, 4096].map { |turn| with_cache(verifier, 2048, prefill_turn: turn) { |cache, target| dispatches(cache, target, prompt, 1) } }
+      assert_equal(*widths)
+    end
+  end
+
   private
 
   def upto(run, position) = run.take_while { |from,_,_| from < position }
 
-  def dispatches(cache, target, ids, loops)
+  def dispatches(cache, target, ids, loops, **options)
     target.clear
-    cache.generate(ids, 0, sampling: Citron::Sampling.new, seed: 1, reuse: false, loops: loops)
+    cache.generate(ids, 0, sampling: Citron::Sampling.new, seed: 1, reuse: false, loops: loops, **options)
     target.dispatches
   end
 
-  def with_cache(verifier, grid)
+  def with_cache(verifier, grid, **options)
     target = Widths.of(verifier)
     cache = Citron::Weights.stub(:loop_adapter, Object.new) do
-      Citron::PromptCache.new(nil, nil, 170_000, looped: 'adapter', loop_context: 65_536, stable: grid)
+      Citron::PromptCache.new(nil, nil, 170_000, looped: 'adapter', loop_context: 65_536, stable: grid, **options)
     end
     Citron::Qwen4Verifier.stub(:open, ->(*, **, &ready) { ready.call(target) }) { yield cache, target }
   ensure

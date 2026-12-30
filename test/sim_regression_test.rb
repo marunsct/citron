@@ -69,6 +69,70 @@ class SimRegressionTest < Minitest::Test
     assert_operator read_per_request(s), :<=, 4500     # 3836
   end
 
+  # A person who chats beside more runs than there are slots: an urgent message
+  # waits for one of the requests that run, not for the line, and with a slot
+  # held for it not at all.
+  def test_an_urgent_chat_beside_a_full_server
+    waits = [['normal', {}], ['high', {}], ['high', {reserve_slots: 1}]].map do |priority, options|
+      s = simulate([[3, 170_000]]*2, warm: 60, seconds: 240, seed: 1, **options) do |server, _|
+        AgentWorkload.new(server, 9, seed: 1, **SMALL).start
+        ChatWorkload.new(server, priority: priority, every: 8.0, seed: 1).start
+      end
+      assert_operator s[:from]['chat'][:requests], :>=, 15
+      s[:from]['chat'][:queue_ms].values_at(50, 95)
+    end
+    normal, urgent, reserved = waits
+    assert_operator urgent[0], :<, normal[0]/2
+    assert_operator urgent[1], :<, normal[1]
+    assert_equal [0.0, 0.0], reserved
+  end
+
+  # While a slot is free, a priority is only a word.
+  def test_priorities_change_nothing_without_a_line
+    all = %w[normal high low].map do |priority|
+      s = simulate([[4, 170_000]]*2, seconds: 120, seed: 1) do |server, _|
+        AgentWorkload.new(server, 3, seed: 1, **SMALL, fan_out: 0).start
+        ChatWorkload.new(server, priority: priority, every: 8.0, seed: 1).start
+      end
+      assert_equal 0.0, s[:queue_ms][99]
+      s
+    end
+    assert_equal 1, all.uniq.size
+  end
+
+  # A reply that ends between two tokens, wherever its GPU is in a round for
+  # several requests, leaves its slot and the others' whole: SimTarget raises
+  # where a conversation goes on from a state it does not have.
+  def test_a_reply_that_ends_early_leaves_the_slots_whole
+    simulate([[4, 85_000]]) do |server, _|
+      done = Thread::Queue.new
+      4.times do |i|
+        Fiber.schedule do
+          ids = tokens(i, 3000*(i+1))
+          6.times { |turn| ids += server.request(ids, 200, key: i.to_s, ends: 20 + 7*i + turn).tokens + tokens(i, 100) }
+          done << i
+        end
+      end
+      assert_equal [0, 1, 2, 3], Array.new(4) { done.pop }.sort
+      assert_equal (0..3).flat_map { |i| (0..5).map { |turn| 20 + 7*i + turn } }.sort, server.records.map { |r| r[:generated_tokens] }.sort
+      assert_operator server.records.map { |r| r[:cached_tokens] }.sort[6], :>, 0
+    end
+  end
+
+  # Without a grid, a shorter turn shortens how long a prompt holds up replies,
+  # and reads the same tokens.
+  def test_a_shorter_prefill_turn
+    whole, half = [nil, 4096].map do |turn|
+      simulate([[4, 85_000]], stable: nil, prefill_turn: turn) do |server, _|
+        together(server, [*Array.new(3) { |i| [tokens(i, 100), 3000, i.to_s] }, [tokens(9, 60_000), 10, 'long']])
+      end
+    end
+    assert_equal whole[:prefilled], half[:prefilled]
+    assert_operator whole[:stall_ms][95], :>, 1900
+    assert_operator half[:stall_ms][95], :<, 1100
+    assert_in_delta whole[:seconds], half[:seconds], whole[:seconds]*0.01
+  end
+
   # Six subagents of one stage at once: the same key, and a long opening that
   # nobody has read yet. All six read it (the least would be 36,000 tokens).
   def test_a_fan_out_with_one_key

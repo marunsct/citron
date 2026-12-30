@@ -303,8 +303,9 @@ class SimDrafter
   def inject_rows(rows) = rows.each { |region, position| feed(region, position, 1) }
   def inject_segments(segments) = segments.each { |region, position, count, _| feed(region, position, count) }
 
+  # A reply that a client ends may leave features to feed, as DraftGraph knows.
   def swap_slot(region)
-    raise 'swapped with pending features' if @pending
+    flush_injection
     @next[0], @next[region] = @next[region], @next[0]
   end
 
