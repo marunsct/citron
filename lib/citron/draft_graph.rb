@@ -168,7 +168,7 @@ module Citron
       if defer
         @pending_injection = mode
       else
-        Compute.check(Compute.run_chain(@chain,1,mode))
+        Compute.check(Compute.run_chain(@chain,1,mode,true))
       end
       @next_pos=pos+n
     end
@@ -193,7 +193,7 @@ module Citron
       rings = regions.map { |r| r*RING_WORDS }
       params = [0,rows.size,0,0,0,1,0,0] + positions.fill(0,rows.size...8) + rings.fill(0,rows.size...8) + [0]*8
       @host[@inject_params*4,INJECT_WORDS*4] = params.pack('L*')
-      Compute.check(Compute.run_chain(@chain,1,2))
+      Compute.check(Compute.run_chain(@chain,1,2,true))
       rows.each do |region,pos|
         state = @regions[region]
         state[0] ||= pos
@@ -229,7 +229,7 @@ module Citron
       end
       positions, rings, sources = rows.transpose.map { |column| column + [0]*(8-rows.size) }
       @host[@inject_params*4,INJECT_WORDS*4] = ([0,rows.size,0,0,0,2,0,0] + positions + rings + sources).pack('L*')
-      Compute.check(Compute.run_chain(@chain,1,2))
+      Compute.check(Compute.run_chain(@chain,1,2,true))
       segments.each do |region,pos,count,_|
         state = @regions[region]
         state[0] ||= pos
@@ -252,7 +252,7 @@ module Citron
 
     def flush_injection
       return unless @pending_injection
-      Compute.check(Compute.run_chain(@chain,1,@pending_injection))
+      Compute.check(Compute.run_chain(@chain,1,@pending_injection,true))
       @pending_injection = nil
     end
 
@@ -280,7 +280,7 @@ module Citron
         Compute.check(Compute.run_draft(@ctx,@pending_injection))
         @pending_injection = nil
       else
-        Compute.check(Compute.run_chain(@chain,1,0))
+        Compute.check(Compute.run_chain(@chain,1,0,true))
       end
       report_times
       @host[@result*4,(@width-1)*1088]
@@ -311,7 +311,7 @@ module Citron
       params = [positions[0],segments.size*rows,firsts[0],anchors[0],rows,0,0,0] + positions + firsts + rings + anchors
       @host[@params*4,PARAM_WORDS*4] = params.pack('L*')
       write_inputs(Array.new(@width) { |r| r%rows == 0 && r/rows < segments.size ? anchors[r/rows] : nil })
-      Compute.check(Compute.run_chain(@chain,1,0))
+      Compute.check(Compute.run_chain(@chain,1,0,true))
       report_times
       raw = @host[@result*4,(@width-1)*1088]
       segments.each_index.map { |s| raw.byteslice(s*rows*1088,(rows-1)*1088) }
