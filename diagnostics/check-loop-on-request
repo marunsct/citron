@@ -1,0 +1,129 @@
+#!/usr/bin/env ruby
+# Does a server that loops on request (--looped FILE --loop-on-request) give
+# each kind of request what a server of that kind alone gives? Opens the
+# model three times in turn: plain, looped for every request, and looped on
+# request, where plain and looped conversations also take turns on one GPU.
+# Compares the full logits at the end of a prompt and a greedy reply, and
+# prints prefill and decoding speeds. Exits with 1 if anything repeated
+# within one recording differs at all, or the kinds do not match.
+#
+#   diagnostics/check-loop-on-request [--gpu N] [--context N] [--tokens N] [--prompt N] ADAPTER.safetensors MODEL.gguf
+require 'optparse'
+require_relative '../lib/citron/prompt_cache'
+
+gpu, context, count, size, slots = 1, 40_960, 48, 6000, 4
+OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] ADAPTER.safetensors MODEL.gguf"
+  opts.on('--gpu N', Integer) { |v| gpu = v }
+  opts.on('--context N', Integer, 'Tokens per slot (default 40960)') { |v| context = v }
+  opts.on('--slots N', Integer, 'Slots when looping on request (default 4, at least 3)') { |v| slots = v }
+  opts.on('--tokens N', Integer, 'Greedy tokens per reply (default 48)') { |v| count = v }
+  opts.on('--prompt N', Integer, 'Prompt tokens (default 6000)') { |v| size = v }
+end.parse!
+file, path = ARGV
+abort 'an adapter and a model are required' unless path
+abort 'needs at least 3 slots' if slots < 3
+adapter = Citron::Weights.loop_adapter(file)
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+source = Citron::Vocab.tokens(vocab, Dir[File.expand_path('../lib/citron/*.rb', __dir__)].sort.map { |f| File.read(f) }.join)
+prompt = Citron::Vocab.tokens(vocab, "Explain this code.\n") + source.first(size)
+others = [1,2].map { |i| Citron::Vocab.tokens(vocab, "Case #{i}.\n") + source[i*size, 500] }
+$stdout.sync = true
+Run = Struct.new(:logits, :ids, :prefill, :decode)
+clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+
+best = ->(row) { row.unpack('L<e'*(row.bytesize/8)).each_slice(2).first.first }
+fresh = lambda do |v, loops|
+  v.rewind(0, nil)
+  v.loops = loops
+  v.rewind(0, nil)
+end
+prefill = lambda do |v, ids|
+  started = clock.call
+  v.prefill(ids[0...-1])
+  row = v.step(ids.last)
+  [row, clock.call-started]
+end
+reply = lambda do |v, ids, &between|
+  row, seconds = prefill.(v, ids)
+  logits = v.audit_logits.unpack('e*')
+  out = [best.(row)]
+  decode = 0.0
+  (count-1).times do |i|
+    between&.call(i)
+    started = clock.call
+    out << best.(v.step(out.last))
+    decode += clock.call-started
+  end
+  Run.new(logits, out, ids.size/seconds, (count-1)/decode)
+end
+open = lambda do |**options, &work|
+  lifetime = Citron::Compute::Lifetime.new
+  Citron::Qwen4Verifier.open(model, context, gpu_index: gpu, prompt_tokens: 0, lifetime: lifetime, taps: [], **options) { |v| work.call(v) }
+ensure
+  lifetime.close
+end
+show = ->(name, run) { puts format('%-34s prefill %7.0f tok/s, decode %6.1f tok/s', name, run.prefill, run.decode) }
+
+plain = looped = nil
+open.(batch: 2048, slots: slots, batched: true) { |v| show.('plain model alone', plain = reply.(v, prompt)) }
+open.(batch: 128, looped: adapter) { |v| show.('three passes for every request', looped = reply.(v, prompt)) }
+
+failed = false
+compare = lambda do |name, run, reference, exact|
+  diff = run.logits.zip(reference.logits).map { |a, b| (a-b).abs }.max
+  match = run.ids.zip(reference.ids).take_while { |a, b| a == b }.size
+  ok = exact ? diff.zero? && match == count : match == count || diff < 0.5
+  failed ||= !ok
+  puts format('  %-46s largest logit difference %.6f, %d of %d tokens equal: %s', name, diff, match, count, ok ? 'ok' : 'FAILED')
+end
+
+open.(batch: 2048, slots: slots, batched: true, looped: adapter, loop_context: context) do |v|
+  first = reply.(v, prompt)
+  show.('on request, one pass', first)
+  compare.('against the plain model', first, plain, false)
+  fresh.(v, 3)
+  three = reply.(v, prompt)
+  show.('on request, three passes', three)
+  compare.('against a server that always loops', three, looped, false)
+  fresh.(v, 1)
+  compare.('one pass again after looping', reply.(v, prompt), first, true)
+  # Two plain conversations decode in batched steps between the looped
+  # one's tokens, which is live or swapped out in turn.
+  rows = others.each_with_index.map do |ids, i|
+    fresh.(v, 1)
+    id = best.(prefill.(v, ids).first)
+    v.swap_slot(i+1)
+    [i+1, id]
+  end
+  alone = rows.map(&:dup)
+  fresh.(v, 3)
+  spent = 0.0
+  mixed = reply.(v, prompt) do |i|
+    started = clock.call
+    v.step_batch(rows).each_with_index { |row, r| rows[r][1] = best.(row) }
+    spent += clock.call-started
+    if i.odd?
+      v.swap_slot(1)
+      v.swap_slot(1)
+    end
+  end
+  compare.('three passes beside two plain requests', mixed, three, true)
+  puts format('  batched step of the two plain ones: %.2f ms', 1000*spent/(count-1))
+  # The plain ones, against each prefilled and decoded again without looping.
+  others.each_with_index do |ids, i|
+    v.swap_slot(i+1)
+    kept = v.tokens.drop(ids.size) + [rows[i][1]]
+    fresh.(v, 1)
+    id = alone[i][1]
+    again = [id]
+    prefill.(v, ids)
+    (count-1).times { again << (id = best.(v.step(id))) }
+    same = kept == again
+    failed ||= !same
+    puts format('  %-46s %s', "plain request #{i+1} beside the looped one", same ? 'same reply as alone: ok' : 'another reply: FAILED')
+    v.swap_slot(i+1)
+  end
+end
+exit(failed ? 1 : 0)
