@@ -162,7 +162,7 @@ class RequestTimeTest < Minitest::Test
     assert_operator total.('queue_wait_seconds_total'), :>, 0
     assert_equal 6, total.('queue_peak')
     assert_equal 1, total.('build_info')
-    assert_includes rig.get('/metrics').body, 'citron_config_info{slots="4",context="4096",gpus="1,2",preset=""} 1'
+    assert_includes rig.get('/metrics').body, 'citron_config_info{slots="4",context="4096",gpus="1,2",shapes="2x4096,2x4096",preset=""} 1'
   end
 
   def test_the_first_token_of_the_answer_is_told_from_the_first_of_all
@@ -219,11 +219,47 @@ class RequestTimeTest < Minitest::Test
       rig.chat
       before = rig.app.snapshot(minute: true)
       assert_equal({'unsupported_parameter' => 1}, before[:refusals])
-      assert_equal [2]*4, before.values_at(:busy_slot_seconds, :full_seconds, :gpu_phase_seconds, :rows).map(&:size)
+      assert_equal [2]*5, before.values_at(:slot_seconds, :busy_slot_seconds, :full_seconds, :gpu_phase_seconds, :rows).map(&:size)
       assert_equal %i[busy prefill cache decode_batched decode_alone other], before[:gpu_phase_seconds].first.keys
       after = rig.app.snapshot
       after[:gpu_phase_seconds].zip(before[:gpu_phase_seconds]) { |now, was| now.each { |phase, s| assert_operator s, :>=, was[phase] } }
       assert_operator JSON.generate(after).bytesize, :<, 4096
+    end
+  end
+
+  # A drained GPU's slots count neither as idle nor as full.
+  def test_the_counters_of_gpus_with_different_slots
+    ServerRig.open(gpu_index: [1, 2], parallel: [1, 3], context_size: [4000, 3000]) do |rig|
+      rig.wait_until { rig.get('/health').json['status'] == 'ok' }
+      rig.engines.each { |engine| engine.reply = rig.tokens('Hello.') }
+      assert_includes rig.get('/metrics').body, 'citron_config_info{slots="4",context="4000",gpus="1,2",shapes="1x4000,3x1000",preset=""} 1'
+      rig.engines.each(&:hold)
+      # Only the first GPU holds it, which is full then.
+      long = Thread.new { rig.chat('word '*1500, max_tokens: 5) }
+      rig.wait_until { rig.engine.requests.size == 1 }
+      waiting = Thread.new { rig.chat('word '*1600, max_tokens: 5) }
+      rig.wait_until { rig.app.snapshot[:queued] == 1 }
+      before = rig.app.snapshot
+      sleep 0.1
+      after = rig.app.snapshot
+      grown = ->(field) { [*after[field]].zip([*before[field]]).map { |now, was| now-was } }
+      time = grown.(:busy_slot_seconds).first
+      assert_operator time, :>=, 0.1
+      assert_in_delta time, grown.(:full_seconds).first, 0.002
+      assert_in_delta time, grown.(:queue_seconds).first, 0.002
+      # Not out of room: the slots of the other GPU are free, if too small.
+      assert_equal [0, 0, 0], [*grown.(:all_full_seconds), grown.(:full_seconds)[1], grown.(:busy_slot_seconds)[1]]
+      grown.(:slot_seconds).zip([1, 3]) { |seconds, slots| assert_in_delta slots*time, seconds, 0.006 }
+      rig.engines.each(&:release)
+      assert_equal [200, 200], [long, waiting].map { |client| client.value.code }
+      finished(rig, 2).each { |record| assert_adds_up(record) }
+
+      rig.post('/admin/gpus/2/drain', '')
+      rig.wait_until { rig.get('/health').json['gpus'][1]['state'] == 'drained' }
+      idle = rig.app.snapshot
+      sleep 0.05
+      assert_equal idle[:slot_seconds][1], rig.app.snapshot[:slot_seconds][1]
+      assert_operator rig.app.snapshot[:slot_seconds][0], :>, idle[:slot_seconds][0]
     end
   end
 
@@ -235,6 +271,8 @@ class RequestTimeTest < Minitest::Test
     ServerRig.open(reasoning: 'high') do |rig|
       rig.engine.reply = rig.tokens('One.</think>Two.')
       rig.chat(prompt_cache_key: 'k', user: 'me')
+      # As with --loop-on-request.
+      rig.app.instance_variable_set(:@loop_context, 1000)
       metrics = rig.get('/metrics').body.scan(/^# TYPE (\S+)/).flatten
       assert_empty metrics - named
       record = finished(rig, 1).last

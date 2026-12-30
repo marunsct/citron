@@ -106,7 +106,8 @@ module Citron
         usage = @scheduler.usage
         by_gpu = ->(values) { replicas.map { |r| [nil, {gpu: gpu_name(r)}, values[r.index].round(3)] } }
         rows = replicas.zip(step_rows).flat_map { |r, steps| steps.map { |n, count| [nil, {gpu: gpu_name(r), rows: n}, count] } }
-        [[:slot_busy_seconds_total, 'counter', 'Slots in use, summed over time.', by_gpu.(usage[:busy_slot_seconds])],
+        [[:slot_seconds_total, 'counter', 'Slots in service or still in use, summed over time.', by_gpu.(usage[:slot_seconds])],
+         [:slot_busy_seconds_total, 'counter', 'Slots in use, summed over time.', by_gpu.(usage[:busy_slot_seconds])],
          [:slots_full_seconds_total, 'counter', 'Time with every slot of the GPU in use.', by_gpu.(usage[:full_seconds])],
          [:all_slots_full_seconds_total, 'counter', 'Time with no free slot on any GPU in service.', [[nil, {}, usage[:all_full_seconds].round(3)]]],
          [:queue_wait_seconds_total, 'counter', 'Requests waiting for a slot, summed over time.', [[nil, {}, usage[:queue_seconds].round(3)]]],
@@ -114,12 +115,14 @@ module Citron
          [:decode_step_rows_total, 'counter', 'Batched decode steps, by the requests that shared one.', rows]].map { |metric| Metrics.text(*metric) }.join
       end
 
-      # Facts as the labels of a constant 1.
+      # Facts as the labels of a constant 1. context: of the largest slot.
+      # shapes: the slots and context of each of gpus, as --slots takes them.
       def about_metrics
         gpus = replicas.map { |r| gpu_name(r) }.join(',')
-        config = {slots: @scheduler.slots, context: @capacity, gpus: gpus, preset: @config&.dig(:values, 'preset')}
+        shapes = replicas.map { |r| "#{r.slots}x#{r.capacity || @capacity}" }.join(',')
+        config = {slots: @scheduler.slots, context: @capacity, gpus: gpus, shapes: shapes, preset: @config&.dig(:values, 'preset')}
         Metrics.text(:build_info, 'gauge', 'The commit and the shader compiler that this server runs.', [[nil, BUILD.slice(:commit, :glslc), 1]]) <<
-          Metrics.text(:config_info, 'gauge', 'Slots of all GPUs, tokens of each slot, GPUs and preset.', [[nil, config, 1]])
+          Metrics.text(:config_info, 'gauge', 'Slots of all GPUs, tokens of the largest one, GPUs, slots and tokens of a slot on each, and preset.', [[nil, config, 1]])
       end
 
       # GET /stats/requests?hours=H or since=EPOCH, &format=jsonl: the logged

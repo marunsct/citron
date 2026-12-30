@@ -110,7 +110,8 @@ A snapshot is what `current` in `GET /stats` shows. These counters only grow unt
 
 | Field | Meaning |
 | --- | --- |
-| `busy_slot_seconds` | Slots in use, summed over time. By the seconds that passed: slots in use on average |
+| `slot_seconds` | Slots in service (also while the GPU loads), summed over time, and those still in use on a GPU that was taken out of service |
+| `busy_slot_seconds` | Slots in use, summed over time. By `slot_seconds`: how full the GPU was, however many slots it has and however long it served. By the seconds that passed: slots in use on average |
 | `full_seconds` | Time with every slot of the GPU in use |
 | `all_full_seconds` | Time with no free slot on any GPU in service |
 | `queue_seconds` | Waiting requests, summed over time |
@@ -123,6 +124,8 @@ A snapshot is what `current` in `GET /stats` shows. These counters only grow unt
 `slots`, `busy`, `queued`, `gpus`, the `store_*` and memory fields are values of the moment. `cache_requests`, `cached_tokens` and `computed_tokens` are counters too.
 
 A server is too small if `full_seconds` grows nearly as fast as the clock while `queue_seconds` grows too. A card can be busy all the time and still have room: then `rows` shows few requests in each step.
+
+Where GPUs have [slots of different sizes](config.md#different-slots-for-each-gpu), a long request can wait for a large slot while small ones are free. `queue_seconds` then grows and `all_full_seconds` does not: look at `full_seconds` of the GPU with the large slots. A request with several passes also waits for a GPU of its own (`--loop-queue`), whatever slots are free.
 
 ## Metrics
 
@@ -176,19 +179,21 @@ histogram_quantile(0.95, sum by (le) (rate(citron_time_to_first_token_seconds_bu
 | `citron_slots` | gauge | `state` | Slots busy and idle now |
 | `citron_queued_requests` | gauge | | Requests that wait now |
 | `citron_queue_peak` | gauge | | Most that waited since the last minute snapshot |
+| `citron_slot_seconds_total` | counter | `gpu` | As `slot_seconds` |
 | `citron_slot_busy_seconds_total` | counter | `gpu` | As `busy_slot_seconds` |
 | `citron_slots_full_seconds_total` | counter | `gpu` | As `full_seconds` |
 | `citron_all_slots_full_seconds_total` | counter | | As `all_full_seconds` |
 | `citron_queue_wait_seconds_total` | counter | | As `queue_seconds` |
 | `citron_decode_step_rows_total` | counter | `gpu`, `rows` | As `rows` |
 | `citron_loop_slots` | gauge | `state` | Places for requests with several passes; only with `--loop-on-request` |
-| `citron_replica_state` | gauge | `gpu`, `state` | 1 for the state the GPU is in |
+| `citron_loop_queued_requests` | gauge | | Those requests that wait for another to end (`--loop-queue`) |
+| `citron_replica_state` | gauge | `gpu`, `state` | 1 for the state the GPU is in: `loading`, `ready`, `failed`, `draining` or `drained` ([operations.md](operations.md)) |
 | `citron_gpu_failures_total` | counter | `gpu` | Times work on it failed |
 | `citron_gpu_busy_seconds_total` | counter | `thread` | GPU time: the thread had work |
 | `citron_gpu_phase_seconds_total` | counter | `thread`, `phase` | GPU time by phase |
 | `citron_gpu_section_seconds_total`, `citron_gpu_section_calls_total` | counter | `thread`, `section` | The same in the sections of `CITRON_PROFILE=1` |
 | `citron_build_info` | gauge | `commit`, `glslc` | Always 1 |
-| `citron_config_info` | gauge | `slots`, `context` (of a slot), `gpus`, `preset` | Always 1 |
+| `citron_config_info` | gauge | `slots` (of all GPUs), `context` (of the largest slot), `gpus`, `shapes` (slots x tokens on each of `gpus`), `preset` | Always 1 |
 
 `gpu` is the card's index, or `default` for a server without `--gpu`.
 

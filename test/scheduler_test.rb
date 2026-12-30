@@ -73,7 +73,7 @@ class SchedulerTest < Minitest::Test
     s.disable(0)
     time += 100_000 # the only GPU left is full
     used = s.usage(reset: true)
-    assert_equal({busy_slot_seconds: [111_110.0, 222_200.0], full_seconds: [111_110.0, 111_100.0], all_full_seconds: 111_100.0,
+    assert_equal({slot_seconds: [111_115.0, 222_230.0], busy_slot_seconds: [111_110.0, 222_200.0], full_seconds: [111_110.0, 111_100.0], all_full_seconds: 111_100.0,
                   queue_seconds: 112_000.0, queue_peak: 2}, used)
     # The peak starts again from those that wait still.
     assert_equal 1, s.usage[:queue_peak]
@@ -82,6 +82,8 @@ class SchedulerTest < Minitest::Test
     assert_equal 0, s.usage(reset: true).then { s.usage[:queue_peak] }
     time += 1
     assert_equal used.slice(:queue_seconds, :busy_slot_seconds), s.usage.slice(:queue_seconds, :busy_slot_seconds)
+    # Out of service and empty, the slots of group 0 are not there to be used.
+    assert_equal [used[:slot_seconds][0], used[:slot_seconds][1]+2], s.usage[:slot_seconds]
     s.disable(1)
     time += 1
     assert_equal used[:all_full_seconds], s.usage[:all_full_seconds]

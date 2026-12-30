@@ -137,8 +137,15 @@ class FailingCacheTest < Minitest::Test
     assert_empty router.instance_variable_get(:@claims), seed
     assert_empty store.stats.instance_variable_get(:@in_flight), seed
     rig.engines.each { |cache| assert_equal [0, []], [cache.busy_slots, cache.running], seed }
-    ids = rig.app.request_log.records(type: 'request').map { |record| record['id'] }
+    records = rig.app.request_log.records(type: 'request')
+    ids = records.map { |record| record['id'] }
     assert_equal ids.uniq, ids, seed
+    # Each knows where its time went, moves and lost runs included.
+    records.select { |record| record.key?('tail_ms') }.each do |record|
+      terms = record.values_at(*%w[parse_ms queue_ms move_ms gpu_wait_ms setup_ms prefill_ms decode_ms tail_ms])
+      assert_operator terms.min, :>=, 0, "#{seed}: #{record}"
+      assert_in_delta record['duration_ms'], terms.sum, 5, "#{seed}: #{record}"
+    end
     # What the stand-in raises when a restored state is another's.
     refute_match(/wrong|copy does not end|could not explain|undefined/, rig.log, seed)
   end

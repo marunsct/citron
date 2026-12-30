@@ -36,13 +36,15 @@ module Citron
       @hold_ms = nil
       @clock = clock
       @counted_at = clock.call
-      @busy_seconds, @full_seconds = Array.new(@groups.size, 0.0), Array.new(@groups.size, 0.0)
+      @slot_seconds, @busy_seconds, @full_seconds = Array.new(3) { Array.new(@groups.size, 0.0) }
       @all_full_seconds = @queue_seconds = 0.0
       @queue_peak = 0
     end
 
     # How full the slots were since the start, in seconds that only grow, so
     # that the difference of two readings is exact for the time between:
+    #   slot_seconds       slots in service or still in use, summed over time,
+    #                      for each group: what busy_slot_seconds is a part of
     #   busy_slot_seconds  slots in use, summed over time, for each group
     #   full_seconds       time with every slot of a group in use
     #   all_full_seconds   time with no free slot in any group in service
@@ -52,8 +54,8 @@ module Citron
     def usage(reset: false)
       @lock.synchronize do
         count_time
-        {busy_slot_seconds: @busy_seconds.dup, full_seconds: @full_seconds.dup, all_full_seconds: @all_full_seconds, queue_seconds: @queue_seconds,
-         queue_peak: @queue_peak}.tap { @queue_peak = waiting if reset }
+        {slot_seconds: @slot_seconds.dup, busy_slot_seconds: @busy_seconds.dup, full_seconds: @full_seconds.dup,
+         all_full_seconds: @all_full_seconds, queue_seconds: @queue_seconds, queue_peak: @queue_peak}.tap { @queue_peak = waiting if reset }
       end
     end
 
@@ -225,7 +227,9 @@ module Citron
       seconds, @counted_at = now-@counted_at, now
       return unless seconds.positive?
       @groups.each_with_index do |slots, g|
-        @busy_seconds[g] += (slots-@free[g])*seconds
+        busy = slots-@free[g]
+        @slot_seconds[g] += (@disabled[g] ? busy : slots)*seconds
+        @busy_seconds[g] += busy*seconds
         @full_seconds[g] += seconds if @free[g].zero?
       end
       @all_full_seconds += seconds if free_slots.zero? && !@disabled.all?
