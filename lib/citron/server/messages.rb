@@ -35,7 +35,7 @@ module Citron
         session = [headers['x-claude-code-session-id'], headers['x-claude-code-agent-id']].compact
         chat['prompt_cache_key'] ||= session.join(':') unless session.empty?
         kind = headers['x-claude-code-request-class']
-        Foreign.hint(chat, kind == 'main' ? 'normal' : 'low') if %w[main subagent workflow compaction auxiliary].include?(kind)
+        Foreign.hint(chat, kind == 'main' ? 'normal' : 'low', headers) if %w[main subagent workflow compaction auxiliary].include?(kind)
         transcript = Transcript.new(memory: memory, images: images)
         system(transcript, data['system'])
         messages = data['messages']
@@ -44,6 +44,7 @@ module Citron
         chat['messages'] = transcript.messages
         chat['tools'] = Array(data['tools']).filter_map { |tool| tool(tool, guided) }
         choice(chat, data['tool_choice'])
+        chat['parallel_tool_calls'] = false if data['tool_choice'].is_a?(Hash) && data['tool_choice']['disable_parallel_tool_use'] == true
         # 0 reads the prompt into the cache and answers nothing.
         data['max_tokens'] == 0 ? chat['n_predict'] = 0 : chat['max_tokens'] = data['max_tokens']
         stops = data['stop_sequences']

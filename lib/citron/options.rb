@@ -252,6 +252,18 @@ module Citron
       option 'queue-depth', Integer, arg: 'N', to: :server, default: 8, check: NONNEGATIVE,
              help: 'Requests that may wait; more get 503',
              more: 'With a preset, twice the number of slots.'
+      option 'queue-age-limit', Float, arg: 'SECONDS', to: :server, default: 30, check: NONNEGATIVE,
+             help: 'Wait after which a request is as urgent as any',
+             more: 'Requests may say how urgent they are (docs/api.md, Priority). One that has waited this long lets nobody else pass, so that none waits for ever. If most wait longer than this anyway, urgent ones gain little: raise it. 0 keeps the line in arrival order.'
+      option 'reserve-slots', Integer, arg: 'N', to: :server, default: 0, check: NONNEGATIVE,
+             help: 'Slots that only requests of high priority take',
+             more: 'Of all GPUs together. The others run in the rest, so a chat that sends high priority starts at once beside any number of agents. The slot is idle otherwise: one of eight costs the agents about 6% of their requests per hour (simulated). See docs/operations.md.'
+      option 'prefill-turn', Integer, arg: 'TOKENS', to: :server, shown: '8192', check: POSITIVE,
+             help: 'Prompt tokens to read before others get a turn',
+             more: 'A multiple of the width in which the model reads prompts (4096 for the IQ3_XXS model in slots of 32,768 tokens or more). 4096 shortens the longest waits inside other replies by about a third, with as many requests an hour (simulated). No effect with --stable-prefill, which pauses at every grid point.'
+      option 'max-request-seconds', Float, arg: 'N', to: :server, shown: 'no limit', check: POSITIVE,
+             help: 'Longest a request may run; its reply then ends',
+             more: 'Counted from the start of its run, not from its arrival. The reply ends as at its token limit, with finish_reason length and citron.deadline true.'
       option 'loop-queue', Integer, arg: 'N', to: :server, default: 0, check: NONNEGATIVE,
              help: 'Looped requests that may wait; more get 503',
              more: 'With --loop-on-request, each GPU runs one looped request at a time. So many more wait in line, where others may pass them.'
@@ -356,6 +368,9 @@ module Citron
       option 'tool-call-recovery', %w[off safe lenient], arg: 'MODE', to: :server, default: 'safe',
              help: 'Tool calls with a missing tag: off, safe or lenient',
              more: 'safe accepts a whole call without </tool_call> at the end of a reply; lenient also one without </function>, and calls written as JSON.'
+      option 'honor-parallel-tool-calls', :switch, to: :server, default: false,
+             help: 'One tool call a reply for clients that ask so',
+             more: 'End the reply after its first tool call if the request has parallel_tool_calls false (disable_parallel_tool_use in /v1/messages). By default that field is ignored.'
       option 'guided-output', :switch, to: :server, default: false,
              help: 'Hold JSON answers and tool calls to a schema',
              more: 'Accept response_format json_object and json_schema, and hold strict and required tool calls to their schemas, choosing among the 64 likeliest tokens.'
@@ -487,7 +502,9 @@ module Citron
     # Beginnings that were enough for these options, as OptionParser allows,
     # until others came to share them. Neither help nor the docs list them.
     SHORT = {'listen' => %w[lis list], 'context-size' => %w[con], 'slot-quantum' => %w[slo slot slot-], 'model-id' => %w[model-],
-             'presence-penalty' => %w[pres prese], 'reasoning-temperature' => %w[reasoning-]}.freeze
+             'presence-penalty' => %w[pres prese], 'reasoning-temperature' => %w[reasoning-],
+             'queue-depth' => %w[que queu queue queue-], 'prefill-batch' => %w[pref prefi prefil prefill prefill-],
+             'max-output-tokens' => %w[max max-]}.freeze
 
     def self.define(opts, option, given)
       types = option.valued? && option.type != String ? [option.type] : []

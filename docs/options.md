@@ -47,6 +47,10 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 | Option | What it does | Default |
 | --- | --- | --- |
 | `--queue-depth N` | Requests that may wait; more get 503. With a preset, twice the number of slots. | 8 |
+| `--queue-age-limit SECONDS` | Wait after which a request is as urgent as any. Requests may say how urgent they are (docs/api.md, Priority). One that has waited this long lets nobody else pass, so that none waits for ever. If most wait longer than this anyway, urgent ones gain little: raise it. 0 keeps the line in arrival order. | 30 |
+| `--reserve-slots N` | Slots that only requests of high priority take. Of all GPUs together. The others run in the rest, so a chat that sends high priority starts at once beside any number of agents. The slot is idle otherwise: one of eight costs the agents about 6% of their requests per hour (simulated). See docs/operations.md. | 0 |
+| `--prefill-turn TOKENS` | Prompt tokens to read before others get a turn. A multiple of the width in which the model reads prompts (4096 for the IQ3_XXS model in slots of 32,768 tokens or more). 4096 shortens the longest waits inside other replies by about a third, with as many requests an hour (simulated). No effect with --stable-prefill, which pauses at every grid point. | 8192 |
+| `--max-request-seconds N` | Longest a request may run; its reply then ends. Counted from the start of its run, not from its arrival. The reply ends as at its token limit, with finish_reason length and citron.deadline true. | no limit |
 | `--loop-queue N` | Looped requests that may wait; more get 503. With --loop-on-request, each GPU runs one looped request at a time. So many more wait in line, where others may pass them. | 0 |
 | `--retry-after SECONDS\|auto` | Retry-After of a request refused while busy. In seconds. auto estimates it from the queue, at most 30. | 1 |
 | `--shutdown-grace N` | Seconds running requests get to finish at shutdown. Then they are cancelled. | 5 |
@@ -97,6 +101,7 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 | `--answer-reserve N` | Tokens that --thinking-guard keeps for the answer. Of a reply's limit, or half of a small limit. | 1024 |
 | `--thinking-loop-detect MODE` | Reasoning that repeats itself: off, log or act. log counts it; act closes the thinking block too. | log |
 | `--tool-call-recovery MODE` | Tool calls with a missing tag: off, safe or lenient. safe accepts a whole call without </tool_call> at the end of a reply; lenient also one without </function>, and calls written as JSON. | safe |
+| `--[no-]honor-parallel-tool-calls` | One tool call a reply for clients that ask so. End the reply after its first tool call if the request has parallel_tool_calls false (disable_parallel_tool_use in /v1/messages). By default that field is ignored. | off |
 | `--[no-]guided-output` | Hold JSON answers and tool calls to a schema. Accept response_format json_object and json_schema, and hold strict and required tool calls to their schemas, choosing among the 64 likeliest tokens. | off |
 | `--guided-fallback MODE` | Where no token fits the format: fail or relax. With --guided-output: fail the request, or go on unguided and report valid: false. | fail |
 | `--[no-]draft-copy` | Also draft by copying from the conversation. With --draft: a request that decodes alone also proposes what followed the last time its last tokens appeared. | off |

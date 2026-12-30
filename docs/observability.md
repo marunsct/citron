@@ -78,10 +78,10 @@ Every record has `t` (when it was written, seconds since 1970) and `type` (`requ
 | `finish_reason` | `stop`, `length` or `tool_calls` |
 | `gpu`, `slot` | Where it ran; `gpu` only with several |
 | `key` | A hash of its `prompt_cache_key` |
-| `effort`, `stream`, `loop_passes` | What it asked for; `loop_passes` if more than 1 |
+| `effort`, `stream`, `loop_passes`, `priority` | What it asked for; `loop_passes` if more than 1, `priority` if `high` or `low` ([api.md](api.md#priority)) |
 | `prompt_tokens`, `cached_tokens`, `prefill_tokens` | The prompt, what the cache served of it, and what was computed. If the prompt was not read to its end, `prefill_tokens` is what was |
 | `prefill_per_second`, `decode_per_second` | Tokens by `prefill_ms` and `decode_ms`, waits included |
-| `generated_tokens`, `reasoning_tokens`, `budget_ended` | The reply, its reasoning, and whether a budget ended that |
+| `generated_tokens`, `reasoning_tokens`, `budget_ended`, `deadline` | The reply, its reasoning, whether a budget ended that, and whether `--max-request-seconds` ended the reply |
 | `cache_path`, `cache_reason`, `cache_diverged_at`, `cache_restored_at`, `cache_part`, `cache_cause`, `cache_lost_tokens`, `history_tokens`, `discarded_tokens`, `openings` | How the cache served it ([api.md](api.md#why-a-prompt-missed-the-cache)) |
 | `tokenize_ms` | Time to turn the prompt into tokens |
 | `draft_n`, `draft_accepted`, `draft_batched_n`, `draft_by_pos`, `draft_copy_n`, `draft_copy_accepted` | Drafted tokens, how many held, tokens decoded in shared steps, and drafts by place in the block and by copying |
@@ -123,6 +123,8 @@ A snapshot is what `current` in `GET /stats` shows. These counters only grow unt
 
 `slots`, `busy`, `queued`, `gpus`, the `store_*` and memory fields are values of the moment. `cache_requests`, `cached_tokens` and `computed_tokens` are counters too.
 
+With `--reserve-slots`, requests can wait while the reserved slot is free: `queue_seconds` grows, and `all_full_seconds` only while that slot is in use too.
+
 A server is too small if `full_seconds` grows nearly as fast as the clock while `queue_seconds` grows too. A card can be busy all the time and still have room: then `rows` shows few requests in each step.
 
 Where GPUs have [slots of different sizes](config.md#different-slots-for-each-gpu), a long request can wait for a large slot while small ones are free. `queue_seconds` then grows and `all_full_seconds` does not: look at `full_seconds` of the GPU with the large slots. A request with several passes also waits for a GPU of its own (`--loop-queue`), whatever slots are free.
@@ -141,6 +143,7 @@ Names begin with `citron_`. Labels only take values that the server knows; a key
 | `citron_foreign_host_requests_total` | counter | | Requests of any kind for a host name that is not the server's ([clients.md](clients.md#a-server-that-others-can-reach)) |
 | `citron_requests_requeued_total` | counter | `cause` | Requests that lost their GPU and ran again |
 | `citron_replies_total`, `citron_tool_calls_total`, `citron_thinking_loops_total` | counter | `kind`, `finish`; `result`; none | What replies held ([output.md](output.md)) |
+| `citron_deadline_ends_total` | counter | | Replies that `--max-request-seconds` ended |
 | `citron_guided_total`, `citron_guided_forced_total`, `citron_guided_fallback_total` | counter | `kind`, `result`; none; `reason` | Guided replies ([output.md](output.md)) |
 | `citron_generated_tokens_total` | counter | `phase`: `reasoning`, `answer` | Tokens generated |
 | `citron_reasoning_budget_ends_total` | counter | | Replies whose reasoning a budget ended |

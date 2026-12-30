@@ -11,6 +11,7 @@ require_relative '../scheduler'
 require_relative '../timings'
 require_relative 'encoders/chat_completions'
 require_relative 'encoders/completions'
+require_relative 'priority'
 
 module Citron
   class Server
@@ -39,16 +40,18 @@ module Citron
     #                 opens with reasoning), budget (of reasoning tokens) and
     #                 passes; tokenize_ms for the log; control (Control) and
     #                 guided (Guided::Request), where the request has them;
+    #                 single_call, to end the reply after a tool call;
     #                 and for the encoder timings_per_token, return_progress
     #                 and include_usage
     #   extensions    citron's own request fields
+    #   priority      its place in line (Scheduler::PRIORITIES)
     #   call          its Call, if it came over HTTP
     #   cache         more arguments of PromptCache#generate
     #   need          the tokens of a slot that would do for prompt and reply
     #   steered       gives budget and sampling for another limit, where the
     #                 slot has less room than the largest one
     Job = Struct.new(:id, :call, :conversation, :ids, :sampling, :limit, :stream, :key, :header, :loops, :options, :extensions, :cache,
-                     :need, :steered, keyword_init: true)
+                     :need, :steered, :priority, keyword_init: true)
 
     # Whether the budget ended the reasoning: past the budget, every token
     # of the thinking block (its </think> counted) was forced.
@@ -113,6 +116,9 @@ module Citron
         tokenize_ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
         ids = with_images(ids, conversation.images) if chat
         extensions = extensions(data)
+        priority = Priority.asked(data, headers) || 'normal'
+        # Ignored without --honor-parallel-tool-calls, as it always was.
+        single = @honor_parallel_tool_calls && !flag.('parallel_tool_calls', true)
         pin = extensions['cache_pin']
         limit = token_limit(data, ids, passes, loops, pin)
         parts = prompt_parts(conversation) if chat
@@ -138,10 +144,11 @@ module Citron
                 limit: limit, stream: stream, key: key,
                 # A request that changes these shares no prefix with the previous one.
                 header: ([sampling.header_effort, conversation.tools].hash if chat),
-                loops: loops, extensions: extensions, need: (tokens_needed(data, ids, limit) if loops == 1), steered: steered,
+                loops: loops, extensions: extensions, priority: priority, need: (tokens_needed(data, ids, limit) if loops == 1), steered: steered,
                 cache: {parts: parts, pin: (pin_position(ids, parts) if pin)}.compact,
                 options: {**reply, include_usage: stream_options['include_usage'], reuse: flag.('cache_prompt', true), seed: seed, stops: stops,
                           effort: effort, thinking: thinking, budget: budget, passes: passes, control: control, guided: guided,
+                          single_call: single,
                           tokenize_ms: tokenize_ms.round(2)})
       end
 
@@ -160,7 +167,7 @@ module Citron
         begin
           routing = routing_of(job)
           router.check(routing)
-          ticket = job.loops > 1 || router.picky?(routing) ? @scheduler.enqueue(passable: true) : @scheduler.enqueue
+          ticket = @scheduler.enqueue(passable: job.loops > 1 || router.picky?(routing), priority: job.priority)
         rescue StandardError
           router.end_loop(place) if place
           raise
@@ -191,6 +198,7 @@ module Citron
                  effort: job.options[:effort], stream: job.stream, prompt_tokens: job.ids.size, limit: job.limit, timings: timings,
                  loop_passes: job.options[:passes], openings: openings(job.ids), tokenize_ms: job.options[:tokenize_ms]}
         entry.merge!({client_id: job.call.client_id, label: job.call.label}.compact) if job.call
+        entry[:priority] = job.priority unless job.priority == 'normal'
         # Shown on the dashboard while it runs; logged when it ends.
         track(entry)
         job.call&.tracked = true
@@ -318,9 +326,10 @@ module Citron
         reply = timings.reply = Reply.new
         reply.tokens = [] if options[:keep_tokens]
         options[:guided]&.report&.reset
+        deadline = monotonic + @max_request_seconds if @max_request_seconds
         reason, usage = run_completion(timings, job.ids, job.limit, options[:seed], job.sampling, options[:stops], job.conversation,
                                        options[:thinking], options[:reuse], job.key, pause, cache: replica.cache, header: job.header,
-                                       loops: job.loops, guided: options[:guided], cache_options: job.cache || {}) { |field,value| out.call(field, value, (timings.to_h if options[:timings_per_token])) }
+                                       loops: job.loops, guided: options[:guided], deadline: deadline, single_call: options[:single_call], cache_options: job.cache || {}) { |field,value| out.call(field, value, (timings.to_h if options[:timings_per_token])) }
         reply_stats.add(reply, timings.draft_tally)
         if (failure = options[:guided]&.report&.failed)
           warn "citron #{job.id}: guided output failed: #{failure}"
@@ -332,7 +341,8 @@ module Citron
         stats[:loop_passes] = options[:passes]
         ended = Server.budget_ended?(options[:budget], usage)
         record_generation(stats, usage, ended)
-        stats[:citron] = {guided: reply.guided_to_h} if reply.guided
+        own = {guided: reply.guided_to_h, deadline: reply.deadline}.compact
+        stats[:citron] = own unless own.empty?
         entry[:logged] = log_request(entry, reason, usage, stats, ended, account)
         warn request_line(job.id, replicas.size > 1 ? replica.label : nil, ticket.wait_ms, stats, timings, job.key, options[:effort],
                           usage, job.ids, ended)
@@ -648,7 +658,7 @@ module Citron
         prompt = entry[:timings].prompt_read? ? stats[:cache_n].to_i + stats[:prompt_n].to_i : 0
         cache = entry[:timings].cache_outcome
         time = account.transform_values { |v| tenths(v) }
-        record = {v: RequestLog::VERSION, arrived: entry[:arrived]&.round(3), label: entry[:label], id: entry[:id], client_id: entry[:client_id], status: status, **outcome, requeued: entry[:requeued], finish_reason: reason, gpu: entry[:gpu], key: entry[:key], effort: entry[:effort],
+        record = {v: RequestLog::VERSION, arrived: entry[:arrived]&.round(3), label: entry[:label], priority: entry[:priority], id: entry[:id], client_id: entry[:client_id], status: status, **outcome, requeued: entry[:requeued], finish_reason: reason, gpu: entry[:gpu], key: entry[:key], effort: entry[:effort],
                   stream: entry[:stream], duration_ms: account[:duration_ms].round,
                   queue_ms: account[:queue_ms].round, prompt_tokens: prompt.positive? ? prompt : entry[:prompt_tokens],
                   cached_tokens: stats[:cache_n].to_i, prefill_tokens: stats[:prompt_n].to_i,

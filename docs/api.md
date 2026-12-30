@@ -56,6 +56,31 @@ A client may send an `X-Request-Id` of its own, up to 128 printable ASCII charac
 
 It may also label requests, such as with the run or the stage they belong to: with an `X-Citron-Label` header, `"citron": {"label": "run-17/review"}` in the body, or OpenAI's `user`; the first of these that is present counts. The request log keeps up to 64 printable characters as `label`, so do not put anything there that should not be stored.
 
+## Priority
+
+Requests wait for a slot in arrival order. A client may say that one is more or less urgent: `high`, `normal` or `low`. Look for `priority` in `citron.features` of `GET /props`. The first of these that is present counts:
+
+| Where | Values |
+| --- | --- |
+| `"citron": {"priority": "high"}` in the body | `high`, `normal`, `low`; anything else is refused |
+| `X-Citron-Priority` header | The same |
+| `service_tier` in the body | `priority` means `high` and `flex` means `low`; others say nothing |
+| Headers that Claude Code and Codex send by themselves ([clients.md](clients.md#who-goes-first)) | `low` for a subagent's request |
+
+* It only sorts the line. While a slot is free, it changes nothing, and a request that runs is never interrupted.
+* Requests of the same priority keep arrival order.
+* A request that has waited for `--queue-age-limit` seconds (30) is as urgent as any: only those that came before it still go first. So nobody waits for ever.
+* A request is refused with `queue_full` for the requests that would be ahead of it. One of high priority still gets a place in a line full of others.
+* A request that lost its GPU and runs again goes before all of them.
+
+[operations.md](operations.md#the-chat-feels-slow-while-agents-run) says when this helps, and what `--reserve-slots` adds.
+
+## Shorter replies than the model would give
+
+**One tool call.** `parallel_tool_calls: false` asks for one tool call at most. The model does not know of it, and by default the server ignores it. With `--honor-parallel-tool-calls` it ends the reply after the first call, with `finish_reason` `tool_calls`; what else the model would have called, it calls in the next turn, if it still wants to. In `/v1/messages` the field is `disable_parallel_tool_use` of `tool_choice`.
+
+**A time limit.** With `--max-request-seconds N` a reply that is still being generated N seconds after its request started to run ends there. That is no error: `finish_reason` is `length`, as at the token limit (`max_tokens` in `/v1/messages`, `incomplete` in `/v1/responses`), and the response has `"citron": {"deadline": true}`. The wait in line does not count, and a prompt is always read to its end, so that the next request finds it in the cache. A tool call that was cut off is not passed on. Use it against replies that would go on until the slot is full, and set it well above the longest that you want.
+
 ## Records of requests that did not end well
 
 `GET /stats/requests` gives one record for each request. `status` is one of:

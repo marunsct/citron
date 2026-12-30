@@ -18,6 +18,8 @@ module Citron
       attr_accessor :thinking_loop_at
       # The stop string that ended it, if one did.
       attr_accessor :stopped_by
+      # true if --max-request-seconds ended it.
+      attr_accessor :deadline
       # Every token generated, where somebody set this to a list for them.
       attr_accessor :tokens
 
@@ -46,7 +48,8 @@ module Citron
       # Fields of the request's log record; nil ones are left out.
       def log_fields
         {empty_reply: @kind == 'empty' || @kind == 'reasoning_only' || nil, ended_in_reasoning: @kind == 'reasoning_only' || nil,
-         thinking_loop_at: @thinking_loop_at, tool_calls: (@calls.dup unless @calls.empty?), guided: @guided&.fetch(:result)}
+         thinking_loop_at: @thinking_loop_at, tool_calls: (@calls.dup unless @calls.empty?), guided: @guided&.fetch(:result),
+         deadline: @deadline}
       end
     end
 
@@ -56,6 +59,7 @@ module Citron
         replies_total: 'Finished replies by what they held: content, a tool call, nothing, or only reasoning.',
         tool_calls_total: 'Tool calls the model wrote, by whether they parsed, were recovered, broke their schema or stayed text.',
         thinking_loops_total: 'Replies whose reasoning repeated itself.',
+        deadline_ends_total: 'Replies that --max-request-seconds ended.',
         guided_total: 'Guided replies by format and by whether they kept it.',
         guided_forced_total: 'Tokens of guided replies that were certain and written without a candidate of the model.',
         guided_fallback_total: 'Places where no candidate of a guided reply fitted, by what was done.',
@@ -70,7 +74,7 @@ module Citron
         Reply::KINDS.each { |kind| %w[stop length].each { |finish| @counts[:replies_total][{kind: kind, finish: finish}] = 0 } unless kind == 'tool_call' }
         @counts[:replies_total][{kind: 'tool_call', finish: 'tool_calls'}] = 0
         Reply::CALLS.each { |result| @counts[:tool_calls_total][{result: result}] = 0 }
-        %i[thinking_loops_total guided_forced_total].each { |name| @counts[name][{}] = 0 }
+        %i[thinking_loops_total deadline_ends_total guided_forced_total].each { |name| @counts[name][{}] = 0 }
       end
 
       def add(reply, tally = nil)
@@ -78,6 +82,7 @@ module Citron
           count(:replies_total, kind: reply.kind, finish: reply.finish) if reply.kind
           reply.calls.each { |result, n| count(:tool_calls_total, n, result: result) }
           count(:thinking_loops_total) if reply.thinking_loop_at
+          count(:deadline_ends_total) if reply.deadline
           if (guided = reply.guided)
             count(:guided_total, kind: guided[:kind], result: guided[:result])
             count(:guided_forced_total, guided[:forced])

@@ -75,6 +75,10 @@ Results of parallel tool calls go into the prompt in the order of the calls, wha
 
 A stream that is silent for 15 seconds, while it waits, reads a prompt or writes a long tool call, gets an event that says nothing (`ping`, or `response.in_progress`). `--sse-keepalive SECONDS` changes the 15.
 
+## Who goes first
+
+Both clients say in their headers when a request is not the main conversation's: Claude Code with `x-claude-code-request-class` (`subagent`, `workflow`, `compaction` or `auxiliary`), Codex with `x-openai-subagent`. While every slot is taken, such requests wait behind others that came at about the same time ([api.md](api.md#priority)). To have it otherwise, send an `X-Citron-Priority` header with everything (`ANTHROPIC_CUSTOM_HEADERS`, `http_headers`), or start the server with `--queue-age-limit 0`, which leaves the line in arrival order.
+
 ## Finding their requests
 
 `label` in the [request records](observability.md#request-records) is what a client calls a request: the `X-Citron-Label` header, `citron.label` in the body, or for `/v1/responses` also `user`. Claude Code can send the header with everything it asks:

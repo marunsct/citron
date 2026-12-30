@@ -29,7 +29,7 @@ module Citron
         refuse(data)
         chat = Foreign.common(data)
         chat['prompt_cache_key'] ||= headers['thread-id'] || headers['session-id']
-        Foreign.hint(chat, 'low') if headers['x-openai-subagent']
+        Foreign.hint(chat, 'low', headers) if headers['x-openai-subagent']
         transcript = Transcript.new(memory: memory, images: images)
         transcript.turn('system', data['instructions']) if data['instructions'].is_a?(String) && !data['instructions'].empty?
         input = data['input']

@@ -232,5 +232,22 @@ class ServerBootTest < Minitest::Test
     end
     capacity, options = seen
     assert_equal [4096, 2, 8, 512, true, 16], [capacity, *options.values_at(:slots, :pins, :stable, :batch_speculate, :sessions)]
+    assert_nil options[:prefill_turn]
+  end
+
+  # Without a drafter, this model's prompts are read 768 tokens at a time.
+  def test_a_prefill_turn_that_would_change_the_pieces_of_a_prompt_is_refused
+    start = lambda do |turn|
+      Citron::Server.new(ServerRig::VOCAB, context_size: 65_536, parallel: 2, prefill_turn: turn).tap do |server|
+        assert_equal turn, server.replicas.first.cache.instance_variable_get(:@prefill_turn)
+      end.close
+    end
+    Citron::Generation.stub(:validate_model, nil) do
+      ServerRig.quietly do
+        start.call(3072)
+        e = assert_raises(ArgumentError) { start.call(4096) }
+        assert_match(/prefill-turn must be a multiple of 768/, e.message)
+      end
+    end
   end
 end

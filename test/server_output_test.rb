@@ -381,4 +381,93 @@ class ServerOutputTest < Minitest::Test
       sock&.close
     end
   end
+
+  # --max-request-seconds: the reply so far, as at a token limit.
+  def test_a_reply_ends_at_the_deadline
+    text = 'word ' * 400
+    ServerRig.open(max_request_seconds: 0.4) do |rig|
+      rig.engine.token_delay = 0.005
+      rig.engine.reply = rig.tokens(text)
+      response = rig.chat.json
+      choice = response['choices'][0]
+      assert_equal 'length', choice['finish_reason']
+      assert_equal({'deadline' => true}, response['citron'])
+      assert text.start_with?(choice['message']['content'])
+      assert_operator response['usage']['completion_tokens'], :<, 100
+      assert_operator response['usage']['completion_tokens'], :>, 3
+      assert_equal [true, 'ok', 'length'], record(rig).values_at('deadline', 'status', 'finish_reason')
+      assert_equal 1, metric(rig, 'citron_deadline_ends_total')
+      events = rig.chat(stream: true).events
+      assert_equal [{'deadline' => true}, 'length'], [events[-2]['citron'], events[-2]['choices'][0]['finish_reason']]
+      # The other APIs have words of their own for it.
+      blocks = rig.post('/v1/messages', {messages: [{role: 'user', content: 'Hi'}], max_tokens: 1000}).json
+      assert_equal ['max_tokens', {'deadline' => true}], blocks.values_at('stop_reason', 'citron')
+      assert_equal 'incomplete', rig.post('/v1/responses', {input: 'Hi'}).json['status']
+      # Within its time, a reply is what it always was.
+      rig.engine.reply = rig.tokens('Short.')
+      response = rig.chat.json
+      assert_equal ['stop', nil], [response['choices'][0]['finish_reason'], response['citron']]
+      refute record(rig).key?('deadline')
+      assert_equal 4, metric(rig, 'citron_deadline_ends_total')
+    end
+  end
+
+  # The wait in line does not count. A prompt is read to its end, for the
+  # request that sends it again, and gives one token.
+  def test_what_the_deadline_does_not_cut
+    ServerRig.open(max_request_seconds: 0.3) do |rig|
+      rig.engine.reply = rig.tokens('One two three.')
+      rig.engine.hold
+      first = Thread.new { rig.chat }
+      rig.wait_until { rig.engine.requests.size == 1 }
+      second = Thread.new { rig.chat }
+      rig.wait_until { rig.app.snapshot[:queued] == 1 }
+      sleep 0.4
+      rig.engine.release
+      assert_equal [['length', 'One'], ['stop', 'One two three.']],
+                   [first, second].map { |t| t.value.json['choices'][0].then { |c| [c['finish_reason'], c['message']['content']] } }
+    end
+  end
+
+  # A call that the deadline cuts is no call, as with the token limit.
+  def test_a_call_that_the_deadline_cuts
+    ServerRig.open(max_request_seconds: 0.2, reasoning: 'high') do |rig|
+      rig.engine.token_delay = 0.03
+      text = "Hm.#{WITHOUT_END}#{'x ' * 200}"
+      finish, content, calls = reply(rig, text, tools: [LOOKUP])
+      assert_equal ['length', nil], [finish, calls]
+      assert_empty content.to_s
+      assert_equal 0, metric(rig, 'citron_tool_calls_total{result="unparsed"}')
+    end
+  end
+
+  TWICE = "<tool_call>#{BLOCK}</tool_call>\n<tool_call>#{BLOCK.sub('abc', 'def')}</tool_call>".freeze
+
+  def test_one_tool_call_for_those_who_ask
+    one, two = ['tool_calls', [{'q' => 'abc'}]], ['tool_calls', [{'q' => 'abc'}, {'q' => 'def'}]]
+    [[{}, two], [{honor_parallel_tool_calls: true}, one]].each do |options, expected|
+      ServerRig.open(**options) do |rig|
+        assert_equal two, reply(rig, TWICE, tools: [LOOKUP]).values_at(0, 2)
+        assert_equal two, reply(rig, TWICE, tools: [LOOKUP], parallel_tool_calls: true).values_at(0, 2)
+        assert_equal expected, reply(rig, TWICE, tools: [LOOKUP], parallel_tool_calls: false).values_at(0, 2)
+        tokens = rig.engine.stats[:tokens]
+        # The text before the call stays, and what comes after is not generated.
+        assert_equal ['tool_calls', 'So:', expected.last], reply(rig, "So: #{TWICE}", tools: [LOOKUP], parallel_tool_calls: false).then { |a, b, c| [a, b.strip, c] }
+        assert_operator rig.engine.stats[:tokens]-tokens, options.empty? ? :== : :<, rig.tokens("So: #{TWICE}").size
+        tool = {name: 'lookup', input_schema: LOOKUP[:function][:parameters]}
+        blocks = rig.post('/v1/messages', {messages: [{role: 'user', content: 'Hi'}], max_tokens: 1000, tools: [tool],
+                                           tool_choice: {type: 'auto', disable_parallel_tool_use: true}}).json['content']
+        assert_equal expected.last.size, blocks.count { |b| b['type'] == 'tool_use' }
+        items = rig.post('/v1/responses', {input: 'Hi', tools: [{type: 'function', name: 'lookup', parameters: tool[:input_schema]}],
+                                           parallel_tool_calls: false}).json['output']
+        assert_equal expected.last.size, items.count { |item| item['type'] == 'function_call' }
+      end
+    end
+    # Calls made in the reasoning count once the reply ends on them.
+    ServerRig.open(honor_parallel_tool_calls: true, reasoning: 'high') do |rig|
+      assert_equal one, reply(rig, "Hm.#{TWICE}", tools: [LOOKUP], parallel_tool_calls: false).values_at(0, 2)
+      assert_equal one, reply(rig, "Hm.#{TWICE}</think>", tools: [LOOKUP], parallel_tool_calls: false).values_at(0, 2)
+      assert_equal 400, rig.chat(parallel_tool_calls: 'no').code
+    end
+  end
 end
