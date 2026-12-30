@@ -53,4 +53,99 @@ class CacheSharingTest < Minitest::Test
       assert_operator times.min, :<, 5
     end
   end
+
+  # A stage's conversation of 60K tokens is parked when a subagent of the
+  # same key starts, sharing only the opening with it.
+  def test_a_new_agent_leaves_its_siblings_parked_history_alone
+    opening = text(24_000)
+    stage, subagent = opening+text(36_000), opening+text(3000)
+    [0, 8].each do |pins|
+      fake_caches(slots: 2, pins: pins) do |(cache), (gpu), store|
+        warm(cache, stage, 'stage')
+        crowd_out(cache)
+        assert_equal [['stage', 59_999]], parked(store)
+        o = warm(cache, subagent, 'stage')
+        assert_equal ['shared', 'diverged', 24_000, 16_384], o.to_a.first(4)
+        assert_includes parked(store), ['stage', 59_999]
+        assert_equal 1, store.stats.to_h[:branches]
+        crowd_out(cache)
+        before = gpu.prefilled
+        o = warm(cache, stage+[1, 2, 3], 'stage')
+        assert_equal ['parked', 'hit'], [o.path, o.reason]
+        assert_equal 3, gpu.prefilled-before
+        # The subagent's history is whole too.
+        assert_equal 'hit', warm(cache, subagent+[4], 'stage').reason
+      end
+    end
+  end
+
+  def test_siblings_are_protected_without_sharing_across_keys
+    opening = text(24_000)
+    fake_caches(slots: 2, share: false) do |(cache), _, store|
+      warm(cache, opening+text(36_000), 'stage')
+      crowd_out(cache)
+      assert_equal 'none', warm(cache, opening+text(3000), 'other').path
+      crowd_out(cache)
+      assert_equal 'shared', warm(cache, opening+text(3000), 'stage').path
+      assert_includes parked(store), ['stage', 59_999]
+    end
+  end
+
+  def test_without_protection_the_opening_is_taken_out_of_the_store
+    opening = text(24_000)
+    fake_caches(slots: 2, protect: false) do |(cache), _, store|
+      warm(cache, opening+text(36_000), 'stage')
+      crowd_out(cache)
+      o = warm(cache, opening+text(3000), 'stage')
+      assert_equal ['parked', 'diverged', 24_000, 16_384], o.to_a.first(4)
+      refute(parked(store).any? { |key, _| key == 'stage' })
+    end
+  end
+
+  # Five agents of one key that share an opening: the store keeps four
+  # histories, and each agent that still has one gets it back whole.
+  def test_five_agents_of_one_key
+    opening = text(24_000)
+    agents = Array.new(5) { opening+text(30_000) }
+    fake_caches(gpus: 2, slots: 2, pins: 8) do |caches, _, store|
+      agents.each { |ids| warm(caches[0], ids, 'stage') }
+      2.times { crowd_out(caches[0]) }
+      assert_equal 4, parked(store).count { |key, _| key == 'stage' }
+      assert_equal 1, store.stats.to_h[:evictions]['replaced']
+      agents.drop(1).each do |ids|
+        o = warm(caches[1], ids+[7], 'stage')
+        assert_equal ['parked', 'hit'], [o.path, o.reason]
+      end
+      # The first lost its place; the opening still serves it.
+      o = warm(caches[1], agents[0]+[7], 'stage')
+      assert_includes %w[shared pin], o.path
+      assert_operator caches[1].cached_tokens, :>=, 16_384
+    end
+  end
+
+  # After a restart both agents' histories are on disk. The one that comes
+  # back first must not use up the other's.
+  def test_a_new_agent_leaves_its_siblings_history_on_disk_alone
+    opening = text(24_000)
+    stage = opening+text(36_000)
+    [true, false].each do |protect|
+      Dir.mktmpdir('citron-disk') do |dir|
+        disk = -> { Citron::DiskTier.new(dir, max_mib: 64, ttl_hours: 1, fingerprint: 'm') }
+        fake_caches do |(cache), _, store|
+          store.disk = disk.call
+          warm(cache, stage, 'stage')
+          assert_equal 1, cache.persist_residents(store.disk, Process.clock_gettime(Process::CLOCK_MONOTONIC)+30)
+        end
+        fake_caches(slots: 1, protect: protect) do |(cache), (gpu), store|
+          store.disk = disk.call
+          o = warm(cache, opening+text(3000), 'stage')
+          assert_equal ['disk', 'diverged', 24_000, 16_384], o.to_a.first(4)
+          before = gpu.prefilled
+          warm(cache, stage+[1, 2, 3], 'stage')
+          protect ? assert_equal(3, gpu.prefilled-before) : assert_operator(gpu.prefilled-before, :>, 30_000)
+          assert_equal 1, store.stats.to_h[:disk_restores]
+        end
+      end
+    end
+  end
 end

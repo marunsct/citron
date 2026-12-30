@@ -10,8 +10,9 @@ module Citron
     #   live:   the conversation resident in the request's GPU slot
     #   parked: an entry of the shared store (host RAM or spill file)
     #   pin:    a pinned shared opening
-    #   shared: another key's parked conversation that opens the same way
-    #           (copied; it stays in the store)
+    #   shared: a parked conversation of another key, or of another agent of
+    #           the same key, that opens the same way (copied; it stays in
+    #           the store)
     #   disk:   an entry the last run wrote to disk (--cache-disk)
     #   none:   nothing reused
     PATHS = %w[live parked pin shared disk none].freeze
@@ -191,7 +192,7 @@ module Citron
               'Requests that started another branch of their key and kept the existing one.', [[{}, h[:branches]]])
       metric.('prompt_cache_pin_restores_total', 'counter', 'Pinned openings restored to a GPU.', [[{}, h[:pin_restores]]])
       metric.('prompt_cache_shared_restores_total', 'counter',
-              'Openings copied from another key\'s parked conversation.', [[{}, h[:shared_restores]]])
+              'Openings copied from a parked conversation that stays in the store.', [[{}, h[:shared_restores]]])
       metric.('prompt_cache_opening_pins_total', 'counter',
               'Pins made where two conversations with different keys stop sharing their opening.', [[{}, h[:opening_pins]]])
       g = h[:generation]

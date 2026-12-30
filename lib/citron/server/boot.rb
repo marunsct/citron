@@ -97,7 +97,7 @@ module Citron
                      batch_speculate: false, cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
                      cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true, cache_disk_overflow: 0,
                      share_prefixes: true, stable_prefill: false, stable_draft_window: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS,
-                     loop_context: nil, loop_draft: true, config: nil, plan: nil, engine: nil,
+                     loop_context: nil, loop_draft: true, protect_siblings: true, config: nil, plan: nil, engine: nil,
                      gpu_fail_after: Replica::FAIL_AFTER, gpu_retry: GPU_RETRY_SECONDS, retry_check: nil, retry_after: nil, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
         @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
@@ -155,7 +155,7 @@ module Citron
                           draft_batch_adapt:draft_batch_adapt,batch_speculate:batch_speculate,sync:cache_sync,
                           pins:pin_prefixes,share:share_prefixes,draft_window:stable_draft_window,
                           stable:(stable_prefill.is_a?(Integer) ? stable_prefill : (PromptCache::FINE_SPACING if stable_prefill)),
-                          loop_context:@loop_context,loop_draft:loop_draft)
+                          loop_context:@loop_context,loop_draft:loop_draft,protect:protect_siblings)
         end
         @replicas = gpus.each_with_index.map do |gpu, i|
           cache = engine.call(i, gpu, @capacity, parallel)

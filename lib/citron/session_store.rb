@@ -331,16 +331,17 @@ module Citron
 
     def add(entry) = @lock.synchronize { @entries << entry }
 
-    # The parked conversation of another key (than key) to copy an opening
-    # from (PromptCache#adopt): the block gives the position each entry
-    # could serve from, or nil; the entry with the furthest position past
-    # min wins. Unlike #claim the entry stays, for its own key to resume.
-    def donor(key, min, layout = nil)
+    # The parked conversation of another key (than key), or with siblings
+    # also of the same one, to copy an opening from (PromptCache#adopt): the
+    # block gives the position each entry could serve from, or nil; the
+    # entry with the furthest position past min wins. Unlike #claim the
+    # entry stays, for its own conversation to resume.
+    def donor(key, min, layout = nil, siblings: false)
       @lock.synchronize do
         best = nil
         position = min
         @entries.each do |entry|
-          next if entry.key == key || !(layout.nil? || entry.layout.nil? || entry.layout == layout)
+          next if (entry.key == key && !siblings) || !(layout.nil? || entry.layout.nil? || entry.layout == layout)
           n = yield entry
           best, position = entry, n if n && n > position
         end

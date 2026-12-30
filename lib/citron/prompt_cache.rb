@@ -105,10 +105,13 @@ module Citron
     # it every request loops. The second and third pass have device state for
     # one conversation (@loop_slot), so one request loops at a time.
     # loop_draft: whether looped requests speculate when there is a drafter.
+    # protect: agents that share a key leave each other's parked history in
+    # the store. A request that would lose more than half of an entry copies
+    # the opening it shares with it (#adopt) instead of taking the entry out.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil, sync: false,
                    draft_batch_adapt: false, batch_speculate: false, pins: 0, share: true, stable: nil, draft_window: false,
-                   loop_context: nil, loop_draft: true)
+                   loop_context: nil, loop_draft: true, protect: true)
       # The drafter's features only reach back FINE_SPACING rows of a dispatch.
       raise ArgumentError, "stable grid must divide #{FINE_SPACING}" unless !stable || (stable.positive? && (FINE_SPACING % stable).zero?)
       @grid = stable
@@ -139,6 +142,7 @@ module Citron
       @pin_limit = @file_backed ? 0 : pins
       # share: copy openings across keys (#adopt) and pin where two parted.
       @share = share && !@file_backed
+      @protect = protect && !@file_backed
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
@@ -966,7 +970,7 @@ module Citron
         best, position = @store.claim(key, floor, layout) do |entry|
           c, n = match(entry.tokens,entry.checkpoints,ids,boundary)
           shared[entry] = [entry.tokens.size, c]
-          n unless key.nil? && n*4 < entry.tokens.size
+          n unless spare?(key, entry.tokens, c, n)
         end
         position ||= active
         if !best && @store.disk
@@ -977,7 +981,7 @@ module Citron
               next if meta.tokens.size >= @capacity
               c, n = match(meta.tokens,meta.checkpoints,ids,boundary)
               shared[meta] = [meta.tokens.size, c]
-              n unless key.nil? && n*4 < meta.tokens.size
+              n unless spare?(key, meta.tokens, c, n)
             end
           end
           if found
@@ -994,22 +998,33 @@ module Citron
       end
       @opening = nil
       donor = nil
-      if reuse && @share && !best
-        # Another key's conversation that opens the same way.
+      siblings = @protect && !key.nil?
+      if reuse && (@share || siblings) && !best
+        # Another key's conversation that opens the same way, or another
+        # agent's of this key.
         start = [pin ? pin.tokens.size : 0, position].max
         opening = 0
         least = start + SHARE_MIN - 1
-        donor, from = @store.donor(key, least, layout) do |entry|
+        donor, from = @store.donor(key, least, layout, siblings: siblings) do |entry|
+          next unless @share || entry.key == key
           # Of no use to copy from or to plan an opening by. Most entries go
           # here, when this conversation goes on past what it shares with them.
           next if entry.tokens.size <= least || entry.tokens[least] != ids[least]
           common = [SessionStore.common_prefix(entry.tokens, ids), boundary].min
+          # The conversation this request goes on with was #claim's to take.
+          next if entry.key == key && !branch?(entry.tokens, common)
           opening = common if common > opening
           entry.checkpoints.keys.select { |n| n <= common }.max
         end
+        if !donor && siblings && (found = sibling_on_disk(key, ids, boundary, least, shared))
+          donor, from = found
+          from_disk = true
+        end
         start = from if donor
-        plan_opening(key, ids, boundary, [opening, resident_opening(key, ids, boundary)].max, start)
-        plan_sighted_opening(ids, boundary, start)
+        if @share
+          plan_opening(key, ids, boundary, [opening, resident_opening(key, ids, boundary)].max, start)
+          plan_sighted_opening(ids, boundary, start)
+        end
       end
       path = from_disk ? 'disk' : best ? 'parked' : donor ? 'shared' : pin ? 'pin' : position.positive? ? 'live' : 'none'
       @outcome = explain(reuse, key, history, donor ? from : pin && !best ? pin.tokens.size : position, path, busy, header)
@@ -1020,6 +1035,8 @@ module Citron
         @store.stats.count(:disk_restores) if from_disk
       elsif donor
         @rewritten = true
+        @store.stats.count(:disk_restores) if from_disk
+        @store.stats.count(:branches) if !fork && key && donor.key == key
         return adopt(donor, from, key, keep_live:fork)
       elsif pin
         @rewritten = true
@@ -1033,6 +1050,35 @@ module Citron
         self.checkpoints = {}
       end
       position
+    end
+
+    # Whether a request that shares common tokens with a stored history,
+    # and could resume it at position, leaves it to its own conversation.
+    def spare?(key, history, common, position)
+      key.nil? ? position*4 < history.size : @protect && branch?(history, common)
+    end
+
+    # Another agent's history of key that the disk tier holds, opening the
+    # same way past min. It moves to RAM, where this request copies the
+    # opening and its own agent finds the rest. Returns it with the
+    # checkpoint to start from, or nil.
+    def sibling_on_disk(key, ids, boundary, min, shared)
+      return unless @store.disk && @session_limit > 1
+      budget = @store.budget
+      entry, position, meta = Profile.time('turn/disk claim') do
+        @store.disk.claim(key, min, layout) do |found|
+          next if found.bytes.to_i > budget
+          common = [SessionStore.common_prefix(found.tokens, ids), boundary].min
+          next unless branch?(found.tokens, common)
+          shared[found] = [found.tokens.size, common]
+          found.checkpoints.keys.select { |n| n <= common }.max
+        end
+      end
+      return unless entry
+      shared[entry] = shared[meta]
+      @store.make_room(key, @session_limit-2, entry.bytes, self, entry.tokens)
+      @store.add(entry)
+      [entry, position]
     end
 
     # Why the prompt was or was not served whole (CacheStats::REASONS).
@@ -1059,8 +1105,9 @@ module Citron
       CacheStats::Outcome.new(path, reason, nil, nil, 0, nil)
     end
 
-    # Start this request from the first position tokens of another key's
-    # parked conversation (SessionStore#donor), at one of its checkpoints.
+    # Start this request from the first position tokens of a parked
+    # conversation that is not its own (SessionStore#donor: another key's, or
+    # another agent's of the same key), at one of its checkpoints.
     # The entry stays in the store: its rows and states are only read, and
     # a checkpoint's states are never reused for another snapshot (only an
     # owned entry's own end state is, which no checkpoint holds).

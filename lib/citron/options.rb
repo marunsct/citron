@@ -249,6 +249,9 @@ module Citron
       option 'share-prefixes', :switch, to: :server, default: true,
              help: "Start from another key's conversation that opens alike",
              more: 'A new conversation starts from another key\'s parked conversation that opens the same way. With --pin-prefixes, the opening where two such conversations part is pinned.'
+      option 'protect-siblings', :switch, to: :server, default: true,
+             help: "Copy, not take, what agents of one key share",
+             more: 'When agents share one prompt_cache_key, a new one copies the opening it has in common with another\'s parked conversation and leaves that conversation in the cache, instead of taking it out and dropping the rest. Not with --cache-storage file.'
       option 'stable-prefill', Integer, arg: '[GRID]', to: :server, bare: true, shown: 'off',
              check: ->(v) { 'grid must be 512, 1024 or 2048' unless [512, 1024, 2048].include?(v) },
              help: 'Same GPU work for a prompt whatever was cached',
