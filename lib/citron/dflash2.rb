@@ -36,6 +36,10 @@ module Citron
       # A token decoded without the drafter, during a rest.
       def observe_plain(seconds) = measure(1,seconds)
 
+      # A round of tokens copied from the conversation: it says nothing about
+      # the drafter's confidence or the cost of drafting.
+      def observe_copy(accepted,seconds) = measure(1+accepted,seconds)
+
       # After this many rounds in a row whose best choice was to verify no
       # proposal, the drafter is not paying for itself: decode REST tokens
       # without it, then try again, resting twice as long each time up to
@@ -118,8 +122,10 @@ module Citron
     # the last element of the result is [anchor, sampling] to continue from
     # (the anchor already emitted; nil when decoding finished). Pass
     # emitted_anchor: true to continue from such an anchor.
+    # tally: a DraftTally to count the verdicts in. copy: a CopyDraft that may
+    # propose a round's tokens in the drafter's place (needs v.tokens).
     def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive,
-                    stop: nil, emitted_anchor: false)
+                    stop: nil, emitted_anchor: false, tally: nil, copy: nil)
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
       emit = lambda do |id|
@@ -137,7 +143,9 @@ module Citron
         end
         sampling = sampling.after_token(anchor)
         pos = v.position
-        if pos+width>capacity || adaptive&.rest?
+        # A forced token is the drafter path's to write; the copies know none.
+        copies = copy.propose(v.tokens,anchor,width-1) if copy && pos+width<=capacity && !sampling.forcing
+        if copies.nil? && (pos+width>capacity || adaptive&.rest?)
           handle.flush_injection
           t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           anchor = sampling.sample(v.step(anchor),rng)
@@ -148,8 +156,16 @@ module Citron
         end
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         round_start = t if adaptive
-        history = v.penalty_history if sampling.penalties? && v.respond_to?(:penalty_history)
-        proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive,history:history)
+        if copies
+          # Verification overwrites the features that a deferred injection
+          # reads; a forecast would have consumed them.
+          handle.flush_injection
+          proposals = copies.map { |id| [id,{id=>1.0}] }
+        else
+          history = v.penalty_history if sampling.penalties? && v.respond_to?(:penalty_history)
+          trace = [] if tally
+          proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive,history:history,trace:trace)
+        end
         elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         block = [anchor]+proposals.map(&:first)
@@ -160,7 +176,14 @@ module Citron
         v.commit(1+good,defer:true)
         handle.inject(pos,1+good,defer:true)
         elapsed[:commit] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
-        adaptive.observe(good,Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start) if adaptive
+        adaptive&.public_send(copies ? :observe_copy : :observe,good,Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start)
+        if copies
+          tally&.copy(copies.size,good)
+          copy.copied(good)
+        else
+          tally&.judge(trace,proposals.size,good)
+          copy&.drafted(good)
+        end
         rounds += 1
         accepted += good
         proposed += proposals.size
@@ -177,13 +200,14 @@ module Citron
     # on the recent tokens, then the request's top-k, top-p and min-p.
     # Verification is exact for any proposal distribution; a closer one is
     # accepted more often.
-    def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil,history:nil)
-      propose_lattice(handle.lattice(pos,anchor),anchor,width,sampling,rng,min_confidence,adaptive,history:history)
+    # trace, when given, receives [confidence, reasoning?] for each proposal.
+    def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil,history:nil,trace:nil)
+      propose_lattice(handle.lattice(pos,anchor),anchor,width,sampling,rng,min_confidence,adaptive,history:history,trace:trace)
     end
 
     # #propose from a forecast already run: raw holds at least width-1
     # lattice rows (DraftGraph#lattice or one of #lattice_segments).
-    def self.propose_lattice(raw,anchor,width,sampling,rng,min_confidence,adaptive=nil,history:nil)
+    def self.propose_lattice(raw,anchor,width,sampling,rng,min_confidence,adaptive=nil,history:nil,trace:nil)
       raise ArgumentError, 'lattice too short for the width' if raw.bytesize < (width-1)*1088
       predecessor = 0
       proposals = []
@@ -199,11 +223,14 @@ module Citron
         # mode the untruncated one.
         temp = sampling.temperature
         q = sampling.proposal(ids,logits)
-        if adaptive || min_confidence.positive?
+        # None of the candidates fits the reply's format (Sampling#steer).
+        break unless q
+        if adaptive || trace || min_confidence.positive?
           # A forced token (Sampling#steer) is certain to be accepted.
           confidence = sampling.forcing ? 1.0 : Sampling.distribution(ids,logits,temp.zero? ? 1.0 : temp).values.max
           break if !adaptive && confidence < min_confidence
           confidences << confidence if adaptive
+          trace << [confidence,sampling.reasoning?] if trace
         end
         id = Sampling.draw(q,rng)
         predecessor = ids.index(id)

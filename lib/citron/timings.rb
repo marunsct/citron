@@ -1,3 +1,5 @@
+require_relative 'draft_tally'
+
 module Citron
   # When a request's prompt and reply were computed, and how much of each: the
   # timings of the API, the dashboard and the request log.
@@ -7,6 +9,11 @@ module Citron
     attr_accessor :on_progress
     # How the prompt cache served this request (CacheStats::Outcome).
     attr_accessor :cache_outcome
+    # What the reply turned out to be (Server::Reply), once it is generated.
+    attr_accessor :reply
+
+    # The verdicts on this request's drafted tokens.
+    def draft_tally = @draft_tally ||= DraftTally.new
 
     def start_prompt(fresh, cached)
       @prompt_n, @cache_n = fresh, cached
