@@ -263,6 +263,36 @@ class ReplicaTest < Minitest::Test
     end
   end
 
+  # The retry thread begins to load a GPU just before somebody drains it.
+  def test_a_load_that_a_drain_overtakes_does_nothing
+    cache = LoadingCache.new
+    cache.define_singleton_method(:unload) { [0, 0] }
+    r = Citron::Replica.new(0, cache, Citron::SlotScheduler.new(2), gpu_index: 0, state: :failed)
+    passed, drained = Queue.new, Queue.new
+    cache.define_singleton_method(:configuration) do |*|
+      if Thread.current.name == 'retry'
+        passed << true
+        drained.pop
+      end
+      :shared
+    end
+    loading = Thread.new do
+      Thread.current.name = 'retry'
+      r.load
+    end
+    passed.pop
+    assert r.drain
+    assert r.unload
+    drained << true
+    refute loading.value
+    assert_equal [:drained, nil], [r.state, cache.loaded_on]
+    assert r.resume
+    assert r.load
+    refute_nil cache.loaded_on
+  ensure
+    r&.close
+  end
+
   def test_a_dead_gpu_thread_fails_its_replica_for_good
     scripted do |r|
       step = Object.new

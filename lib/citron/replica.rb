@@ -115,7 +115,8 @@ module Citron
     def load
       return false if draining? || drained?
       started = Profile.clock
-      @slot_scheduler.run(@cache.configuration(nil, nil), ->(_pause, _out) { nil }, prepare: -> { @cache.load }, slotless: true)
+      # A drain may come before the GPU thread gets to this (see #unload).
+      @slot_scheduler.run(@cache.configuration(nil, nil), ->(_pause, _out) { nil }, prepare: -> { @cache.load unless draining? || drained? }, slotless: true)
       @lock.synchronize do
         @streak.clear
         @suspect = false
