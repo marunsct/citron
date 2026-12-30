@@ -45,6 +45,9 @@ class DashboardPageTest < Minitest::Test
       demo.app.request_log.add(t: Time.now.to_f-300, id: 'chatcmpl-an-older-server', status: 'ok', finish_reason: 'stop', gpu: 'GPU 1', key: 'abcdef01', duration_ms: 5000, queue_ms: 20, prompt_tokens: 9000,
                                cached_tokens: 4000, prefill_tokens: 5000, prefill_ms: 1200, generated_tokens: 300, decode_ms: 3000, decode_per_second: 99.7, cache_path: 'live', cache_reason: 'diverged')
       check(demo, 'every part is there', 'no chart is empty, whatever the window', 'ticks of counted things are whole', 'the first line says how the server is', 'why a request was slow',
+            'the answers agree with the first line', 'an incident shows at once', 'numbers that are kept say of when they are', 'a server that goes silent',
+            'parts that fail are asked for less and less, and say so', 'the list has no holes', 'tables stay when they are read', 'links lead to what is below the first line',
+            'phases differ, and colours mean phases', 'a GPU that is out of service is not called busy',
             'a request opens, and its address leads back to it', 'refused requests and those of older servers show', 'filters ask the server and live in the address', 'what clients send stays text',
             'new rows come in without touching the others', 'how often it asks', 'a server that does not answer', 'keyboard and screen reader', 'a theme is kept', 'settings are read when somebody looks')
     end
@@ -75,7 +78,7 @@ class DashboardPageTest < Minitest::Test
     end
     refute_match(%r{(?:src|href)="https?://}, HTML)
     refute_match(/@import|url\(["']?http/, HTML)
-    assert_operator HTML.bytesize, :<, 100_000
+    assert_operator HTML.bytesize, :<, 120_000
   end
 
   # --- colours: WCAG contrast of what the style declares, in both themes
@@ -109,6 +112,13 @@ class DashboardPageTest < Minitest::Test
     end
   end
 
+  # The phases touch in the timeline, so they do not differ by hue alone.
+  def test_neighbouring_phases_differ_in_lightness
+    {'light' => LIGHT, 'dark' => DARK}.each do |theme, colours|
+      [%w[setup prefill], %w[prefill decode]].each { |a, b| assert_operator contrast(colours.fetch(a), colours.fetch(b)), :>=, 1.25, "#{theme}: #{a} next to #{b}" }
+    end
+  end
+
   # The system's dark theme and the chosen one are the same colours.
   def test_one_dark_theme
     assert_equal DARK, self.class.colours(':root:not([data-theme="light"])')
@@ -118,7 +128,7 @@ class DashboardPageTest < Minitest::Test
   # Every colour, class and ID that the page uses is one that it declares.
   def test_nothing_is_undeclared
     style, script = HTML[%r{<style>(.*?)</style>}m, 1], HTML.scan(%r{<script>(.*?)</script>}m).join
-    assert_empty HTML.scan(/var\(--([\w-]+)\)/).flatten.uniq - LIGHT.keys - %w[sans mono]
+    assert_empty HTML.scan(/var\(--([\w-]+)\)/).flatten.uniq - LIGHT.keys - %w[sans mono c]
     ids = HTML.scan(/ id="([\w-]+)"/).flatten
     assert_empty script.scan(/\$\('([\w-]+)'\)/).flatten.uniq - ids
     assert_empty HTML.scan(/(?:href="#|aria-labelledby=")([\w-]+)/).flatten.uniq - ids

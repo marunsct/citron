@@ -45,6 +45,7 @@ class Element {
   set textContent(v) { this.replaceChildren(...(v === '' ? [] : [String(v)])); }
   set innerHTML(_v) { throw new Error('the page must not write HTML'); }
   get clientWidth() { return 800; }
+  get offsetHeight() { return this.high ?? 40; }
   get value() {
     if (this.tagName !== 'select') return this.typed ?? '';
     const options = this.all(n => n.tagName === 'option').map(o => o.getAttribute('value'));
@@ -131,11 +132,13 @@ function parse(html) {
 }
 
 // The page of the server at base, running. #settle waits until everything it
-// asked for has arrived; #pass lets seconds go by.
+// asked for has arrived; #pass lets seconds go by. What it asks for goes
+// wrong where down, hangs or fails (patterns of paths) say so, and is another
+// where change(path, answer) gives one.
 class Page {
   static async open(base, search = '') {
     const page = new Page(), response = await fetch(base + '/dashboard');
-    Object.assign(page, {base, headers: response.headers, html: await response.text(), requests: [], timers: [], clock: Date.now(), pending: 0, storage: {}, address: search, down: false, errors: []});
+    Object.assign(page, {base, headers: response.headers, html: await response.text(), requests: [], timers: [], clock: Date.now(), pending: 0, storage: {}, address: search, down: false, observed: []});
     const document = page.document = parse(page.html);
     const scripts = document.querySelectorAll('script').map(s => s.textContent);
     const late = (f, ms) => { page.timers.push({f, at: page.clock + (ms || 0), id: ++page.ids}); return page.ids; };
@@ -146,16 +149,21 @@ class Page {
     class Clock extends Date { constructor(...a) { super(...(a.length ? a : [page.clock])); } static now() { return page.clock; } }
     const load = async (path, options = {}) => {
       page.requests.push({path, ...options});
+      // A connection that goes silent: only whoever asked can end it.
+      if (page.hangs && page.hangs.test(path)) return new Promise((_, no) => options.signal && options.signal.addEventListener('abort', () => no(new DOMException('aborted', 'AbortError'))));
+      if (page.fails && page.fails.test(path)) return {ok: false, status: 500, json: async () => ({error: {message: 'boom'}})};
       page.pending += 1;
       try {
         if (page.down) throw new TypeError('fetch failed');
         const res = await fetch(base + path, {...options, cache: undefined}), body = await res.text();
-        return {ok: res.ok, status: res.status, json: async () => JSON.parse(body)};
+        const change = page.change || ((_, answer) => answer);
+        return {ok: res.ok, status: res.status, json: async () => change(path, JSON.parse(body))};
       } finally { page.pending -= 1; }
     };
-    const names = ['document', 'location', 'history', 'localStorage', 'fetch', 'setTimeout', 'clearTimeout', 'Date', 'innerWidth', 'globalThis'];
+    class ResizeObserver { constructor(f) { this.f = f; } observe(target) { page.observed.push([this.f, target]); } }
+    const names = ['ResizeObserver', 'document', 'location', 'history', 'localStorage', 'fetch', 'setTimeout', 'clearTimeout', 'Date', 'innerWidth', 'globalThis'];
     page.global = {};
-    for (const script of scripts) new Function(...names, script)(document, location, history, storage, load, late, (id) => { page.timers = page.timers.filter(t => t.id !== id); }, Clock, page.width || 1280, page.global);
+    for (const script of scripts) new Function(...names, script)(ResizeObserver, document, location, history, storage, load, late, (id) => { page.timers = page.timers.filter(t => t.id !== id); }, Clock, page.width || 1280, page.global);
     await page.settle();
     return page;
   }
@@ -177,6 +185,8 @@ class Page {
     }
     this.clock = until;
   }
+  // As if the size of node had changed.
+  resize(node) { for (const [f, target] of this.observed) if (target === node) f([{target}]); }
   // The table rows of a body, as lists of cell texts.
   table(id) { return this.$(id).children.filter(n => n.tagName === 'tr').map(row => row.children.map(cell => cell.textContent)); }
   button(name, within = this.document.root) {
