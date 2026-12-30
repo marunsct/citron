@@ -1,5 +1,6 @@
 require_relative 'sim_target'
 require_relative '../../lib/citron/replica'
+require_relative '../../lib/citron/router'
 require_relative '../../lib/citron/slot_scheduler'
 require_relative '../../lib/citron/scheduler'
 require_relative '../../lib/citron/timings'

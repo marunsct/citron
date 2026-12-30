@@ -3,6 +3,7 @@ require 'minitest/mock'
 require 'stringio'
 require 'tempfile'
 require_relative '../lib/citron/replica'
+require_relative '../lib/citron/router'
 require_relative '../lib/citron/slot_scheduler'
 
 # Two prompt caches (two GPUs' replicas) that share one session store: a
