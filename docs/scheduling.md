@@ -11,12 +11,13 @@ A slot is a conversation that stays on a GPU. Every GPU runs as many requests at
 * A stream sends `: queued N` comments while it waits, with N requests ahead of it, or with `return_progress` chunks that carry `queue_position`. `timings.queue_ms` says how long it was.
 * A request that lost its GPU and runs again goes first.
 
-**Priority.** A request may be of `high`, `normal` or `low` priority ([api.md](api.md#priority)). The line goes by that and then by arrival. Nothing changes while a slot is free, and a request that runs is never interrupted.
+**Priority.** A request may be of `high`, `normal` or `low` priority ([api.md](api.md#priority)). The line goes by that and then by arrival. Nothing changes while a slot is free, and a request that runs is never interrupted. Without a word from you all are `normal`: what clients send to any server, such as the marks that coding agents put on a subagent's requests, counts only with `--client-priority-hints` ([clients.md](clients.md#who-goes-first)).
 
 | Flag | Default | Effect |
 | --- | --- | --- |
 | `--queue-age-limit SECONDS` | 30 | Who has waited that long is as urgent as any, so that none waits for ever. 0 keeps the line in arrival order |
-| `--reserve-slots N` | 0 | Only requests of high priority take the last N free slots, counted over all GPUs. The others have so many fewer |
+| `--client-priority-hints` | off | A coding agent's word on its subagents, and OpenAI's `service_tier`, say how urgent a request is |
+| `--reserve-slots N` | 0 | The others run in all slots but N, counted over all GPUs, so that the first N requests of high priority start at once. Further ones wait like any other |
 | `--max-request-seconds N` | no limit | A reply that is not finished after so long ends as at its token limit ([api.md](api.md#shorter-replies-than-the-model-would-give)) |
 
 [operations.md](operations.md#the-chat-feels-slow-while-agents-run) says which to use when a chat has to wait for agents, and what each costs them.
