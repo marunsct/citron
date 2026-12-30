@@ -96,6 +96,35 @@ class SimRegressionTest < Minitest::Test
     assert_in_delta 8000/(9.5 + 4*1.2), rate.(8, costs: SimCosts.new(row_ms: 1.2)), 20
   end
 
+  # Where each request's time went adds up, with parking and batch
+  # speculation. On this clock, where only GPU work takes time, exactly.
+  def test_the_time_of_every_request_is_accounted_for
+    accounts = nil
+    simulate([[3, 170_000]]*2) do |server, _|
+      AgentWorkload.new(server, 9, seed: 2, **SMALL).start
+      sleep 180
+      assert_equal server.records.size, server.accounts.size
+      assert_operator server.accounts.size, :>, 80
+      server.records.zip(server.accounts) do |record, account|
+        assert_in_delta record[:duration_ms], account[:duration_ms], 1e-6
+        assert_in_delta record[:first_token_ms], account[:ttft_ms], 1e-6
+      end
+      accounts = server.accounts.dup
+    end
+    terms = %i[parse_ms queue_ms move_ms gpu_wait_ms setup_ms prefill_ms decode_ms tail_ms]
+    accounts.each do |account|
+      assert_in_delta account[:duration_ms], account.values_at(*terms).sum, 1e-6
+      waited = account[:prefill_ms] - account[:prefill_own_ms] + account[:decode_ms] - account[:decode_own_ms]
+      assert_in_delta waited, account.values_at(:blocked_setup_ms, :blocked_prefill_ms, :blocked_decode_ms).sum, 1e-6
+      assert_equal !%w[live none].include?(account[:setup_path]), account.key?(:setup_bytes)
+    end
+    # The workload has all of it.
+    (terms - %i[parse_ms move_ms tail_ms] + %i[blocked_setup_ms blocked_prefill_ms blocked_decode_ms]).each do |term|
+      assert_operator accounts.sum { |account| account[term] }, :>, 0, term
+    end
+    assert(accounts.any? { |account| account[:stalls]&.any? { |_, _, cause| cause == 'prefill' } })
+  end
+
   def test_the_same_input_gives_the_same_output
     first, again = Array.new(2) { runs(6, [[2, 170_000], [4, 60_000]], seconds: 60) }
     assert_equal first, again
@@ -113,6 +142,7 @@ class SimRegressionTest < Minitest::Test
       first, = together(server, [[long, 200, 'k']])
       sleep 5
       replies = [first] + together(server, [[long + first.tokens + tokens(5, 15_000), 200, 'k']])
+      assert_equal [0.0, true], (server.accounts.last(2).map { |account| account[:move_ms] }).then { |before, moved| [before, moved.positive?] }
       assert_nil server.request(tokens(6, 60_000), 10)
     end
     assert_equal [1, 0], (replies.map { |r| r.record[:gpu] })

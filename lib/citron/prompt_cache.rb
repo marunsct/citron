@@ -476,6 +476,7 @@ module Citron
       slot = acquire(key,ids,reuse,loops)
       # The router must not send another request to a slot that is taken now.
       publish
+      timings.slot = slot if timings.respond_to?(:slot=)
       Profile.time('turn/activate') { activate(slot) }
       Profile.time('turn/change passes') { set_loops(slot, loops) }
       @target.sampling = sampling
@@ -502,6 +503,7 @@ module Citron
       end
       boundary = ids.size - 1
       @rewritten = false
+      @copied_back = nil
       position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse,busy:busy_key,header:header,parts:parts) }
       @prompt_ends[slot] = ids.size
       run_prompt(slot, ids)
@@ -523,6 +525,7 @@ module Citron
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
       stats.request(@outcome, cached: @cached_tokens, computed: fresh)
       timings.cache_outcome = @outcome if timings.respond_to?(:cache_outcome=)
+      timings.setup_bytes = @copied_back if timings.respond_to?(:setup_bytes=)
       timings&.start_prompt(fresh, @cached_tokens)
       @drafter&.flush_injection
       while @target.position < boundary
@@ -1331,6 +1334,7 @@ module Citron
       target, draft = entry.checkpoints.fetch(position)
       Profile.time('turn/shared restore') do
         @target.transfer_kv(position, entry.kv, entry.tokens.size)
+        copied_back(position)
         @target.tokens.replace(entry.tokens.first(position))
         @target.rewind(position, target)
         @drafter&.rewind(draft)
@@ -1403,6 +1407,7 @@ module Citron
       size = pin.tokens.size
       Profile.time('turn/pin restore') do
         @target.transfer_kv(size,pin.kv,size)
+        copied_back(size)
         @target.tokens.replace(pin.tokens)
         @target.rewind(size,pin.target)
         @drafter&.rewind(pin.draft)
@@ -1448,6 +1453,7 @@ module Citron
     def resume(entry,position,keep_live: false)
       park unless entry.key && entry.key == @key && !keep_live
       @target.transfer_kv(position,entry.kv,entry.tokens.size)
+      copied_back(position)
       @target.tokens.replace(entry.tokens.first(position))
       state = position == entry.tokens.size ? [entry.target,entry.draft] : entry.checkpoints.fetch(position)
       target,draft = saved_state(state)
@@ -1459,6 +1465,12 @@ module Citron
       @store.stats.count(:restores)
     ensure
       discard(entry)
+    end
+
+    # For the request's record: so many tokens' rows, and the states there,
+    # went from host memory to the GPU.
+    private def copied_back(tokens)
+      @copied_back = @target.kv_bytes(tokens) + state_bytes if @target.respond_to?(:kv_bytes)
     end
 
     def state_bytes(loops = loops(@live))

@@ -66,7 +66,8 @@ module Citron
     def self.fault?(e) = e.instance_of?(RuntimeError) || e.is_a?(EngineError)
 
     # Run a request on this replica's GPU thread (see SlotScheduler#run).
-    def run(sampling, ids, work, cancelled: nil, &deliver)
+    # meter: its Timings.
+    def run(sampling, ids, work, cancelled: nil, meter: nil, &deliver)
       # What the caller's block raises says nothing about the GPU.
       talking = false
       tell = lambda do |*args|
@@ -75,7 +76,7 @@ module Citron
         talking = false
       end
       value = @slot_scheduler.run(@cache.configuration(sampling, ids), work, prepare: -> { prepare(sampling, ids) },
-                                  cancelled: cancelled, &tell)
+                                  cancelled: cancelled, meter: meter, &tell)
       worked
       value
     rescue RequestError
