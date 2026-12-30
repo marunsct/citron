@@ -66,7 +66,7 @@ module Citron
                    data = JSON.parse(request_body(req))
                    raise RequestError, 'expected a JSON object' unless data.is_a?(Hash)
                    return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
-                   return completion(req, res, data, route == '/v1/chat/completions', req['x-conversation-id'])
+                   return completion(req, res, data, route == '/v1/chat/completions')
                  else return error(res, 404, 'Unknown endpoint')
                  end
         return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)

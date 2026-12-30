@@ -1,11 +1,14 @@
 require 'digest'
 require 'json'
 require 'securerandom'
+require 'stringio'
 require_relative '../chat'
 require_relative '../errors'
 require_relative '../prompt_cache'
 require_relative '../scheduler'
 require_relative '../timings'
+require_relative 'encoders/chat_completions'
+require_relative 'encoders/completions'
 
 module Citron
   class Server
@@ -23,6 +26,20 @@ module Citron
       end
     end
 
+    # A request ready to run (Completion#parse).
+    #   conversation  its Chat, nil for a bare prompt
+    #   ids, sampling, limit   what to generate from, how, and how many tokens
+    #   key           its prompt_cache_key, or nil
+    #   header        a fingerprint of what leads the prompt; only explains
+    #                 cache misses
+    #   loops         passes for this request alone, 1 where the server chooses
+    #   options       reuse, seed, stops, effort, thinking (whether the reply
+    #                 opens with reasoning), budget (of reasoning tokens) and
+    #                 passes; and for the encoder timings_per_token,
+    #                 return_progress and include_usage
+    #   extensions    citron's own request fields
+    Job = Struct.new(:id, :conversation, :ids, :sampling, :limit, :stream, :key, :header, :loops, :options, :extensions, keyword_init: true)
+
     # Whether the budget ended the reasoning: past the budget, every token
     # of the thinking block (its </think> counted) was forced.
     def self.budget_ended?(budget, usage)
@@ -35,44 +52,162 @@ module Citron
     module Completion
       private
 
-      def completion(req, res, data, chat, conversation_id)
+      # chat: whether data is a /v1/chat/completions request; otherwise it is
+      # a /v1/completions one.
+      def completion(req, res, data, chat)
+        job = parse(data, chat, req)
+        launch(job, (chat ? Encoders::ChatCompletions : Encoders::Completions).new(@name), req, res)
+      end
+
+      # Check a request and work out what to generate. headers: anything that
+      # gives a request header by name. Nothing is queued or remembered yet,
+      # so a caller may also stop here, such as to count tokens.
+      def parse(data, chat, headers)
         # Many clients send null for a field they leave unset.
         data = data.compact
         refuse_unsupported(data)
-        stream = data.fetch('stream',false)
-        raise RequestError, 'stream must be boolean' unless [true,false].include?(stream)
-        live_timings = data.fetch('timings_per_token', false)
-        raise RequestError, 'timings_per_token must be boolean' unless [true,false].include?(live_timings)
-        progress = data.fetch('return_progress', false)
-        raise RequestError, 'return_progress must be boolean' unless [true,false].include?(progress)
+        flag = lambda do |name, default|
+          data.fetch(name, default).tap { |v| raise RequestError, "#{name} must be boolean" unless [true,false].include?(v) }
+        end
+        stream = flag.('stream', false)
+        reply = {timings_per_token: flag.('timings_per_token', false), return_progress: flag.('return_progress', false)}
         passes = requested_passes(data)
         # Several passes for this request alone, in one of the looped places.
-        looping = !!@loop_context && passes > 1
-        options = data.slice(*SAMPLE_FIELDS).transform_keys(&:to_sym)
-        options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
-        raise RequestError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
-        raise RequestError, 'top_k must be an integer' if options.key?(:top_k) && !options[:top_k].is_a?(Integer)
-        # As llama.cpp reads it, 0 or less means no limit; the most candidates
-        # the graphs return is the nearest to that.
-        options[:top_k] = Sampling::MAX_TOP_K if options.key?(:top_k) && !options[:top_k].between?(1, Sampling::MAX_TOP_K)
-        cache_key = data.fetch('prompt_cache_key',conversation_id)
-        raise RequestError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
-        # A key's looped conversation is another one, with a first line of its own.
-        loops = looping ? passes : 1
-        header_key = PromptCache.loop_key(cache_key, loops)
-        effort, header_effort = efforts(data, header_key) if chat
-        sampling = Sampling.new(reasoning: effort, header_effort: header_effort, draft: @draft, **@sampling_options.merge(options))
+        loops = @loop_context ? passes : 1
+        key = data.fetch('prompt_cache_key') { headers['x-conversation-id'] }
+        raise RequestError, 'prompt_cache_key must be a string' unless key.nil? || key.is_a?(String)
+        effort, header_effort = efforts(data, PromptCache.loop_key(key, loops)) if chat
+        sampling = Sampling.new(reasoning: effort, header_effort: header_effort, draft: @draft, **@sampling_options.merge(sampling_fields(data)))
         conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), keep_tools: stable_header?) if chat
         sampling = steer(sampling, data, conversation)
-        budget = reasoning_budget(data)
         text = chat ? conversation.prompt(sampling) : data['prompt']
         raise RequestError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
         ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
         ids = with_images(ids, conversation.images) if chat
-        if looping && ids.length >= @loop_context
+        limit = token_limit(data, ids, passes, loops)
+        # Without --seed or a seed in the request, each request samples with its own.
+        seed = data.fetch('seed') { @seed || SecureRandom.random_number(1 << 31) }
+        raise RequestError, 'seed must be an integer' unless seed.is_a?(Integer)
+        stops = data['stop'] || []
+        stops = [stops] if stops.is_a?(String)
+        raise RequestError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
+        stream_options = data.fetch('stream_options', {})
+        raise RequestError, 'expected an object for stream_options' unless stream_options.is_a?(Hash)
+        Job.new(id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", conversation: conversation, ids: ids, sampling: sampling,
+                limit: limit, stream: stream, key: key,
+                # A request that changes these shares no prefix with the previous one.
+                header: ([sampling.header_effort, conversation.tools].hash if chat),
+                loops: loops, extensions: {},
+                options: {**reply, include_usage: stream_options['include_usage'], reuse: flag.('cache_prompt', true), seed: seed, stops: stops,
+                          effort: effort, thinking: chat && effort != 'off', budget: reasoning_budget(data), passes: passes})
+      end
+
+      # Queue job, generate its reply on the replica it gets and write it
+      # with encoder.
+      def launch(job, encoder, req, res)
+        remember_header(PromptCache.loop_key(job.key, job.loops), job.sampling.header_effort) if job.conversation && job.options[:reuse]
+        timings = Timings.new
+        # Take a place in line before any response starts, so a full queue is a 503.
+        if job.loops > 1
+          place = router.admit_loop or raise LoopRefused.new('every GPU already has a request with several passes; retry later', 'loop_busy', 503)
+        end
+        begin
+          ticket = job.loops > 1 ? @scheduler.enqueue(passable: true) : @scheduler.enqueue
+        rescue StandardError
+          router.end_loop(place) if place
+          raise
+        end
+        socket = req.instance_variable_get(:@socket) if req.instance_variable_defined?(:@socket)
+        gone = -> { Server.disconnected?(socket) }
+        run = ->(on_position = nil) { generate(job, encoder, timings, ticket, place, gone, on_position) }
+        begin
+          job.stream ? stream_response(res, job, encoder, timings, ticket, run) : complete_response(res, job, encoder, run)
+        rescue Exception
+          ticket.cancel
+          router.end_loop(place) if place
+          raise
+        end
+      end
+
+      # Wait for a slot and generate the reply there, giving encoder its
+      # events on this thread. Returns what Encoder#finish takes.
+      def generate(job, encoder, timings, ticket, place, gone, on_position)
+        entry = {id: job.id, started: Time.now.to_f, key: job.key && Digest::SHA256.hexdigest(job.key)[0, 8],
+                 effort: job.options[:effort], stream: job.stream, prompt_tokens: job.ids.size, limit: job.limit, timings: timings,
+                 loop_passes: job.options[:passes]}
+        # Shown on the dashboard while it runs; logged when it ends.
+        track(entry)
+        router.start_loop(place) if place
+        reuse = job.options[:reuse]
+        routing = Router::Request.new(PromptCache.loop_key(job.key, job.loops), replicas.size > 1 && reuse ? PromptCache.chain(job.ids) : nil, reuse, job.loops)
+        plan = failure = nil
+        choose = lambda do |free|
+          plan = router.plan(free, routing)
+          router.begin_loop(place, plan.replica) if place && plan
+          plan&.replica
+        end
+        ticket.run(cancelled: gone, on_position: on_position, choose: choose) do |group|
+          replica = replicas.fetch(group)
+          entry[:gpu] = replica.label if replicas.size > 1
+          # The conversation sits idle on a busier GPU: park it in the shared
+          # store there, so that this one resumes it instead of prefilling.
+          replicas.fetch(plan.move_from).release(plan.slot, plan.key, plan.size) if plan&.move_from
+          # Prefill progress is written by the requesting thread, like tokens.
+          report = timings.on_progress
+          # Timings are read where they change, on the GPU thread. Progress
+          # events carry no timings, so now is optional.
+          deliver = ->(field, value, now = nil) { field.equal?(PROGRESS) ? report.call(value) : encoder.event(field, value, now) }
+          work = lambda do |pause, out|
+            timings.on_progress = report && ->(fields) { out.call(PROGRESS, fields) }
+            generate_on(replica, job, timings, ticket, entry, pause, out)
+          end
+          replica.run(job.sampling, job.ids, work, cancelled: gone, &deliver)
+        end
+      rescue Exception => e
+        failure = e
+        raise
+      ensure
+        router.end_loop(place) if place
+        untrack(entry, failure)
+      end
+
+      # The part of a request that runs on replica's GPU thread: the reply,
+      # then its statistics and log line.
+      def generate_on(replica, job, timings, ticket, entry, pause, out)
+        options = job.options
+        reason, usage = run_completion(timings, job.ids, job.limit, options[:seed], job.sampling, options[:stops], job.conversation,
+                                       options[:thinking], options[:reuse], job.key, pause, cache: replica.cache, header: job.header,
+                                       loops: job.loops) { |field,value| out.call(field,value,timings.to_h) }
+        stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
+        stats[:gpu] = replica.gpu_index if replicas.size > 1
+        stats[:loop_passes] = options[:passes]
+        ended = Server.budget_ended?(options[:budget], usage)
+        record_generation(stats, usage, ended)
+        entry[:logged] = log_request(entry, reason, usage, stats, ended)
+        warn request_line(job.id, replicas.size > 1 ? replica.label : nil, ticket.wait_ms, stats, timings, job.key, options[:effort],
+                          usage, job.ids, ended)
+        [reason, usage, stats]
+      end
+
+      # The sampling parameters that a request sets.
+      def sampling_fields(data)
+        fields = data.slice(*SAMPLE_FIELDS).transform_keys(&:to_sym)
+        fields[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
+        raise RequestError, 'sampling parameters must be numeric' unless fields.values.all? { |v| v.is_a?(Numeric) }
+        raise RequestError, 'top_k must be an integer' if fields.key?(:top_k) && !fields[:top_k].is_a?(Integer)
+        # As llama.cpp reads it, 0 or less means no limit; the most candidates
+        # the graphs return is the nearest to that.
+        fields[:top_k] = Sampling::MAX_TOP_K if fields.key?(:top_k) && !fields[:top_k].between?(1, Sampling::MAX_TOP_K)
+        fields
+      end
+
+      # The most tokens the reply may have: what the request asks for, within
+      # the room its prompt leaves.
+      def token_limit(data, ids, passes, loops)
+        if loops > 1 && ids.length >= @loop_context
           raise LoopRefused.new("prompt has #{ids.length} tokens; with loop_passes #{passes} a request may hold #{@loop_context}", 'loop_context_exceeded')
         end
-        room = (looping ? @loop_context : @capacity) - ids.length
+        room = (loops > 1 ? @loop_context : @capacity) - ids.length
         unless room.positive?
           # Clients that shorten the conversation and retry look for the code,
           # or for the words at the end.
@@ -83,97 +218,7 @@ module Citron
         limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', @max_output_tokens || room) } }
         limit = room if limit == -1 && !data.key?('max_completion_tokens')
         raise RequestError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
-        limit = [room, limit].min
-        # Without --seed or a seed in the request, each request samples with its own.
-        seed = data.fetch('seed') { @seed || SecureRandom.random_number(1 << 31) }
-        raise RequestError, 'seed must be an integer' unless seed.is_a?(Integer)
-        stops = data['stop'] || []
-        stops = [stops] if stops.is_a?(String)
-        raise RequestError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
-        stream_options = data.fetch('stream_options', {})
-        raise RequestError, 'expected an object for stream_options' unless stream_options.is_a?(Hash)
-
-        base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: @name, created: Time.now.to_i,
-                object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
-        reuse = data.fetch('cache_prompt',true)
-        raise RequestError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
-        # What leads a chat prompt: a request that changes it shares no prefix
-        # with the previous one. Only used to explain cache misses.
-        header = [sampling.header_effort, conversation.tools].hash if chat
-        remember_header(header_key, sampling.header_effort) if chat && reuse
-        timings = Timings.new
-        # Take a place in line before any response starts, so a full queue is a 503.
-        if looping
-          place = router.admit_loop or raise LoopRefused.new('every GPU already has a request with several passes; retry later', 'loop_busy', 503)
-        end
-        begin
-          ticket = looping ? @scheduler.enqueue(passable: true) : @scheduler.enqueue
-        rescue StandardError
-          router.end_loop(place) if place
-          raise
-        end
-        entry = {id: base[:id], started: Time.now.to_f, key: cache_key && Digest::SHA256.hexdigest(cache_key)[0, 8],
-                      effort: effort, stream: stream, prompt_tokens: ids.size, limit: limit, timings: timings,
-                      loop_passes: passes}
-        socket = req.instance_variable_get(:@socket) if req.instance_variable_defined?(:@socket)
-        routing = Router::Request.new(PromptCache.loop_key(cache_key, loops), replicas.size > 1 && reuse ? PromptCache.chain(ids) : nil, reuse, loops)
-        plan = nil
-        generate = proc do |on_position = nil, &emit|
-          # Shown on the dashboard while it runs; logged when it ends.
-          track(entry)
-          router.start_loop(place) if place
-          failure = nil
-          ticket.run(cancelled: -> { Server.disconnected?(socket) }, on_position: on_position,
-                     choose: lambda { |free|
-                       plan = router.plan(free, routing)
-                       router.begin_loop(place, plan.replica) if place && plan
-                       plan&.replica
-                     }) do |group|
-            replica = replicas.fetch(group)
-            entry[:gpu] = replica.label if replicas.size > 1
-            # The conversation sits idle on a busier GPU: park it in the shared
-            # store there, so that this one resumes it instead of prefilling.
-            replicas.fetch(plan.move_from).release(plan.slot, plan.key, plan.size) if plan&.move_from
-            # Prefill progress is written by the requesting thread, like tokens.
-            report = timings.on_progress
-            # Timings are read where they change, on the GPU thread. Progress
-            # events carry no timings, so now is optional.
-            deliver = ->(field, value, now = nil) { field.equal?(PROGRESS) ? report.call(value) : emit.call(field, value, now) }
-            work = lambda do |pause, out|
-              timings.on_progress = report && ->(fields) { out.call(PROGRESS, fields) }
-              reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key,
-                                             pause, cache: replica.cache, header: header, loops: loops) { |field,value| out.call(field,value,timings.to_h) }
-              stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
-              stats[:gpu] = replica.gpu_index if replicas.size > 1
-              stats[:loop_passes] = passes
-              ended = Server.budget_ended?(budget, usage)
-              record_generation(stats, usage, ended)
-              entry[:logged] = log_request(entry, reason, usage, stats, ended)
-              warn request_line(base[:id], replicas.size > 1 ? replica.label : nil, ticket.wait_ms, stats, timings, cache_key, effort,
-                                usage, ids, ended)
-              [reason, usage, stats]
-            end
-            replica.run(sampling, ids, work, cancelled: -> { Server.disconnected?(socket) }, &deliver)
-          end
-        rescue Exception => e
-          failure = e
-          raise
-        ensure
-          router.end_loop(place) if place
-          untrack(entry, failure)
-        end
-        begin
-          if stream
-            stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate,
-                            progress && timings, ticket)
-          else
-            complete_response(res, base, chat, generate)
-          end
-        rescue Exception
-          ticket.cancel
-          router.end_loop(place) if place
-          raise
-        end
+        [room, limit].min
       end
 
       # Fields that ask for something this server cannot do. Each error names
@@ -298,76 +343,48 @@ module Citron
         ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
       end
 
-      def stream_response(res, base, chat, include_usage, live_timings, generate, progress = nil, ticket = nil)
+      # run: Completion#generate, ready to call.
+      def stream_response(res, job, encoder, timings, ticket, run)
         res['Content-Type'] = 'text/event-stream'
         res['Cache-Control'] = 'no-cache'
         res.chunked = true
         res.body = proc do |socket|
-          send_event = ->(obj) { socket.write("data: #{JSON.generate(obj)}\n\n") }
-          chunk = lambda do |field, value, finish, stats = nil|
-            choice = chat ? {delta: field ? {field=>value} : {}} : {text: value || ''}
-            event = base.merge(choices: [choice.merge(index: 0, finish_reason: finish)])
-            event[:timings] = stats if stats
-            send_event.call(event)
-          end
-          chunk.call(:role, 'assistant', nil) if chat
+          encoder.out = socket
+          encoder.start(job)
           # With return_progress, report prefill progress as llama-server does.
-          if progress
-            progress.on_progress = lambda do |fields|
-              choice = chat ? {delta: {}} : {text: ''}
-              send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], prompt_progress: fields))
-            end
-          end
-          # Report the place in line while queued. With return_progress this is an
-          # event that clients can show; otherwise an SSE comment, which clients
-          # ignore and which also detects a closed connection early.
-          on_position = lambda do |ahead|
-            if progress
-              choice = chat ? {delta: {}} : {text: ''}
-              send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], queue_position: ahead))
-            else
-              socket.write(": queued #{ahead}\n\n")
-            end
-          end
-          reason, usage, stats = generate.call(on_position) { |field,value,now| chunk.call(field, value, nil, live_timings && now) }
-          chunk.call(nil,nil,reason,stats)
-          send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
-          socket.write("data: [DONE]\n\n")
+          progress = job.options[:return_progress]
+          timings.on_progress = ->(fields) { encoder.progress(prompt_progress: fields) } if progress
+          # Report the place in line while queued. With return_progress this is
+          # an event that clients can show; otherwise a comment, which also
+          # detects a closed connection early.
+          on_position = ->(ahead) { progress ? encoder.progress(queue_position: ahead) : encoder.keepalive("queued #{ahead}") }
+          encoder.finish(*run.call(on_position))
         rescue Errno::EPIPE, Errno::ECONNRESET, IOError, Scheduler::Cancelled, PromptCache::Cancelled
           # Closing the browser stream unwinds the active GPU request or leaves the queue.
-          shutting_down(send_event, socket) if @closing
-        rescue Scheduler::Closed
-          shutting_down(send_event, socket)
+          stream_error(encoder, Scheduler::Closed.new) if @closing
+        rescue Scheduler::Closed => e
+          stream_error(encoder, e)
         rescue StandardError => e
           warn "citron: #{e.full_message}"
-          send_event.call(error: {type: 'server_error', message: 'Inference failed'})
-          socket.write("data: [DONE]\n\n")
+          stream_error(encoder, e)
         ensure
           # WEBrick may never call the body when the client is already gone.
-          ticket&.cancel
+          ticket.cancel
         end
       end
 
-      # Tell a streaming client that the server stopped its request.
-      def shutting_down(send_event, socket)
-        send_event.call(error: {type: 'server_error', code: 'shutting_down', message: 'The server is shutting down'})
-        socket.write("data: [DONE]\n\n")
+      # Tell a streaming client, if it is still there, that its request failed.
+      def stream_error(encoder, error)
+        encoder.error(error)
       rescue StandardError
         nil
       end
 
-      def complete_response(res, base, chat, generate)
-        message = {role: 'assistant', content: +''}
-        reason, usage, stats = generate.call do |field,value|
-          if field == :tool_calls
-            (message[field] ||= []).concat(value.map { |call| call.reject { |key,_| key == :index } })
-          else
-            (message[field] ||= +'') << value
-          end
-        end
-        message[:content] = nil if message[:tool_calls] && message[:content].empty?
-        choice = chat ? {message: message} : {text: message[:content]}
-        res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
+      def complete_response(res, job, encoder, run)
+        encoder.out = body = StringIO.new(+'')
+        encoder.start(job)
+        encoder.finish(*run.call)
+        res.body = body.string
       end
 
       def track(entry)
