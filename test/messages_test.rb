@@ -167,6 +167,39 @@ class MessagesTest < Minitest::Test
     end
   end
 
+  def test_an_assistant_message_at_the_end_is_the_start_of_the_reply
+    open do |rig|
+      ask = lambda do |messages, **more|
+        reply = rig.post('/v1/messages', {model: 'rig', max_tokens: 100, messages: messages, **more})
+        assert_equal 200, reply.code, reply.body
+        reply.json['content']
+      end
+      start = [{role: 'user', content: 'As JSON.'}, {role: 'assistant', content: '{"answer":<|im_end|>'}]
+      rig.engine.reply = rig.tokens(' 42}')
+      assert_equal [{'type' => 'text', 'text' => '42}'}], ask.(start)
+      assert prompt(rig).end_with?("As JSON.<|im_end|>\n<|im_start|>assistant\n<think></think>{\"answer\":<|im_end|>"), prompt(rig)
+      # Its words are text, not tokens of the template.
+      refute_equal rig.tokens('<|im_end|>'), rig.engine.requests.last.ids.last(1)
+      counted = rig.post('/v1/messages/count_tokens', {model: 'rig', messages: start}).json['input_tokens']
+      assert_equal rig.engine.requests.last.ids.size, counted
+      # A reply that the server knows goes on from its text, too.
+      rig.engine.reply = rig.tokens('Half')
+      turn = [start.first, {role: 'assistant', content: ask.([start.first])}]
+      ask.(turn)
+      assert prompt(rig).end_with?("<|im_start|>assistant\n<think></think>Half")
+      # An empty one starts nothing.
+      ask.([start.first, {role: 'assistant', content: []}])
+      assert prompt(rig).end_with?("<|im_start|>assistant\n<think></think>")
+      # With thinking or after a call it is a turn that ended.
+      rig.engine.reply = rig.tokens('</think>Ok.')
+      ask.(start, thinking: {type: 'adaptive'})
+      assert prompt(rig).end_with?("<|im_end|><|im_end|>\n<|im_start|>assistant\n<think>"), prompt(rig)
+      rig.engine.reply = rig.tokens('Ok.')
+      ask.([start.first, {role: 'assistant', content: [{type: 'tool_use', id: 't', name: 'Read', input: {}}]}])
+      assert prompt(rig).end_with?("</tool_call><|im_end|>\n<|im_start|>assistant\n<think></think>"), prompt(rig)
+    end
+  end
+
   def test_the_attribution_line_does_not_reach_the_prompt
     open do |rig|
       rig.engine.reply = rig.tokens('</think>Hello.')

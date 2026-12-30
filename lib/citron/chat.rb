@@ -84,6 +84,7 @@ module Citron
         header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
       end
       @images, @kept = [], []
+      start = nil
       turns = @messages.each_with_index.map do |msg, index|
         raise RequestError, 'invalid chat message' unless msg.is_a?(Hash) && %w[system developer user assistant tool].include?(msg['role'])
         role = msg['role'] == 'developer' ? 'system' : msg['role']
@@ -97,6 +98,9 @@ module Citron
           end.join
         end
         content = '' if content.nil? && role == 'assistant'
+        # A symbol as well (see Server::Messages.to_chat): the reply goes on
+        # from here.
+        next start = plain(checked(content).strip) if msg[:start]
         unless msg['content'].is_a?(Array)
           checked(content)
           content = plain(role == 'assistant' ? content.strip : content)
@@ -115,7 +119,8 @@ module Citron
         end
         "<|im_start|>#{role}\n#{content}<|im_end|>\n"
       end
-      sampling.format_prompt(header + "<|im_end|>\n" + turns.join)
+      turns.pop if start
+      sampling.format_prompt(header + "<|im_end|>\n" + turns.join) + start.to_s
     end
 
     # The tokens of a prompt rendered by #prompt. As llama.cpp does, the text of

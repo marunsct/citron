@@ -57,6 +57,15 @@ module Citron
           raise RequestError.new("#{name}.type: expected json_schema", param: name) unless format['type'] == 'json_schema'
           chat['response_format'] = {'type' => 'json_schema', 'json_schema' => {'schema' => format['schema']}}
         end
+        # An assistant message at the end is the start of the reply. The API
+        # has that only without thinking and without a format. With either, it
+        # is a turn like any other here and not an error: an agent that cut its
+        # conversation short there would send the same again and again.
+        last = chat['messages'].last
+        if last['role'] == 'assistant' && chat['reasoning_effort'] == 'none' && !last['tool_calls'] && !chat['response_format']
+          last.delete(:kept)
+          last[:start] = true
+        end
         chat.compact
       end
 
