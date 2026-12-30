@@ -9,6 +9,11 @@ module Citron
   # the head of the line then takes a slot in whichever group its choose
   # block picks among those with a free slot; it never waits for a particular
   # group while another one could serve it.
+  #
+  # A request may be more or less urgent than others. Within each priority the
+  # line keeps arrival order, and whoever has waited for age_limit seconds is
+  # no less urgent than anybody. So nobody waits for ever, and a line of
+  # requests of the same priority is in arrival order.
   class Scheduler
     class Full < StandardError; end
     # Every group is disabled (no replica could load).
@@ -16,16 +21,26 @@ module Citron
     class Cancelled < StandardError; end
     # The server is shutting down (#close): no request starts any more.
     class Closed < Full; end
+    # Most urgent first.
+    PRIORITIES = %w[high normal low].freeze
 
     # slots: a count, or an array of counts, one per group.
     # depth counts the requests that may wait while every slot is busy.
     # A ticket whose request never starts waiting (its response was dropped
     # before the body ran) loses its place after claim_timeout seconds.
+    # age_limit: see above; 0 for one line in arrival order.
+    # reserve: slots, of whichever groups, that only requests of high priority
+    # take. The others run in all but so many, but in one at least, however
+    # few groups are left in service.
     # clock: seconds, for #usage only.
-    def initialize(slots: 1, depth: 8, poll: 0.25, claim_timeout: 10, clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })
+    def initialize(slots: 1, depth: 8, poll: 0.25, claim_timeout: 10, age_limit: 30, reserve: 0, clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })
       @groups = Array(slots)
       raise ArgumentError, 'slots must be positive' unless !@groups.empty? && @groups.all? { |n| n.is_a?(Integer) && n.positive? }
       raise ArgumentError, 'queue depth must be nonnegative' if depth.negative?
+      raise ArgumentError, 'reserve-slots must leave a slot for the other requests' unless reserve.between?(0, @groups.sum-1)
+      @reserve, @age_ms, @arrivals = reserve, age_limit*1000.0, 0
+      # Slots that requests without high priority have in each group.
+      @ordinary = Array.new(@groups.size, 0)
       @slots, @depth, @poll, @claim_timeout = @groups.sum, depth, poll, claim_timeout*1000.0
       @free = @groups.dup
       @disabled = Array.new(@groups.size, false)
@@ -79,15 +94,16 @@ module Citron
     def groups = @groups.dup
 
     class Ticket
-      attr_reader :enqueued_at, :again
+      # priority: one of PRIORITIES. number: counts arrivals.
+      attr_reader :enqueued_at, :again, :priority, :number
       # passable: later requests may start while this one, though first in
       # line, can use none of the free slots (it needs one on a given GPU).
       # held: it has turned down a free slot, so it waits although one is free.
       attr_accessor :wait_ms, :claimed, :passable, :declined, :held
 
       # again: the ticket of an earlier run that this one repeats.
-      def initialize(scheduler, passable = false, again = nil)
-        @scheduler = scheduler
+      def initialize(scheduler, number, priority = 'normal', passable = false, again = nil)
+        @scheduler, @number, @priority = scheduler, number, priority
         @passable = passable
         @again = !again.nil?
         # Its caller is already here to wait, and has waited since then.
@@ -104,19 +120,26 @@ module Citron
       # keep waiting (none of them can serve the request yet).
       def run(cancelled: nil, on_position: nil, choose: nil, &work) = @scheduler.run(self, cancelled, on_position, choose, &work)
 
+      def high? = @priority == PRIORITIES.first
+
       # Gives up a ticket that will never run, such as after a failed response.
       def cancel = @scheduler.cancel(self)
     end
 
-    # Reserves a place in line, or raises Full.
-    def enqueue(passable: false)
+    # Reserves a place in line, or raises Full if depth requests that cannot
+    # start now would be ahead of it.
+    def enqueue(passable: false, priority: 'normal')
+      rank = PRIORITIES.index(priority) or raise ArgumentError, "unknown priority #{priority.inspect}"
       @lock.synchronize do
         raise Closed, 'the server is shutting down' if @closed
         # A free slot with nobody ahead means the request starts at once.
         raise Unavailable, 'no GPU is available' if @disabled.all?
-        raise Full, 'request queue is full' if @waiting.size >= free_slots + @depth
-        ticket = Ticket.new(self, passable)
+        now = now_ms
+        ahead = @waiting.count { |other| other.again || urgency(other, now) <= rank }
+        raise Full, 'request queue is full' if ahead >= slots_for(rank.zero?) + @depth
+        ticket = Ticket.new(self, @arrivals += 1, priority, passable)
         change { @waiting << ticket }
+        arrange
         ticket
       end
     end
@@ -130,7 +153,7 @@ module Citron
         raise Closed, 'the server is shutting down' if @closed
         raise Unavailable, 'no GPU is available' if @disabled.all?
         # Passable: it may wait for one GPU while another has a slot free.
-        front = Ticket.new(self, true, ticket)
+        front = Ticket.new(self, ticket.number, ticket.priority, true, ticket)
         change { @waiting.insert(@waiting.index { |other| !other.again } || @waiting.size, front) }
         # Those behind it see their new place.
         @changed.broadcast
@@ -200,20 +223,25 @@ module Citron
 
     def run(ticket, cancelled, on_position, choose = nil)
       group = acquire(ticket, cancelled, on_position, choose)
-      started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
+      started = now_ms
       begin
         yield group
       ensure
-        held = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
+        held = now_ms - started
         @lock.synchronize do
           @hold_ms = @hold_ms ? 0.9*@hold_ms + 0.1*held : held
-          change { @free[group] += 1 }
+          change do
+            @free[group] += 1
+            @ordinary[group] -= 1 unless ticket.high?
+          end
           reconsider
         end
       end
     end
 
     private
+
+    def now_ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
 
     # Count the time up to a change of the slots or the line, then make it.
     def change
@@ -239,14 +267,44 @@ module Citron
     # See #queued.
     def waiting
       return 0 if @waiting.empty?
-      free, blocked = free_slots, false
+      free, ordinary, blocked = free_slots, slots_for(false), false
       @waiting.count do |ticket|
         blocked ||= ticket.held && !ticket.passable
-        blocked || ticket.held || (free -= 1).negative?
+        next true if blocked || ticket.held
+        # Those that wait for a slot which is not reserved let others pass.
+        next true if !ticket.high? && (ordinary -= 1).negative?
+        (free -= 1).negative?
       end
     end
 
     def free_slots = @free.each_index.sum { |g| @disabled[g] ? 0 : @free[g] }
+
+    # Free slots that a request with or without high priority may take.
+    def slots_for(high)
+      return free_slots if high || @reserve.zero?
+      serving = @groups.each_index.reject { |g| @disabled[g] }
+      ours = [serving.sum { |g| @groups[g] } - @reserve, 1].max
+      (ours - serving.sum { |g| @ordinary[g] }).clamp(0, free_slots)
+    end
+
+    # Whether the slots that are free, if any, are reserved for others.
+    def barred?(ticket) = @reserve.positive? && !ticket.high? && slots_for(false).zero?
+
+    # 0 is most urgent.
+    def urgency(ticket, now) = now-ticket.enqueued_at >= @age_ms ? 0 : PRIORITIES.index(ticket.priority)
+
+    # Put the line in order: requests that run again as they came back, then
+    # the others by urgency and arrival. It changes as they arrive and age.
+    def arrange
+      return if @waiting.size < 2 || @waiting.all? { |ticket| ticket.priority == @waiting.first.priority }
+      now = now_ms
+      again, fresh = @waiting.partition(&:again)
+      line = again + fresh.sort_by { |ticket| [urgency(ticket, now), ticket.number] }
+      return if line == @waiting
+      change { @waiting = line }
+      # They see their new places, and the first may start.
+      @changed.broadcast
+    end
 
     # Every request that turned down the free slots looks at them again, in
     # line order, before those behind it may.
@@ -255,8 +313,13 @@ module Citron
       @changed.broadcast
     end
 
-    # Whether everyone ahead of the ticket at index lets it pass.
-    def turn?(index) = @waiting.first(index).all? { |ticket| ticket.passable && ticket.declined }
+    # Whether the ticket at index may take a free slot, for all that is ahead
+    # of it: those let it pass that turned the slots down, or may not have
+    # them.
+    def turn?(index)
+      return false if barred?(@waiting[index])
+      @waiting.first(index).all? { |ticket| (ticket.passable && ticket.declined) || barred?(ticket) }
+    end
 
     # The group the head of the line takes, or nil while none will do.
     def pick(choose)
@@ -275,6 +338,7 @@ module Citron
         ahead = nil
         @lock.synchronize do
           drop_unclaimed
+          arrange
           ahead = @waiting.index(ticket)
           raise Closed, 'the server is shutting down' if @closed
           raise Cancelled, 'request was withdrawn from the queue' unless ahead
@@ -283,8 +347,9 @@ module Citron
             change do
               @waiting.delete_at(ahead)
               @free[group] -= 1
+              @ordinary[group] += 1 unless ticket.high?
             end
-            ticket.wait_ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - ticket.enqueued_at
+            ticket.wait_ms = now_ms - ticket.enqueued_at
             @changed.broadcast
             return group
           end
@@ -318,7 +383,7 @@ module Citron
     end
 
     def drop_unclaimed
-      now = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
+      now = now_ms
       late = @waiting.select { |t| !t.claimed && now - t.enqueued_at > @claim_timeout }
       change { @waiting -= late } unless late.empty?
     end
