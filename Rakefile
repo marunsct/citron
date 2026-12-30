@@ -10,9 +10,8 @@ task :submodule do
   abort 'Initialize llama.cpp with git submodule update --init' unless File.file?("#{LLAMA_SRC}/CMakeLists.txt")
 end
 
-desc 'Build the Ruby extension with statically linked llama.cpp and ggml'
-task native: :submodule do
-  options = []
+def build_native(sanitize: false)
+  options = ["-DCITRON_SANITIZE=#{sanitize ? 'ON' : 'OFF'}", "-DCITRON_WERROR=#{ENV['WERROR'] == '1' ? 'ON' : 'OFF'}"]
   %w[RUBY_HEADER_DIR RUBY_ARCH_HEADER_DIR].each do |key|
     options << "-D#{key}=#{ENV.fetch(key)}" if ENV.key?(key)
   end
@@ -21,6 +20,11 @@ task native: :submodule do
      "-DRUBY_ARCH_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyarchhdrdir')}",
      "-DRUBY_DLEXT=#{RbConfig::CONFIG.fetch('DLEXT')}", *options
   sh 'cmake', '--build', NATIVE_BUILD, '--parallel', JOBS, '--target', 'citron_native'
+end
+
+desc 'Build the Ruby extension with statically linked llama.cpp and ggml (WERROR=1: no warnings in the C files)'
+task native: :submodule do
+  build_native
 end
 
 desc 'Compile Vulkan shaders and quantization tables'
@@ -74,5 +78,19 @@ end
 
 desc 'Run the Ruby tests'
 task test: :native do
+  # Some read this repository's files, which are UTF-8, as text.
+  ENV['LANG'] ||= 'C.UTF-8'
   Dir['test/*_test.rb'].sort.each { |file| ruby file }
+end
+
+desc 'Run the tests of the C extension with ASan and UBSan, then build it as usual again'
+task sanitize: :submodule do
+  build_native(sanitize: true)
+  libraries = %w[libasan.so libubsan.so].map { |name| IO.popen([ENV.fetch('CC', 'cc'), "-print-file-name=#{name}"], &:read).strip }
+  # Ruby's threads unmap the alternate signal stacks themselves; what it
+  # keeps until the process ends is no leak of ours.
+  environment = {'LD_PRELOAD' => libraries.join(' '), 'ASAN_OPTIONS' => 'detect_leaks=0:use_sigaltstack=0'}
+  %w[native vocab gguf].each { |name| sh environment, RbConfig.ruby, "test/#{name}_test.rb" }
+ensure
+  build_native
 end
