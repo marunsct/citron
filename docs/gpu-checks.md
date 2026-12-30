@@ -60,3 +60,22 @@ Pass: read the profile; each row past the fourth adds less than about 0.8 ms to 
 ```sh
 diagnostics/bench-rows-long-context --rows 4,6,8 --context 85000 $MODEL -- --gpu $GPU
 ```
+
+## The GPUs are listed with their memory and link
+
+Minutes: 1
+Pass: read the table; each card's name, VRAM and PCI address are right, and the link is that of its slot (`x4 of x16` for a card in a four-lane slot). It loads nothing, so a running server may stay.
+
+```sh
+bin/citron --list-gpus
+```
+
+## The memory plan is what a server takes
+
+Minutes: 15
+Pass: it exits 0; for each preset, plan and VRAM in use differ by at most 0.3 GiB.
+
+```sh
+diagnostics/check-memory-plan --gpu $GPU $MODEL -- --draft $DRAFT
+diagnostics/check-memory-plan --gpu $GPU --presets agents-8+loop $MODEL -- --draft $DRAFT --looped $ADAPTER
+```

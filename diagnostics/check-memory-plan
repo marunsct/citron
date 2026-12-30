@@ -1,0 +1,65 @@
+#!/usr/bin/env ruby
+# Does a server take the GPU memory that its plan says? For each preset,
+# starts bin/citron with it on one GPU, sends a short request (which loads
+# the model), and compares the VRAM in use before and after with the plan
+# in /props. Nothing else should start or stop on that GPU meanwhile.
+# Exits 1 if any differs by more than --tolerance GiB.
+#
+#   diagnostics/check-memory-plan [--gpu N] [--presets A,B] MODEL.gguf [-- server options]
+require 'json'
+require 'net/http'
+require 'optparse'
+require 'tmpdir'
+require_relative '../lib/citron/devices'
+
+gpu = 1
+presets = %w[agents-8 agents-12 agents-16]
+tolerance = 0.3
+port = 8097
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf [-- server options]"
+  opts.on('--gpu N', Integer, "Vulkan GPU index (default #{gpu})") { |v| gpu = v }
+  opts.on('--presets A,B', Array, "Presets (default #{presets.join(',')})") { |v| presets = v }
+  opts.on('--tolerance GIB', Float, "Largest difference (default #{tolerance})") { |v| tolerance = v }
+  opts.on('--port P', Integer, "Server port (default #{port})") { |v| port = v }
+end
+args = parser.parse!
+abort parser.to_s if args.empty?
+model, *extra = args
+extra.shift if extra.first == '--'
+BIN = File.expand_path('../bin/citron', __dir__)
+GIB = 1024.0**3
+
+# From the kernel where it tells, as a driver's budget may keep a margin.
+used = lambda do
+  device = Citron::Compute.devices.find { |d| d[:index] == gpu } or abort "no GPU #{gpu}"
+  file = File.join(Citron::Devices::PCI, device[:pci].to_s, 'mem_info_vram_used')
+  File.file?(file) ? File.read(file).to_i : Citron::Devices.used(device) || abort('the driver does not tell how much VRAM is in use')
+end
+
+ok = presets.map do |preset|
+  log = File.join(Dir.tmpdir, "citron-memory-plan-#{preset}.log")
+  before = used.call
+  pid = Process.spawn(BIN, '--listen', "127.0.0.1:#{port}", '--model', model, '--gpu', gpu.to_s, '--preset', preset, *extra, out: log, err: log)
+  begin
+    600.times do
+      raise "server exited; see #{log}" if Process.waitpid(pid, Process::WNOHANG)
+      break if (Net::HTTP.get(URI("http://127.0.0.1:#{port}/health")) rescue nil)
+      sleep 1
+    end
+    Net::HTTP.start('127.0.0.1', port, read_timeout: 3600) do |http|
+      reply = http.post('/v1/chat/completions', JSON.generate(messages: [{role: 'user', content: 'Hi'}], max_tokens: 4), 'Content-Type' => 'application/json')
+      raise "HTTP #{reply.code}: #{reply.body}" unless reply.is_a?(Net::HTTPSuccess)
+    end
+    plan = JSON.parse(Net::HTTP.get(URI("http://127.0.0.1:#{port}/props"))).dig('citron', 'plan', 0, 'total')
+    taken = used.call-before
+    puts format('%-16s planned %6.2f GiB, took %6.2f GiB (%+.2f)', preset, plan/GIB, taken/GIB, (taken-plan)/GIB)
+    ((taken-plan)/GIB).abs <= tolerance
+  ensure
+    Process.kill('TERM', pid) rescue nil
+    Process.wait(pid) rescue nil
+    # The driver frees the memory a moment after the process is gone.
+    sleep 3
+  end
+end
+exit ok.all?

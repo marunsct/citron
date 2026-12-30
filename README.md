@@ -48,7 +48,18 @@ Use that base URL in your client. Get the model ID from `GET /v1/models` and sen
 
 To listen on another port, use `--listen 9000`. A port alone binds to loopback. Use `--listen HOST:PORT` to choose an address. The API accepts requests without authentication.
 
-Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` for all options.
+Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` or [docs/options.md](docs/options.md) for all options.
+
+### Running a Server
+
+Say how many requests each GPU runs at once and how long each may get. This serves eight requests of up to 170,000 tokens on two cards:
+
+```sh
+bin/citron --list-gpus
+bin/citron --listen --model "$gguf" --draft "$draft_gguf" --gpu 1,2 --slots 4x170000
+```
+
+`--preset agents-8` stands for these slots, and `agents-12`, `agents-16` and `long` for [others](docs/config.md#presets). The options can also come from a file: `bin/citron --config citron.yml`. A flag beats the file, the file beats the preset. Add `--print-config` to see every setting, where it comes from, and how much GPU memory the server will take, without starting it. A server that would not fit its GPUs says so before it loads the model, and what would help. [docs/config.md](docs/config.md) describes all of this.
 
 ### Concurrent Requests
 
@@ -101,11 +112,11 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 
 ### Parallel Requests
 
-`--parallel N` keeps N conversations resident on the GPU at once. Like llama-server, the slots split `--context-size`: `--parallel 4` with the default 256K window serves up to 4 × 64K tokens, in about the same VRAM. Requests take turns on the GPU after each 8K-token prefill chunk and every `--slot-quantum` decoded tokens (default 32), so one long prompt no longer blocks short ones. Switching between resident conversations moves their KV and recurrent state within VRAM. Only a conversation that loses its slot is parked in host RAM, as with `--parallel 1`. Requests that are decoding at the same time share one batched GPU step (up to 8 rows), so their combined throughput grows with the number of slots; `--no-batch-decode` turns this off. With DFlash2 (`--draft`), a request speculates while it decodes alone and joins the batched steps while at least `--draft-batch-min` requests (default 2) decode at once; each slot keeps its own drafter context, so speculation resumes when the others finish. `--draft-batch-adapt` (experimental, off by default) lets two or three requests keep speculating in turns while that measures faster than their batched steps. `--batch-speculate` (prototype, off by default) lets two to four decoding requests speculate together instead: one drafter pass drafts a block for each, and one verification pass checks every block, so the batched step's weight reads serve several tokens per request. `diagnostics/check-batch-speculation` and `diagnostics/check-batch-drafting` check that both passes match each request's own speculation. `--langfix` requests batch as well: each row keeps its own language phase. `diagnostics/bench-parallel-slots` measures the difference against a running server.
+`--parallel N` keeps N conversations resident on the GPU at once. Like llama-server, the slots split `--context-size`: `--parallel 4` with the default 256K window serves up to 4 × 64K tokens, in about the same VRAM. `--slots 4x65536` says the same per slot. Requests take turns on the GPU after each 8K-token prefill chunk and every `--slot-quantum` decoded tokens (default 32), so one long prompt no longer blocks short ones. Switching between resident conversations moves their KV and recurrent state within VRAM. Only a conversation that loses its slot is parked in host RAM, as with `--parallel 1`. Requests that are decoding at the same time share one batched GPU step (up to 8 rows), so their combined throughput grows with the number of slots; `--no-batch-decode` turns this off. With DFlash2 (`--draft`), a request speculates while it decodes alone and joins the batched steps while at least `--draft-batch-min` requests (default 2) decode at once; each slot keeps its own drafter context, so speculation resumes when the others finish. `--draft-batch-adapt` (experimental, off by default) lets two or three requests keep speculating in turns while that measures faster than their batched steps. `--batch-speculate` (prototype, off by default) lets two to four decoding requests speculate together instead: one drafter pass drafts a block for each, and one verification pass checks every block, so the batched step's weight reads serve several tokens per request. `diagnostics/check-batch-speculation` and `diagnostics/check-batch-drafting` check that both passes match each request's own speculation. `--langfix` requests batch as well: each row keeps its own language phase. `diagnostics/bench-parallel-slots` measures the difference against a running server.
 
 ### Several GPUs
 
-With `--listen`, `--gpu` also takes a list such as `--gpu 1,2`. Each GPU then holds its own copy of the model with `--parallel` slots, and one endpoint serves them all. Every copy loads at startup, one after another, and the endpoint serves requests as soon as the first is ready. A GPU that fails to load is skipped.
+With `--listen`, `--gpu` also takes a list such as `--gpu 1,2`. `--gpu all` names every RDNA3 card. Each GPU then holds its own copy of the model with `--parallel` slots, and one endpoint serves them all. Every copy loads at startup, one after another, and the endpoint serves requests as soon as the first is ready. A GPU that fails to load is skipped.
 
 A waiting request goes to the GPU with the fewest active requests; on a tie it goes to the GPU listed first, so list the GPU on the fastest PCIe link first. A returning conversation goes back to the GPU that still holds it, found by `prompt_cache_key` (or `x-conversation-id`) or, without a key, by matching the start of the prompt. It moves to a less busy GPU only when its home GPU has at least two more active requests, plus one per 64K tokens of conversation. A move parks the conversation in host RAM and resumes it on the other GPU without prefilling it again.
 
