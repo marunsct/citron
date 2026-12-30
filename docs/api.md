@@ -124,7 +124,7 @@ Agents that start at the same time with the same opening each prefill it. To pre
 {"messages": [...], "tools": [...], "n_predict": 0, "citron": {"cache_pin": true}}
 ```
 
-`max_tokens: 0` works too, only together with `cache_pin`. The server reads the prompt up to the reply's turn, pins it, and answers without generating. Then start the agents: with any key, on any GPU, each begins at the pin.
+`max_tokens: 0` works too, only together with `cache_pin`. The server reads the prompt up to the reply's turn, pins it, and answers without generating. Then start the agents: with any key, on any GPU, each begins at the pin. A `prompt_cache_key` on the request itself changes nothing: the pin belongs to no key, and a conversation of that key which already holds the opening stays as it is.
 
 * `timings.cache_pinned_tokens` says how many tokens the pin holds. 0 means there is none: the server has no room for pins (`--pin-prefixes`, 0 by default), the opening is shorter than 1024 tokens or holds an image, or its pin would take more than a quarter of the cache.
 * Under `--stable-prefill` the pin ends at the last grid point, and each agent prefills the rest.

@@ -197,9 +197,11 @@ class CacheServerTest < Minitest::Test
       assert_includes store.pins.map { |pin| pin.tokens.size }, pinned
       _, ran, after = records = rig.app.request_log.records
       assert_equal 3, records.size
-      assert_equal ['ok', 'gpu_failure', 'evicted', 'GPU 2'], ran.values_at('status', 'requeued', 'cache_cause', 'gpu')
+      assert_equal ['ok', 'gpu_failure', 'new_key', 'GPU 2'], ran.values_at('status', 'requeued', 'cache_cause', 'gpu')
       assert_equal first.json['timings'].values_at('cache_n', 'prompt_n', 'cache_lost_tokens'), ran.values_at('cached_tokens', 'prefill_tokens', 'cache_lost_tokens')
-      assert_operator ran['cache_lost_tokens'], :>, 4000
+      # The pin is nobody's: the key's own next request learns what became of
+      # its history, which the pin made up for.
+      assert_equal [0, 'evicted', 0], [ran['cache_lost_tokens'], *after.values_at('cache_cause', 'cache_lost_tokens')]
       assert_equal %w[2k 4k 8k], ran['openings'].keys
       assert_equal ['ok', nil, pinned], after.values_at('status', 'requeued', 'cached_tokens')
     end

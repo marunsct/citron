@@ -325,6 +325,47 @@ class CacheSharingTest < Minitest::Test
     end
   end
 
+  # The stage that starts the agents is itself in a slot, or parked, and
+  # gives its key with the pin.
+  def test_pinning_an_opening_cuts_no_conversation
+    opening = text(20_480)
+    stage = opening+text(10_000)
+    ['K', nil].each do |key|
+      [nil, 512].each do |grid|
+        [{slots: 1}, {slots: 4}].each do |slots|
+          [8, 0].product([false, true]) do |pins, crowd|
+            fake_caches(pins: pins, stable: grid, **slots) do |(cache), (gpu), store|
+              warm(cache, stage, key)
+              slots[:slots].times { |i| warm(cache, text(1000), "crowd#{i}") } if crowd
+              before = gpu.prefilled
+              o = warm(cache, opening+[1, 2, 3], key, pin: 20_480)
+              assert_equal pins.zero? ? 0 : 20_480, o.pinned
+              # It read the opening once more at most, if no checkpoint was there.
+              assert_operator gpu.prefilled-before, :<=, 20_482
+              before = gpu.prefilled
+              o = warm(cache, stage+text(50), key)
+              # The tokens past the last grid point are always read again.
+              assert_operator gpu.prefilled-before, :<=, 50+(grid || 0), [key, grid, slots, pins, crowd].inspect
+              assert_equal 0, o.lost
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # Nor does one that is to read everything again.
+  def test_pinning_without_reuse_cuts_no_conversation_either
+    stage = text(9000)
+    fake_caches(slots: 1, pins: 2) do |(cache), (gpu), _|
+      warm(cache, stage)
+      cache.generate(stage.first(4000), 0, sampling: Citron::Sampling.new, seed: 1, reuse: false, pin: 3000)
+      before = gpu.prefilled
+      assert_equal 'hit', warm(cache, stage+[1]).reason
+      assert_equal 1, gpu.prefilled-before
+    end
+  end
+
   # A conversation already holds the opening, in its slot or parked.
   def test_a_cached_opening_is_pinned_without_reading_it_again
     opening = text(24_576)
@@ -359,6 +400,22 @@ class CacheSharingTest < Minitest::Test
     fake_caches(pins: 2, state: 60*1024**2, store: fake_store(ram_mib: 200)) do |(cache), _, store|
       assert_equal 0, warm(cache, ids, 'K', pin: 4000).pinned # Over a quarter of the cache.
       assert_empty store.pins
+    end
+  end
+
+  # Another GPU makes room (--cache-park-thin) at the very moment a sibling's
+  # history comes from disk.
+  def test_an_opening_from_disk_survives_the_thinning_of_its_entry
+    opening = text(24_000)
+    Dir.mktmpdir('citron-disk') do |dir|
+      fake_caches(slots: 1) do |(cache), _, store|
+        store.disk = Citron::DiskTier.new(dir, max_mib: 64, ttl_hours: 1, fingerprint: 'm')
+        warm(cache, opening+text(36_000), 'stage')
+        cache.persist_residents(store.disk, Float::INFINITY)
+        store.define_singleton_method(:add) { |entry| super(entry).tap { entry.checkpoints = {} } }
+        cache.send(:empty_slot, 0)
+        assert_equal ['disk', 16_384], warm(cache, opening+text(3000), 'stage').then { |o| [o.path, cache.cached_tokens] }
+      end
     end
   end
 
