@@ -314,6 +314,9 @@ module Citron
              more: 'A record of every request (speeds, cache use) and a copy of the server log, in hourly files, for the dashboard at /dashboard and later analysis.'
       option 'request-log-hours', Float, arg: 'N', to: :server, default: 24, check: POSITIVE,
              help: 'Hours of request records and logs to keep'
+      option 'cache-explain-text', :switch, to: :server, default: false,
+             help: 'Keep the text around the last 50 cache misses',
+             more: 'In memory only, old and new, for GET /stats/misses/text on this machine. It quotes prompts, and is never logged.'
     end
 
     group 'Experimental' do

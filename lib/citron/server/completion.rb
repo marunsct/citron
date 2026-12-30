@@ -274,9 +274,11 @@ module Citron
         CacheMiss::Parts.new(marker, conversation.messages) { |ids| prompt_text(ids) }
       end
 
-      # The text of a few prompt tokens; negative ones stand for an image.
+      # The text of a few prompt tokens, special ones by name; negative ones
+      # stand for an image.
       def prompt_text(ids)
-        ids.map { |id| id.negative? ? '' : Vocab.piece(@vocab, id) }.join.b.force_encoding(Encoding::UTF_8).scrub
+        named = (@special_texts ||= @specials.to_h { |id, text, _| [id, text] })
+        ids.map { |id| (named[id] || (id.negative? ? '' : Vocab.piece(@vocab, id))).b }.join.force_encoding(Encoding::UTF_8).scrub
       end
 
       # The sampling parameters that a request sets.

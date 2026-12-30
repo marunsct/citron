@@ -133,6 +133,7 @@ module Citron
       @shadows = {}.compare_by_identity
       @pins = []
       @sightings = {}
+      @released_keys = {}
       @lock = Monitor.new
       @stats = CacheStats.new
     end
@@ -304,6 +305,34 @@ module Citron
       end
     end
 
+    # Keys remembered as released.
+    RELEASED = 4096
+
+    # The conversations of keys are finished: drop their entries, background
+    # copies and disk entries, and remember the keys (#released?) until a
+    # request uses them again. Returns how many histories went, and the host
+    # bytes they held.
+    def release(keys)
+      @lock.synchronize do
+        keys.each do |key|
+          @released_keys.delete(key)
+          @released_keys[key] = true
+        end
+        @released_keys.shift while @released_keys.size > RELEASED
+        mine = @entries.select { |entry| keys.include?(entry.key) }
+        @entries.reject! { |entry| keys.include?(entry.key) }
+        copies = @shadows.keys.select { |shadow| keys.include?(shadow.key) }
+        copies.each { |shadow| drop_shadow(shadow, nil) }
+        mine.each { |entry| discard(entry, nil) }
+        @stats.count(:releases)
+        {released: mine.size + (@disk ? @disk.release(keys) : 0), bytes: (mine + copies).sum { |held| held.bytes.to_i }}
+      end
+    end
+
+    # Whether key was released and no request used it since.
+    def released?(key) = !key.nil? && @lock.synchronize { @released_keys.key?(key) }
+    def unrelease(key) = @lock.synchronize { @released_keys.delete(key) }
+
     # Histories kept per key in the store: one per agent sharing the key.
     BRANCHES = 4
 
@@ -398,7 +427,7 @@ module Citron
           Thread.current.name = 'citron-cache-overflow'
           while (pending = @overflow_queue.pop)
             begin
-              @stats.count(:disk_overflows) if @disk.save(pending, 'parked')
+              @stats.count(:disk_overflows) if !released?(pending.key) && @disk.save(pending, 'parked')
             rescue StandardError => e
               warn "citron: could not write an evicted conversation to disk: #{e.message}"
             ensure

@@ -131,6 +131,15 @@ module Citron
       entry && [entry, position, best]
     end
 
+    # Drop the parked entries of keys; returns how many.
+    def release(keys)
+      @lock.synchronize do
+        mine = @index.values.select { |m| m.kind == 'parked' && keys.include?(m.key) }
+        mine.each { |m| remove(m) }
+        mine.size
+      end
+    end
+
     # Load and remove every pin made for layout, most recent last.
     def take_pins(layout)
       metas = @lock.synchronize do

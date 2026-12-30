@@ -61,7 +61,9 @@ module Citron
                  when '/stats/requests'
                    return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
                    return export_requests(req, res)
+                 when '/stats/misses/text' then return miss_texts(req, res)
                  when '/slots' then slots
+                 when '/v1/cache/release' then return release_cache(req, res)
                  when '/v1/models' then {object: 'list', data: [model]}
                  when "/v1/models/#{@name}" then model
                  when '/v1/chat/completions', '/v1/completions'

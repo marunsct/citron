@@ -1,0 +1,69 @@
+require 'digest'
+require 'json'
+require_relative '../cache_miss'
+require_relative '../errors'
+
+module Citron
+  class Server
+    features << 'cache_release'
+
+    # What a client may tell the prompt cache, and ask it: requests of its
+    # own under /v1/cache, and the citron.cache_pin field of a completion.
+    module CacheApi
+      private
+
+      # POST /v1/cache/release {"prompt_cache_key": KEY}: the conversations of
+      # KEY are finished. Their parked histories go, and those still in a GPU
+      # slot are the first to make way.
+      def release_cache(req, res)
+        return error(res, 405, 'Use POST') unless req.request_method == 'POST'
+        data = json_body(req, res) or return
+        key = data.fetch('prompt_cache_key') { req['x-conversation-id'] }
+        unless key.is_a?(String) && !key.empty?
+          raise RequestError.new('prompt_cache_key must be a nonempty string', param: 'prompt_cache_key')
+        end
+        store = cache_store
+        freed = store ? store.release([key, PromptCache.loop_key(key, Qwen4Verifier::LOOPS)]) : {released: 0, bytes: 0}
+        res.body = JSON.generate(freed)
+      end
+
+      # A JSON object that a request brings, or nil once it was answered.
+      def json_body(req, res)
+        unless req['content-type'].to_s.split(';').first.to_s.strip.downcase == 'application/json'
+          error(res, 415, 'Expected application/json', 'invalid_request')
+          return
+        end
+        data = JSON.parse(request_body(req))
+        raise RequestError, 'expected a JSON object' unless data.is_a?(Hash)
+        data
+      end
+
+      # GET /stats/misses/text: the text around the last cache misses, newest
+      # first (--cache-explain-text). It quotes prompts, so only this
+      # machine may read it, and not through a proxy.
+      def miss_texts(req, res)
+        return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(req.request_method)
+        texts = cache_store&.stats&.texts
+        return error(res, 404, 'Start the server with --cache-explain-text to keep the text around cache misses') unless texts
+        return error(res, 403, 'Only readable from this machine') unless local?(req)
+        list = texts.to_a.map do |miss|
+          key = miss[:key]&.delete_suffix("\0loop#{Qwen4Verifier::LOOPS}")
+          {t: miss[:t], key: key && Digest::SHA256.hexdigest(key)[0, 8], cache_cause: miss[:cause], cache_part: miss[:part],
+           cache_diverged_at: miss[:at], **%i[before old new].to_h { |side| [side, prompt_text(miss[side])] }}
+        end
+        res['Cache-Control'] = 'no-store'
+        res.body = JSON.generate(list)
+      end
+
+      LOOPBACK = /\A(?:127(?:\.\d+){3}|::1|::ffff:127(?:\.\d+){3})\z/
+      LOCAL_HOST = /\A(?:localhost|127(?:\.\d+){3}|\[::1\])(?::\d+)?\z/i
+
+      # Whether a request comes from this machine. A web page that made its
+      # own name resolve to this address still sends that name as Host.
+      def local?(req)
+        address = req.respond_to?(:peeraddr) ? req.peeraddr&.last.to_s : ''
+        LOOPBACK.match?(address) && LOCAL_HOST.match?(req['host'].to_s) && !req['x-forwarded-for'] && !req['forwarded']
+      end
+    end
+  end
+end

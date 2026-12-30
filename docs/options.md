@@ -98,6 +98,7 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 | --- | --- | --- |
 | `--request-log DIR` | Keep request records and the log in DIR. A record of every request (speeds, cache use) and a copy of the server log, in hourly files, for the dashboard at /dashboard and later analysis. | in memory only |
 | `--request-log-hours N` | Hours of request records and logs to keep. | 24 |
+| `--[no-]cache-explain-text` | Keep the text around the last 50 cache misses. In memory only, old and new, for GET /stats/misses/text on this machine. It quotes prompts, and is never logged. | off |
 
 ## Experimental
 

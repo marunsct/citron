@@ -300,6 +300,9 @@ module Citron
     # branch would lose more than half of itself (#branch?), so the other
     # agent's history stays resident.
     #
+    # A conversation that its client released makes way before those that
+    # may go on.
+    #
     # A looped request always takes the slot that holds a looped
     # conversation, if there is one: only one can keep its state here.
     private def acquire(key, ids, reuse, loops = 1)
@@ -330,6 +333,7 @@ module Citron
         slot = best&.last
       end
       slot ||= free.find { |s| slot_tokens(s).empty? }
+      slot ||= free.find { |s| @store.released?(slot_key(s)) }
       slot ||= free.min_by { |s| @used[s] }
       @busy[slot] = true
       @used[slot] = (@clock += 1)
@@ -408,6 +412,7 @@ module Citron
       capacity = loops > 1 ? @loop_context : @capacity
       key = PromptCache.loop_key(key, loops)
       forget_dropped_shadows
+      @store.unrelease(key) if key
       stats = @store.stats
       busy_key = stats.begin_key(key)
       sampling = sampling.for_generation(@vocab, ids)
@@ -635,6 +640,8 @@ module Citron
       @busy[slot] = true
       graphs = @lifetime
       activate(slot)
+      # A request for it is why it moves.
+      @store.unrelease(key) if key
       @copied = 0
       return false unless park
       copied = @copied
@@ -1386,7 +1393,7 @@ module Citron
 
     def park(max_entries = @session_limit-1)
       tokens = @target.tokens
-      return if tokens.empty? || max_entries.zero?
+      return if tokens.empty? || max_entries.zero? || @store.released?(@key)
       budget = @store.budget
       bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
       return if bytes > budget
@@ -1437,7 +1444,7 @@ module Citron
       written = 0
       (0...@slots).sort_by { |s| -@used[s] }.each do |s|
         break if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-        next if @busy[s] || slot_tokens(s).empty?
+        next if @busy[s] || slot_tokens(s).empty? || @store.released?(slot_key(s))
         activate(s)
         tokens = @target.tokens
         points = @checkpoints.dup
@@ -1485,7 +1492,7 @@ module Citron
     end
 
     private def needs_sync?(s)
-      !@busy[s] && !@full[s] && slot_tokens(s).size >= SYNC_MIN_TOKENS && !synced?(s)
+      !@busy[s] && !@full[s] && slot_tokens(s).size >= SYNC_MIN_TOKENS && !synced?(s) && !@store.released?(slot_key(s))
     end
 
     private def shadow(slot)

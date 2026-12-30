@@ -123,6 +123,73 @@ class CacheSharingTest < Minitest::Test
     end
   end
 
+  # A client that says a conversation is finished: its histories go, plain
+  # and looped, parked, copied and on disk.
+  def test_a_released_key_gives_its_room_back
+    Dir.mktmpdir('citron-disk') do |dir|
+      fake_caches(gpus: 2, slots: 2, sync: true) do |(a, b), _, store|
+        store.disk = Citron::DiskTier.new(dir, max_mib: 64, ttl_hours: 1, fingerprint: 'm')
+        done, going = text(9000), text(9000)
+        warm(a, done, 'done')
+        crowd_out(a)
+        store.disk.save(store.entries.first)
+        warm(b, done.first(8000), 'done')
+        nil while b.sync_step
+        warm(b, going, 'going')
+        crowd_out(b) # Parks both; nothing of b's is copied yet.
+        warm(b, done, 'done')
+        nil while b.sync_step
+        assert_operator store.shadow_bytes, :>, 0
+        held = store.held_bytes
+        freed = store.release(['done', "done\0loop3"])
+        assert_equal held-store.held_bytes, freed[:bytes]
+        assert_operator freed[:released], :>=, 1
+        refute_includes store.entries.map(&:key), 'done'
+        assert_includes store.entries.map(&:key), 'going'
+        assert_equal 0, store.disk.size
+        assert store.released?('done')
+        # Its slot is taken first, although another was used longer ago, and
+        # nothing of it is copied or parked.
+        warm(b, text(3000), 'next')
+        refute_includes b.residents.map(&:key), 'done'
+        refute_includes store.entries.map(&:key), 'done'
+        # A wrong hint costs one miss.
+        assert_equal 0, warm(b, done, 'done').then { b.cached_tokens }
+        refute store.released?('done')
+        crowd_out(b)
+        assert_includes store.entries.map(&:key), 'done'
+        assert_equal 'hit', warm(a, done+[1], 'done').reason
+      end
+    end
+  end
+
+  def test_a_released_conversation_still_serves_a_request_for_it
+    fake_caches(gpus: 2) do |(a, b), _, store|
+      mine = text(5000)
+      warm(a, mine, 'K')
+      store.release(['K'])
+      assert_equal 'hit', warm(a, mine+[1], 'K').reason
+      store.release(['K'])
+      # Even one that another GPU is to serve.
+      slot = a.residents.find { |r| r.key == 'K' }
+      assert a.move_out(slot.slot, 'K', slot.size)
+      assert_equal 'hit', warm(b, mine+[1, 2], 'K').reason
+      5000.times { |i| store.release([i.to_s]) }
+      assert_equal 4096, store.instance_variable_get(:@released_keys).size
+    end
+  end
+
+  def test_released_residents_are_not_written_to_disk
+    Dir.mktmpdir('citron-disk') do |dir|
+      disk = Citron::DiskTier.new(dir, max_mib: 64, ttl_hours: 1, fingerprint: 'm')
+      fake_caches do |(cache), _, store|
+        %w[A B].each { |key| warm(cache, text(3000), key) }
+        store.release(['A'])
+        assert_equal 1, cache.persist_residents(disk, Float::INFINITY)
+      end
+    end
+  end
+
   # After a restart both agents' histories are on disk. The one that comes
   # back first must not use up the other's.
   def test_a_new_agent_leaves_its_siblings_history_on_disk_alone

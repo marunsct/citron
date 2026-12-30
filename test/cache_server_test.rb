@@ -76,6 +76,53 @@ class CacheServerTest < Minitest::Test
     end
   end
 
+  def test_a_client_releases_a_key
+    serve do |rig, _, store|
+      assert_includes rig.get('/props').json.dig('citron', 'features'), 'cache_release'
+      4.times { |i| read(rig, [msg('user', words("k#{i}", 300))], key: "K#{i}") }
+      assert_equal %w[K0 K1], store.entries.map(&:key)
+      held = store.entries.first.bytes
+      reply = rig.post('/v1/cache/release', {prompt_cache_key: 'K0'})
+      assert_equal [200, {'released'=>1, 'bytes'=>held}], [reply.code, reply.json]
+      assert_equal %w[K1], store.entries.map(&:key)
+      assert_equal({'released'=>0, 'bytes'=>0}, rig.post('/v1/cache/release', {prompt_cache_key: 'K0'}).json)
+      assert_equal({'released'=>1}, rig.post('/v1/cache/release', {}, 'x-conversation-id'=>'K1').json.slice('released'))
+      assert_includes rig.get('/metrics').body, "citron_prompt_cache_releases_total 3\n"
+
+      assert_equal 405, rig.get('/v1/cache/release').code
+      assert_equal 415, rig.post('/v1/cache/release', '{}', 'Content-Type'=>'text/plain').code
+      [{}, {prompt_cache_key: 7}, {prompt_cache_key: ''}, [1]].each do |body|
+        reply = rig.post('/v1/cache/release', body)
+        assert_equal [400, 'invalid_request'], [reply.code, reply.error['code']]
+      end
+    end
+  end
+
+  def test_the_text_around_a_miss_is_for_this_machine_only
+    path = '/stats/misses/text'
+    serve { |rig,| assert_equal 404, rig.get(path).code }
+    serve do |rig, _, store|
+      store.stats.texts = Citron::CacheMiss::Texts.new
+      read(rig, [msg('system', words('rule', 300)), msg('user', 'Name the old color.')])
+      read(rig, [msg('system', words('rule', 300)), msg('user', 'Name the new color.')])
+      reply = rig.get(path)
+      miss, = reply.json
+      assert_equal ['earlier_text_changed', {'index'=>2, 'of'=>3, 'role'=>'user'}], miss.values_at('cache_cause', 'cache_part')
+      assert_match(/rule299<\|im_end\|>\n<\|im_start\|>user\nName the\z/, miss['before'])
+      assert miss['old'].start_with?(' old color.')
+      assert miss['new'].start_with?(' new color.')
+      assert_equal Digest::SHA256.hexdigest('K')[0, 8], miss['key']
+      refute_includes JSON.generate(rig.app.request_log.records), 'color'
+      refute_includes rig.log, 'color'
+      [{'Host'=>'evil.example'}, {'X-Forwarded-For'=>'10.0.0.9'}, {'Forwarded'=>'for=10.0.0.9'}].each do |headers|
+        assert_equal 403, rig.get(path, headers).code, headers.inspect
+      end
+      assert_equal 200, rig.get(path, 'Host'=>"localhost:#{rig.port}").code
+      far = Struct.new(:peeraddr) { def [](name) = name == 'host' ? 'localhost' : nil }.new(['AF_INET', 1, 'h', '192.168.1.5'])
+      refute rig.app.send(:local?, far)
+    end
+  end
+
   # The next turn, with the reply as the server gave it and in another form.
   def test_a_reply_sent_back_differently_is_told_from_a_changed_prompt
     serve do |rig, targets, _|
