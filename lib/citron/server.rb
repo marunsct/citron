@@ -13,6 +13,7 @@ require_relative 'server/cache_api'
 require_relative 'server/admin'
 require_relative 'server/messages'
 require_relative 'server/responses'
+require_relative 'server/tokenize'
 
 module Citron
   # The HTTP server. Each part of it is a module in lib/citron/server/.
@@ -32,5 +33,6 @@ module Citron
     include Admin
     include Messages
     include Responses
+    include Tokenize
   end
 end

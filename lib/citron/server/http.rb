@@ -31,7 +31,7 @@ module Citron
         server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
           DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
             'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
-        %w[/v1 /props /slots /health /tools /metrics /stats /dashboard /admin /api/hello].each do |prefix|
+        %w[/v1 /props /slots /health /tools /metrics /stats /dashboard /admin /tokenize /detokenize /apply-template /api/hello].each do |prefix|
           server.mount_proc(prefix) { |req,res| handle(req,res) }
         end
         server.mount_proc('/') { |req,res| handle(req,res) } unless ui
@@ -75,6 +75,9 @@ module Citron
                  when '/v1/cache/release' then return release_cache(req, res)
                  when '/v1/models' then {object: 'list', data: [@name, *@model_alias].map { |id| model.merge(id: id) }}
                  when '/api/hello' then {}
+                 when '/tokenize' then return tokenize(req, res)
+                 when '/detokenize' then return detokenize(req, res)
+                 when '/apply-template' then return apply_template(req, res)
                  when '/v1/messages/count_tokens' then return count_message_tokens(req, res)
                  when '/v1/messages', '/v1/responses'
                    return error(res, 405, 'Use POST') unless method == 'POST'
