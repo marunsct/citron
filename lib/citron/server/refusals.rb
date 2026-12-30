@@ -25,10 +25,11 @@ module Citron
 
       private
 
-      def open_call(req, chat)
+      # prefix: what its name starts with, as in the API it came by.
+      def open_call(req, prefix)
         theirs = req['x-request-id']
         theirs = nil unless theirs.is_a?(String) && theirs.match?(/\A[\x20-\x7e]{1,128}\z/)
-        Call.new(id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", client_id: theirs, at: monotonic)
+        Call.new(id: "#{prefix}#{%w[msg resp].include?(prefix) ? '_' : '-'}#{SecureRandom.hex(12)}", client_id: theirs, at: monotonic)
       end
 
       # Count a request that is answered with an error instead of running, and

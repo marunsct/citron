@@ -1,7 +1,5 @@
 require 'json'
-require_relative '../../prompt_cache'
-require_relative '../../router'
-require_relative '../../scheduler'
+require_relative 'encoder'
 
 module Citron
   class Server
@@ -12,14 +10,17 @@ module Citron
     #   event(kind, value, timings)   :reasoning_content or :content with a
     #                                 piece of text, :tool_calls with an array
     #                                 of calls (each with its :index); timings
-    #                                 are the request's so far
-    #   finish(reason, usage, stats)  the reply is whole
+    #                                 are the request's so far, or nil if it
+    #                                 did not ask for them with each token
+    #   finish(reason, usage, stats, reply)
+    #                                 the reply is whole (reply: a Reply)
     #
     # and for a streamed reply (job.stream) also:
     #
     #   progress(info)                {queue_position: n} or {prompt_progress:
     #                                 {...}}, if the request asked for either
     #   keepalive(note)               something clients skip, while they wait
+    #                                 (see Encoder#keep_alive)
     #   error(e)                      instead of finish; e is Scheduler::Closed
     #                                 when the server is shutting down
     #
@@ -31,9 +32,7 @@ module Citron
     # socket, or a buffer that becomes the body.
     module Encoders
       # POST /v1/chat/completions.
-      class ChatCompletions
-        attr_writer :out
-
+      class ChatCompletions < Encoder
         def initialize(model)
           @model, @created = model, Time.now.to_i
         end
@@ -60,7 +59,7 @@ module Citron
         # An SSE comment.
         def keepalive(note = 'keep-alive') = @out.write(": #{note}\n\n")
 
-        def finish(reason, usage, stats)
+        def finish(reason, usage, stats, _reply = nil)
           # Fields of citron's own stand beside the timings, not in them.
           own = stats.slice(:citron)
           stats = stats.except(:citron) unless own.empty?
@@ -74,16 +73,8 @@ module Citron
         end
 
         def error(e)
-          error = case e
-                  when Scheduler::Closed then {type: 'server_error', code: 'shutting_down', message: 'The server is shutting down'}
-                  when Router::NoRoom then {type: 'server_error', code: 'unavailable', message: e.message}
-                  when Scheduler::Unavailable then {type: 'server_error', code: 'unavailable', message: 'No GPU is in service'}
-                  when PromptCache::Stale then {type: 'server_error', code: 'gpu_reset', message: 'The GPU was reset; retry the request'}
-                  # Found only while generating, such as guided_output_failed.
-                  when RequestError then {type: 'server_error', code: e.code, message: e.message}
-                  else {type: 'server_error', message: 'Inference failed'}
-                  end
-          send_event(error: error)
+          code, message = failure(e)
+          send_event(error: {type: 'server_error', code: code, message: message}.compact)
           done
         end
 

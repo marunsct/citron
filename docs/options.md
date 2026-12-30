@@ -107,6 +107,8 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 | --- | --- | --- |
 | `--listen [ENDPOINT]` | Serve HTTP on PORT or HOST:PORT. Without it, citron answers one prompt from stdin. A port alone binds to loopback. | 127.0.0.1:8080 |
 | `--model-id NAME` | Model ID that the API reports. | from the GGUF |
+| `--model-alias NAME[,NAME...]` | Other model IDs that requests may use. For clients that ask for a model by a name of their own. All get the same model, and any other name is refused. May be given again to add more, such as --model-alias claude-haiku-5-5. | none |
+| `--sse-keepalive SECONDS` | Keep-alive on streams silent for so long. 15 for /v1/messages and /v1/responses, 0 (never) for the others. It is there so that a client or a proxy does not give up on a request that waits or prefills. | 15 for newer APIs |
 | `--admin-token TOKEN` | Let whoever sends it use /admin. From anywhere, as Authorization: Bearer TOKEN; without this option /admin answers only on this machine. /admin takes GPUs out of service and back. Other users of the machine can read a command line, so prefer a config file. See docs/operations.md. | this machine only |
 
 ## Logging

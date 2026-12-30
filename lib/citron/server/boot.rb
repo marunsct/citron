@@ -95,6 +95,9 @@ module Citron
       # service, and seconds between attempts to load it again (0: never, for
       # either). retry_check: called with the replica before an attempt; false
       # skips it. By default: whether plan fits the GPU (Service#room?).
+      # model_alias:
+      # other names that requests may give the model. sse_keepalive: seconds a
+      # stream may be silent (0: for ever), by default what each API needs.
       # retry_after: the Retry-After of a refused request, in seconds or :auto.
       # context_size, parallel: the tokens of a GPU and the slots that split
       # them, as one number each for every GPU, or an array with one for each.
@@ -112,6 +115,7 @@ module Citron
                      draft_copy: false, thinking_guard: false, reasoning_budget: nil, answer_reserve: DEFAULT_ANSWER_RESERVE,
                      thinking_loop_detect: 'log', tool_call_recovery: 'safe', guided_output: false, guided_fallback: 'fail',
                      config: nil, plan: nil, engine: nil,
+                     model_alias: nil, sse_keepalive: nil,
                      gpu_fail_after: Replica::FAIL_AFTER, gpu_retry: GPU_RETRY_SECONDS, retry_check: nil, retry_after: nil,
                      loop_queue: 0, loop_quantum: nil, admin_token: nil, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
@@ -123,6 +127,8 @@ module Citron
         @service_lock, @load_lock, @service_changed = Mutex.new, Mutex.new, ConditionVariable.new
         @cache_disk_save, @shutdown_grace = cache_disk_save, shutdown_grace
         @stable_header = stable_header
+        @model_alias, @sse_keepalive = model_alias, sse_keepalive
+        @replies = ReplyMemory.new
         @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
         @sampling_options = sampling_options
         @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
