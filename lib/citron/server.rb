@@ -4,6 +4,7 @@ require 'digest'
 require 'securerandom'
 require 'webrick'
 require_relative '../citron'
+require_relative 'errors'
 require_relative 'chat'
 require_relative 'prompt_cache'
 require_relative 'replica'
@@ -446,7 +447,7 @@ module Citron
                  return error(res, 405, 'Use POST') unless method == 'POST'
                  return error(res, 415, 'Expected application/json') unless req['content-type'].to_s.split(';').first == 'application/json'
                  data = JSON.parse(request_body(req))
-                 raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
+                 raise RequestError, 'expected a JSON object' unless data.is_a?(Hash)
                  return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
                  return completion(req, res, data, route == '/v1/chat/completions', req['x-conversation-id'])
                else return error(res, 404, 'Unknown endpoint')
@@ -473,8 +474,8 @@ module Citron
       # Cancelled by a shutdown, or the client is gone and reads nothing.
       return error(res, 503, 'The server is shutting down', 'shutting_down') if @closing
       error(res, 499, 'Client closed the request')
-    rescue ArgumentError => e
-      error(res, 400, e.message)
+    rescue RequestError => e
+      error(res, e.status, e.message, e.code, param: e.param, **e.details)
     rescue StandardError => e
       warn "citron: #{e.full_message}"
       error(res, 500, 'Inference failed')
@@ -536,7 +537,7 @@ module Citron
     # How many passes a request asks for, by default one where it may choose.
     def requested_passes(data)
       passes = data.fetch('loop_passes', loop_passes.first)
-      raise ArgumentError, 'loop_passes must be an integer' unless passes.is_a?(Integer)
+      raise RequestError, 'loop_passes must be an integer' unless passes.is_a?(Integer)
       return passes if loop_passes.include?(passes)
       hint = passes == Qwen4Verifier::LOOPS && !@looped ? ' (start it with --looped FILE --loop-on-request)' : ''
       raise LoopRefused.new("this server runs loop_passes #{loop_passes.join(' or ')}, not #{passes}#{hint}", 'loop_unsupported')
@@ -576,10 +577,11 @@ module Citron
       end
     end
 
-    def error(res, status, message, code = nil)
+    # details: more fields for the error object, left out when nil.
+    def error(res, status, message, code = nil, **details)
       res.status = status
       type = status >= 500 ? 'server_error' : 'invalid_request_error'
-      res.body = JSON.generate(error: {message: message, type: type, code: code})
+      res.body = JSON.generate(error: {message: message, type: type, code: code, **details.compact})
     end
 
     # A queued client that closed its connection makes the socket readable at
@@ -595,33 +597,25 @@ module Citron
     def completion(req, res, data, chat, conversation_id)
       # Many clients send null for a field they leave unset.
       data = data.compact
-      raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
-      if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
-        raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
-      end
-      if data['continue_final_message'] || data['add_generation_prompt'] == false
-        raise ArgumentError, 'continuing a partial assistant message is unsupported'
-      end
-      raise ArgumentError, 'only text output is supported' if data['response_format'] && data['response_format'] != {'type'=>'text'}
-      raise ArgumentError, 'frequency_penalty is unsupported' unless data.fetch('frequency_penalty',0) == 0
+      refuse_unsupported(data)
       stream = data.fetch('stream',false)
-      raise ArgumentError, 'stream must be boolean' unless [true,false].include?(stream)
+      raise RequestError, 'stream must be boolean' unless [true,false].include?(stream)
       live_timings = data.fetch('timings_per_token', false)
-      raise ArgumentError, 'timings_per_token must be boolean' unless [true,false].include?(live_timings)
+      raise RequestError, 'timings_per_token must be boolean' unless [true,false].include?(live_timings)
       progress = data.fetch('return_progress', false)
-      raise ArgumentError, 'return_progress must be boolean' unless [true,false].include?(progress)
+      raise RequestError, 'return_progress must be boolean' unless [true,false].include?(progress)
       passes = requested_passes(data)
       # Several passes for this request alone, in one of the looped places.
       looping = !!@loop_context && passes > 1
       options = data.slice(*SAMPLE_FIELDS).transform_keys(&:to_sym)
       options[:repetition_penalty] ||= data['repeat_penalty'] if data.key?('repeat_penalty')
-      raise ArgumentError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
-      raise ArgumentError, 'top_k must be an integer' if options.key?(:top_k) && !options[:top_k].is_a?(Integer)
+      raise RequestError, 'sampling parameters must be numeric' unless options.values.all? { |v| v.is_a?(Numeric) }
+      raise RequestError, 'top_k must be an integer' if options.key?(:top_k) && !options[:top_k].is_a?(Integer)
       # As llama.cpp reads it, 0 or less means no limit; the most candidates
       # the graphs return is the nearest to that.
       options[:top_k] = Sampling::MAX_TOP_K if options.key?(:top_k) && !options[:top_k].between?(1, Sampling::MAX_TOP_K)
       cache_key = data.fetch('prompt_cache_key',conversation_id)
-      raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
+      raise RequestError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       # A key's looped conversation is another one, with a first line of its own.
       loops = looping ? passes : 1
       header_key = PromptCache.loop_key(cache_key, loops)
@@ -631,32 +625,37 @@ module Citron
       sampling = steer(sampling, data, conversation)
       budget = reasoning_budget(data)
       text = chat ? conversation.prompt(sampling) : data['prompt']
-      raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
+      raise RequestError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
       ids = with_images(ids, conversation.images) if chat
       if looping && ids.length >= @loop_context
         raise LoopRefused.new("prompt has #{ids.length} tokens; with loop_passes #{passes} a request may hold #{@loop_context}", 'loop_context_exceeded')
       end
       room = (looping ? @loop_context : @capacity) - ids.length
-      raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
+      unless room.positive?
+        # Clients that shorten the conversation and retry look for the code,
+        # or for the words at the end.
+        raise RequestError.new("prompt has #{ids.length} tokens with a context size of #{@capacity} (Prompt is too long)",
+                               code: 'context_length_exceeded', prompt_tokens: ids.length, context_size: @capacity)
+      end
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
       limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', @max_output_tokens || room) } }
       limit = room if limit == -1 && !data.key?('max_completion_tokens')
-      raise ArgumentError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
+      raise RequestError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
       limit = [room, limit].min
       # Without --seed or a seed in the request, each request samples with its own.
       seed = data.fetch('seed') { @seed || SecureRandom.random_number(1 << 31) }
-      raise ArgumentError, 'seed must be an integer' unless seed.is_a?(Integer)
+      raise RequestError, 'seed must be an integer' unless seed.is_a?(Integer)
       stops = data['stop'] || []
       stops = [stops] if stops.is_a?(String)
-      raise ArgumentError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
+      raise RequestError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
       stream_options = data.fetch('stream_options', {})
-      raise ArgumentError, 'expected an object for stream_options' unless stream_options.is_a?(Hash)
+      raise RequestError, 'expected an object for stream_options' unless stream_options.is_a?(Hash)
 
       base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: @name, created: Time.now.to_i,
               object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
       reuse = data.fetch('cache_prompt',true)
-      raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
+      raise RequestError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       # What leads a chat prompt: a request that changes it shares no prefix
       # with the previous one. Only used to explain cache misses.
       header = [sampling.header_effort, conversation.tools].hash if chat
@@ -734,6 +733,20 @@ module Citron
         router.end_loop(place) if place
         raise
       end
+    end
+
+    # Fields that ask for something this server cannot do. Each error names
+    # its field, for clients that retry without the one refused.
+    def refuse_unsupported(data)
+      refuse = ->(param, message) { raise RequestError.new(message, code: 'unsupported_parameter', param: param) }
+      refuse.('n', 'only one choice is supported') unless data.fetch('n',1) == 1
+      field = %w[logprobs logit_bias echo suffix].find { |name| data[name] && data[name] != {} }
+      refuse.(field, 'log probabilities, logit bias, echo and suffix are unsupported') if field
+      field = 'continue_final_message' if data['continue_final_message']
+      field ||= 'add_generation_prompt' if data['add_generation_prompt'] == false
+      refuse.(field, 'continuing a partial assistant message is unsupported') if field
+      refuse.('response_format', 'only text output is supported') if data['response_format'] && data['response_format'] != {'type'=>'text'}
+      refuse.('frequency_penalty', 'frequency_penalty is unsupported') unless data.fetch('frequency_penalty',0) == 0
     end
 
     def stream_response(res, base, chat, include_usage, live_timings, generate, progress = nil, ticket = nil)
@@ -827,11 +840,11 @@ module Citron
     # a lower one without a budget, writes its own line.
     def efforts(data, key = nil)
       kwargs = data.fetch('chat_template_kwargs', {})
-      raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
+      raise RequestError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
       named = data['reasoning_effort'] || kwargs['reasoning_effort']
-      raise ArgumentError, 'reasoning_effort must be a string' unless named.nil? || named.is_a?(String)
+      raise RequestError, 'reasoning_effort must be a string' unless named.nil? || named.is_a?(String)
       thinking = kwargs['enable_thinking'] if kwargs.key?('enable_thinking')
-      raise ArgumentError, 'enable_thinking must be boolean' unless thinking.nil? || [true, false].include?(thinking)
+      raise RequestError, 'enable_thinking must be boolean' unless thinking.nil? || [true, false].include?(thinking)
       off = named == 'none' || (named.nil? && thinking == false)
       effort = off ? 'off' : Sampling::EFFORT_ALIASES.fetch(named, named)
       effort ||= thinking ? (@reasoning == 'off' ? 'high' : @reasoning) : @reasoning
@@ -872,7 +885,7 @@ module Citron
     def steer(sampling, data, conversation)
       budget = reasoning_budget(data)
       message = data.fetch('reasoning_budget_message', nil) || ''
-      raise ArgumentError, 'reasoning_budget_message must be a string' unless message.is_a?(String)
+      raise RequestError, 'reasoning_budget_message must be a string' unless message.is_a?(String)
       budget_ids = (message.empty? ? [] : Vocab.tokens(@vocab, message, false, false)) + [@end_thinking] if budget
       answer_ids = banned = nil
       if conversation&.call_required? && @tool_start
@@ -888,7 +901,7 @@ module Citron
       budget = data.fetch('reasoning_budget_tokens') { data.fetch('thinking_budget_tokens', nil) }
       budget = nil if budget == -1
       unless budget.nil? || (budget.is_a?(Integer) && budget >= 0)
-        raise ArgumentError, 'reasoning_budget_tokens must be -1 or a nonnegative integer'
+        raise RequestError, 'reasoning_budget_tokens must be -1 or a nonnegative integer'
       end
       budget
     end
@@ -1000,9 +1013,14 @@ module Citron
     # Each <|image_pad|> of an image part becomes that image's tokens.
     def with_images(ids, images)
       return ids if images.empty?
-      raise ArgumentError, 'images need a server started with --mmproj' unless @images
-      raise ArgumentError, 'image markers do not match the images' unless ids.count(Images::TOKEN) == images.size
-      expanded = images.map { |bytes| @images.ids(bytes) }
+      raise RequestError, 'images need a server started with --mmproj' unless @images
+      raise RequestError, 'image markers do not match the images' unless ids.count(Images::TOKEN) == images.size
+      expanded = images.map do |bytes|
+        @images.ids(bytes)
+      rescue ArgumentError => e
+        # The bytes are not an image the encoder reads.
+        raise RequestError, e.message
+      end
       ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
     end
 

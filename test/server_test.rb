@@ -60,6 +60,74 @@ class ServerTest < Minitest::Test
     [res.status,res.body]
   end
 
+  # An invariant that fails in the engine raises ArgumentError too, but it is
+  # not the client's mistake: it is logged and answered as a server error.
+  def test_an_engine_failure_is_a_logged_server_error
+    [false, true].each do |stream|
+      status, body = nil
+      _, log = capture_io do
+        status, body = request({messages: [{role: 'user', content: 'Hi'}], stream: stream}) { raise ArgumentError, 'missing checkpoint at 4096' }
+      end
+      assert_equal stream ? 200 : 500, status
+      assert_includes body, '"type":"server_error"'
+      assert_includes body, 'Inference failed'
+      refute_includes body, 'checkpoint'
+      assert_includes log, 'missing checkpoint at 4096 (ArgumentError)'
+    end
+  end
+
+  def test_errors_name_what_was_wrong
+    error = lambda do |**data|
+      status, body = request({messages: [{role: 'user', content: 'Hi'}]}.merge(data))
+      assert_equal 400, status, body
+      JSON.parse(body, symbolize_names: true)[:error]
+    end
+    assert_equal({message: 'only text output is supported', type: 'invalid_request_error', code: 'unsupported_parameter',
+                  param: 'response_format'}, error.(response_format: {type: 'json_object'}))
+    {n: 2, logprobs: true, logit_bias: {'5' => 1}, echo: true, suffix: 'x', continue_final_message: true, add_generation_prompt: false,
+     frequency_penalty: 0.5}.each do |param, value|
+      assert_equal ['unsupported_parameter', param.to_s], error.(param => value).values_at(:code, :param)
+    end
+    assert_equal ['invalid_request', 'unknown reasoning effort'], error.(reasoning_effort: 'max').values_at(:code, :message)
+    refute error.(tools: 5).key?(:param)
+
+    @server.instance_variable_set(:@capacity, 2)
+    assert_equal({message: 'prompt has 2 tokens with a context size of 2 (Prompt is too long)', type: 'invalid_request_error',
+                  code: 'context_length_exceeded', prompt_tokens: 2, context_size: 2}, error.())
+  end
+
+  def test_a_tool_call_with_broken_arguments_is_named
+    call = ->(arguments) { {type: 'function', function: {name: 'f', arguments: arguments}} }
+    messages = [{role: 'user', content: 'Hi'}, {role: 'assistant', content: nil, tool_calls: [call.('{"a": 1}'), call.('{"a": ')]}]
+    status, body = request({messages: messages})
+    where = 'messages[1].tool_calls[1].function.arguments'
+    assert_equal 400, status
+    assert_equal ["#{where} is not valid JSON", 'invalid_request', where], JSON.parse(body)['error'].values_at('message', 'code', 'param')
+  end
+
+  def test_a_picture_the_encoder_cannot_read_is_the_clients_mistake
+    images = Object.new
+    images.define_singleton_method(:ids) { |_| raise ArgumentError, 'could not decode the image' }
+    @server.instance_variable_set(:@images, images)
+    content = [{type: 'image_url', image_url: {url: 'data:image/png;base64,AAAA'}}]
+    Citron::Chat.stub(:tokens, [11, Citron::Images::TOKEN]) do
+      status, body = request({messages: [{role: 'user', content: content}]})
+      assert_equal [400, 'could not decode the image'], [status, JSON.parse(body).dig('error', 'message')]
+    end
+  end
+
+  def test_a_bad_dashboard_window_is_refused
+    query = {}
+    req = Request.new('/stats', 'GET', '')
+    req.define_singleton_method(:query) { query }
+    [{'minutes'=>'x'}, {'minutes'=>'0'}, {'recent'=>'1.5'}, {'recent'=>'-1'}].each do |bad|
+      query.replace(bad)
+      res = Response.new(200)
+      @server.handle(req, res)
+      assert_equal 400, res.status, bad.inspect
+    end
+  end
+
   # A request never gets another number of passes than it asked for.
   def test_loop_passes_the_server_cannot_run_are_refused
     ask = lambda do |passes, **options|
@@ -70,7 +138,7 @@ class ServerTest < Minitest::Test
     assert_equal 1, ask.(1)
     assert_equal 1, ask.(nil)
     assert_equal [400, 'loop_unsupported'], ask.(3)
-    assert_equal [400, nil], ask.('3')
+    assert_equal [400, 'invalid_request'], ask.('3')
     # --looped alone: every request loops.
     @server.instance_variable_set(:@looped, true)
     assert_equal 3, ask.(nil)
