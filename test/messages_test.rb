@@ -149,6 +149,24 @@ class MessagesTest < Minitest::Test
     end
   end
 
+  # Claude Code runs both kinds side by side, and the same short reply has
+  # other tokens where nothing was thought.
+  def test_the_same_words_elsewhere_leave_a_conversation_as_it_was
+    open do |rig|
+      claude = ClaudeCode.new(rig)
+      rig.engine.reply = rig.tokens("\n\n</think>\n\nYes.")
+      claude.say('Green?')
+      held = rig.engine.requests.last.then { |r| r.ids + r.reply }
+      job = ClaudeCode.new(rig, session: 'job')
+      job.extra = {thinking: {type: 'disabled'}, output_config: {}}
+      rig.engine.reply = rig.tokens("\n\nYes.")
+      job.say('Read-only?')
+      rig.engine.reply = rig.tokens('</think>Bye.')
+      claude.say('Go on')
+      assert_equal held, rig.engine.requests.last.ids.first(held.size)
+    end
+  end
+
   def test_the_attribution_line_does_not_reach_the_prompt
     open do |rig|
       rig.engine.reply = rig.tokens('</think>Hello.')

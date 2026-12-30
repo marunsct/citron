@@ -66,11 +66,8 @@ module Citron
 
       def messages
         settle
-        @messages.each do |message|
-          next unless @memory && message['role'] == 'assistant'
-          kept = @memory.find(message)
-          message[:kept] = kept if kept
-        end
+        @memory&.find(@messages)&.each_with_index { |kept, i| @messages[i][:kept] = kept if kept }
+        @messages
       end
 
       def text(value) = {'type' => 'text', 'text' => value.is_a?(String) ? value : ''}

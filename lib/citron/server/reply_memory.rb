@@ -13,6 +13,10 @@ module Citron
     # tool call, a blank line before a call, text between two calls. The cache
     # would then end inside each reply that made a call.
     #
+    # A reply is known by its place as well, all that was said before it. The
+    # same words may have been written in other tokens elsewhere, and a
+    # conversation that got those would miss the cache from there on.
+    #
     # Only a cache: a reply that is not here, or that came back changed, is
     # rendered from what the client sent.
     class ReplyMemory
@@ -30,12 +34,12 @@ module Citron
         @kept, @bytes = {}, 0
       end
 
-      # message: the reply as Transcript makes an assistant message of what
-      # the client got.
-      def keep(message, ids, answer:)
+      # messages: the conversation, and last the reply, as Transcript makes
+      # an assistant message of what the client got.
+      def keep(messages, ids, answer:)
         # Where the prompt has that token, the server expects an image.
         return if ids.include?(Images::TOKEN)
-        id = fingerprint(message) or return
+        id = places(messages).last or return
         kept = Kept.new(ids.pack('l<*'), answer).freeze
         @lock.synchronize do
           forget(id)
@@ -45,12 +49,13 @@ module Citron
         end
       end
 
-      # The reply that message sends back, or nil.
-      def find(message)
-        id = fingerprint(message) or return
+      # For each of a conversation's messages, the reply that it sends back,
+      # or nil.
+      def find(messages)
+        ids = places(messages)
         # Used last, so that those of a conversation that goes on stay: one
         # that went missing would change its prompt from there on.
-        @lock.synchronize { @kept[id] = @kept.delete(id) if @kept.key?(id) }
+        @lock.synchronize { ids.map { |id| @kept[id] = @kept.delete(id) if @kept.key?(id) } }
       end
 
       def size = @lock.synchronize { @kept.size }
@@ -60,6 +65,22 @@ module Citron
       def forget(id)
         old = @kept.delete(id)
         @bytes -= old.packed.bytesize if old
+      end
+
+      # What each reply among messages is known by; nil for other messages.
+      def places(messages)
+        before = Digest::SHA256.new
+        messages.map do |message|
+          reply = fingerprint(message) if message['role'] == 'assistant'
+          add(before, message['role'], reply || message['content'])
+          before.digest if reply
+        end
+      end
+
+      # With their lengths, so that no two lists look the same.
+      def add(digest, role, content)
+        texts = content.is_a?(Array) ? content.flat_map { |part| [part['type'], part['text'] || part['image_url']['url']] } : [content.to_s]
+        [role, texts.size.to_s, *texts].each { |text| digest << [text.bytesize].pack('Q<') << text }
       end
 
       # Clients trim text and write JSON their own way; neither makes it
