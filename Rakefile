@@ -92,6 +92,11 @@ task test: :native do
   Dir['test/*_test.rb'].sort.each { |file| ruby file }
 end
 
+desc 'Serve the dashboard over made-up GPUs and traffic, to work on it anywhere (PORT=18080, SCENARIO=healthy)'
+task :dashboard_demo do
+  ruby 'test/support/run_dashboard_demo.rb'
+end
+
 desc 'Run the tests of the C extension with ASan and UBSan, then build it as usual again'
 task sanitize: :submodule do
   build_native(sanitize: true)
