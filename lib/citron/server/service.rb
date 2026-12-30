@@ -1,4 +1,5 @@
 require_relative '../compute'
+require_relative '../devices'
 require_relative '../replica'
 require_relative '../scheduler'
 
@@ -113,7 +114,7 @@ module Citron
         settings = @config&.fetch(:values) || {}
         return true if settings['vram-check'] == false
         device = Compute.devices.find { |d| d[:index] == plan[:gpu] } or return true
-        plan[:total] + settings.fetch('vram-reserve', 0)*1024**2 <= (device[:budget] || device[:heap])
+        plan[:total] + settings.fetch('vram-reserve', 0)*1024**2 <= (Devices.budget(device) || device[:heap])
       end
 
       def load_lock = @load_lock ||= Mutex.new
