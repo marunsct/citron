@@ -165,6 +165,17 @@ class ReplicaTest < Minitest::Test
     end
   end
 
+  # A reply that kept no format was computed all the same.
+  def test_a_reply_refused_at_its_end_is_a_working_gpu
+    scripted do |r|
+      2.times { |i| ask(r, [i], RuntimeError.new('Vulkan returned -4')) }
+      ask(r, [5], Citron::RequestError.new('no such JSON', code: 'guided_output_failed', status: 500))
+      refute r.suspect?
+      2.times { |i| ask(r, [i], RuntimeError.new('Vulkan returned -4')) }
+      assert r.ready?
+    end
+  end
+
   # One bad step fails every request in it with the same error.
   def test_one_failed_step_is_one_failure
     scripted(fail_after: 2) do |r|

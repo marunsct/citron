@@ -140,7 +140,7 @@ class ServerOutputTest < Minitest::Test
   # the block, given what was generated so far.
   def sampled(rig, &candidates)
     vocab = rig.app.instance_variable_get(:@vocab)
-    rig.engine.reply = lambda do |request|
+    script = lambda do |request|
       state = request.sampling
       # The stand-in vocabulary spells <think> with several tokens.
       state = Citron::Vocab.stub(:tokens, ->(_, text) { [{'<think>' => request.ids.last, '</think>' => ServerRig::TAGS['</think>']}.fetch(text)] }) do
@@ -156,6 +156,7 @@ class ServerOutputTest < Minitest::Test
       end
       out
     end
+    rig.engines.each { |engine| engine.reply = script }
   end
 
   def test_the_guard_turns_an_early_end_into_an_answer
@@ -239,6 +240,76 @@ class ServerOutputTest < Minitest::Test
     end
   end
 
+  # A request that loses its GPU in the middle of its reply runs again on
+  # another one. What it says of the reply, and what is counted, is that of
+  # the reply the client got.
+  def test_a_guided_reply_that_runs_again_starts_over
+    ServerRig.open(guided_output: true, gpu_index: [1, 2]) do |rig|
+      rig.wait_until { rig.get('/health').json['status'] == 'ok' }
+      no, value = rig.tokens(' no idea').first, rig.tokens('true').first
+      # Every token but the value is certain and has to be written.
+      sampled(rig) { |out| [no, value] + (out.size > 30 ? rig.app.send(:end_ids) : []) }
+      once = rig.chat('Hi', response_format: FORMAT, temperature: 0).json
+      assert_equal({'ok' => true}, JSON.parse(once.dig('choices', 0, 'message', 'content')))
+      assert_operator once.dig('citron', 'guided', 'forced'), :>, 2
+      rig.engines.first.fail(RuntimeError.new('Vulkan returned -4'), after: 3)
+      again = rig.chat('Hi', response_format: FORMAT, temperature: 0).json
+      assert_equal 1, rig.engines.last.requests.size
+      assert_equal once['citron'], again['citron']
+      assert_equal once.dig('choices', 0), again.dig('choices', 0)
+      assert_equal ['ok', 'gpu_failure', 'valid'], record(rig).values_at('status', 'requeued', 'guided')
+      assert_equal [2, 2*once.dig('citron', 'guided', 'forced'), 2],
+                   ['citron_guided_total{kind="json",result="valid"}', 'citron_guided_forced_total', 'citron_replies_total{kind="content",finish="stop"}'].map { |m| metric(rig, m) }
+
+      # The model's fault, not the GPU's: once is enough, and the GPU stays.
+      sampled(rig) { |out| [no] }
+      free = {type: 'json_schema', json_schema: {schema: {type: 'object', properties: {ok: {type: 'boolean'}}}}}
+      runs = rig.engines.sum { |engine| engine.requests.size }
+      5.times { assert_equal 'guided_output_failed', rig.chat('Hi', response_format: free).error['code'] }
+      assert_equal runs+5, rig.engines.sum { |engine| engine.requests.size }
+      assert_equal %w[ready ready], rig.get('/props').json['replicas'].map { |r| r['state'] }
+      assert_equal ['error', 'failed', nil], record(rig).values_at('status', 'guided', 'requeued')
+      assert_equal 1, metric(rig, 'citron_gpu_failures_total{gpu="1"}')
+
+      # A schema that cannot be used is a refusal like any other.
+      pattern = {type: 'json_schema', json_schema: {schema: {type: 'string', pattern: 'x'}}}
+      assert_equal 0, metric(rig, 'citron_refusals_total{reason="guided_schema_unsupported"}')
+      assert_equal 400, rig.chat('Hi', response_format: pattern).code
+      assert_equal 1, metric(rig, 'citron_refusals_total{reason="guided_schema_unsupported"}')
+      assert_equal %w[refused guided_schema_unsupported], record(rig).values_at('status', 'refusal')
+
+      # A prompt read ahead has no reply to find fault with.
+      refute rig.chat('Hi', response_format: FORMAT, n_predict: 0).json.key?('citron')
+      assert_equal 0, metric(rig, 'citron_guided_total{kind="json",result="invalid"}').to_i
+    end
+  end
+
+  # A client that ended the reasoning meant the request, not one run of it.
+  def test_the_reasoning_stays_ended_when_a_request_runs_again
+    ServerRig.open(reasoning: 'high', gpu_index: [1, 2]) do |rig|
+      rig.wait_until { rig.get('/health').json['status'] == 'ok' }
+      rig.engines.each { |engine| engine.reply = rig.tokens('Hm.</think>Yes.') }
+      first, second = rig.engines
+      first.hold
+      second.hold
+      first.fail(RuntimeError.new('Vulkan returned -4'))
+      client = Thread.new { rig.chat }
+      rig.wait_until { first.requests.size == 1 }
+      id = rig.app.live_requests.first[:id]
+      assert_equal 200, rig.post('/v1/chat/completions/control', {id: id, action: 'reasoning_end'}).code
+      first.release
+      rig.wait_until { second.requests.size == 1 }
+      # Still there to be reached, by the same name.
+      assert_equal 200, rig.post('/v1/chat/completions/control', {id: id, action: 'reasoning_end'}).code
+      assert second.requests.first.sampling.instance_variable_get(:@control).reasoning_ended?
+      second.release
+      reply = client.value
+      assert_equal [200, id], [reply.code, reply['x-request-id']]
+      assert_equal 1, metric(rig, 'citron_replies_total{kind="content",finish="stop"}')
+      assert_equal 404, rig.post('/v1/chat/completions/control', {id: id, action: 'reasoning_end'}).code
+    end
+  end
+
   def test_strict_and_required_calls_are_guided
     strict = {type: 'function', function: {name: 'lookup', strict: true, parameters: {type: 'object', properties: {n: {anyOf: [{type: 'integer'}, {type: 'null'}]}}, required: ['n'], additionalProperties: false}}}
     ServerRig.open(guided_output: true) do |rig|
@@ -282,7 +353,7 @@ class ServerOutputTest < Minitest::Test
       assert_equal 405, rig.get(path).code
       rig.get('/stats').json
       rig.engine.release
-      sock.read
+      nil until sock.gets.include?('[DONE]')
       rig.wait_until { rig.post(path, {id: id, action: 'reasoning_end'}).code == 404 }
     ensure
       sock&.close

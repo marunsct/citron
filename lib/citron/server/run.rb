@@ -213,7 +213,8 @@ module Citron
           end
         end
         reply.finished(reason, called: calls.positive?, content: written, thinking: thinking) unless limit.zero?
-        if guided
+        # A prompt read ahead has no reply to check.
+        if guided && !limit.zero?
           # A drafter's round may judge a token past the limit, which without
           # a drafter is never sampled: it is not part of this reply.
           guided.report.failed = nil if timings.predicted_n == limit
