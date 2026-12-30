@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require_relative 'support/recorded_gpu'
 require_relative '../lib/citron/server'
 

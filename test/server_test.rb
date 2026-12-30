@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require 'stringio'
 require_relative '../lib/citron/server'
 
