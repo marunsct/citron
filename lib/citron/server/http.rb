@@ -65,13 +65,13 @@ module Citron
                    return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
                    res['Content-Type'] = 'text/html; charset=utf-8'
                    res['Cache-Control'] = 'no-cache'
+                   # No other site may show the page in a frame, and lead a
+                   # visitor to press its buttons.
+                   res['Content-Security-Policy'] = Dashboard::POLICY
                    res.body = Dashboard.html
                    return
                  when '/stats' then Dashboard.stats(self, req.query)
-                 when '/stats/requests'
-                   return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
-                   return export_requests(req, res)
-                 when '/stats/misses/text' then return miss_texts(req, res)
+                 when Stats.method(:path?) then return serve_stats(req, res)
                  when '/slots' then slots
                  when Admin.method(:path?) then return admin(req, res)
                  when '/v1/cache/release' then return release_cache(req, res)

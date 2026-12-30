@@ -7,7 +7,7 @@ require_relative '../lib/citron/options'
 class AuthTest < Minitest::Test
   # Everything a server answers, but /health.
   PATHS = %w[/v1/models /v1/chat/completions /v1/completions /v1/chat/completions/control /v1/messages /v1/messages/count_tokens /v1/responses
-             /v1/cache/release /props /slots /metrics /stats /stats/requests /stats/misses/text /dashboard /tools /tokenize /detokenize
+             /v1/cache/release /props /slots /metrics /stats /stats/now /stats/window /stats/timeline /stats/requests /stats/requests/x /stats/misses/text /dashboard /tools /tokenize /detokenize
              /apply-template /api/hello /admin /admin/gpus /admin/gpus/1/drain /admin/../props / /index.html /v1/nothing /health/ /health/../props //props /healthy].freeze
 
   def basic(password, user = 'me') = {'Authorization' => "Basic #{["#{user}:#{password}"].pack('m0')}"}

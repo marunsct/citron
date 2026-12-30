@@ -183,6 +183,9 @@ module Citron
       end
     end
 
+    # Tokens of all finished replies.
+    def generated = @lock.synchronize { @counts[:generated_tokens] }
+
     # Totals as a plain hash; store: SessionStore#occupancy, if any.
     def to_h(store = nil)
       @lock.synchronize do
