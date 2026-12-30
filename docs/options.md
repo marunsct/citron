@@ -30,11 +30,11 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 | Option | What it does | Default |
 | --- | --- | --- |
 | `--gpu INDEX[,INDEX...]\|all` | Vulkan GPUs to use. By default an RX 7900 XTX, else another RDNA3 Radeon. With --listen, a list serves one model replica per GPU behind one endpoint; list the fastest-linked GPU first. all takes every RDNA3 card, the widest PCIe link first. --list-gpus shows the indexes. | the best RDNA3 card |
-| `--slots N\|NxTOKENS` | Requests per GPU at a time, and tokens for each. Conversations that stay on the GPU at once. N alone splits --context-size between them; NxTOKENS gives each that many tokens. | 1 |
+| `--slots N\|NxTOKENS\|auto` | Requests per GPU at a time, and tokens for each. Conversations that stay on the GPU at once. N alone splits --context-size between them; NxTOKENS gives each that many tokens. GPUs may differ: 1=4x170000,2=8x85000 names them, and 4x170000,8x85000 goes by the order of --gpu. auto takes the most slots (up to 8) of --slot-context tokens that fit. | 1 |
 | `--parallel N` | The same as --slots N. | - |
 | `--context-size N` | Tokens per GPU, split between its slots. | 262144 |
-| `--slot-context TOKENS` | Tokens per slot, instead of --context-size. | - |
-| `--vram-reserve MIB` | GPU memory the plan must leave free. The plan is checked against the memory that is free on each GPU less this. | 0 |
+| `--slot-context TOKENS\|auto` | Tokens per slot, instead of --context-size. auto takes the most that fit with the given --slots, in thousands. | - |
+| `--vram-reserve MIB` | GPU memory the plan must leave free. The plan is checked against the memory that is free on each GPU less this. auto (--slots, --slot-context) leaves 512 if this is 0. | 0 |
 | `--[no-]vram-check` | Refuse to start if the memory plan does not fit. Checked before the model loads. With --no-vram-check the server starts, and a GPU whose memory runs out fails to load. | on |
 | `--[no-]batch-decode` | Decode requests in different slots in one GPU step. | on |
 | `--slot-quantum N` | Tokens before a request yields the GPU to another. Decoded tokens before a request yields the GPU to one in another slot. | 32 |

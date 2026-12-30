@@ -123,7 +123,7 @@ class OptionsTest < Minitest::Test
 
   def test_every_built_in_preset
     shapes = {'agents-8' => [4, 170_000], 'agents-12' => [6, 113_000], 'agents-16' => [8, 85_000], 'agents-16-wide' => [8, 100_000], 'long' => [1, 262_144]}
-    assert_equal shapes, Presets::BUILT_IN.keys.to_h { |name| resolve("--preset #{name}").then { |c| [name, [c.slots, c.slot_context]] } }
+    assert_equal shapes, (Presets::BUILT_IN.keys - ['mixed']).to_h { |name| resolve("--preset #{name}").then { |c| [name, [c.slots, c.slot_context]] } }
     assert_equal({parallel: 4, queue_depth: 8, cache_sessions: 8, loop_context: 65_536},
                  resolve('--listen --model M --looped A --preset agents-8+loop').server_arguments.last.slice(:parallel, :queue_depth, :cache_sessions, :loop_context))
     assert_match(/add --looped/, assert_raises(Options::Error) { resolve('--listen --model M --preset agents-8+loop').check! }.message)
@@ -145,9 +145,53 @@ class OptionsTest < Minitest::Test
     assert_match(/not both/, error('--slot-context 5 --context-size 5'))
     assert_match(/not both/, error('--slots 4 --parallel 4'))
     assert_match(/leave out --context-size/, error('--slots 4x5 --context-size 20'))
-    assert_match(/each GPU by itself/, error('--slots 1=4x170000,2=8x85000'))
     assert_equal({1 => Options::Slots.new(4, 170_000), 2 => Options::Slots.new(8, 85_000)}, Options.parse_slots('1=4x170000,2=8x85000'))
     assert_raises(Options::Error) { resolve('--listen --model M --slots 5 --context-size 4').check! }
+  end
+
+  def test_every_gpu_may_have_its_own_slots
+    shapes = ->(config) { config.shapes.map { |s| [s.gpu, s.count, s.context, s.size] } }
+    mixed = [[1, 4, 170_000, 680_000], [2, 8, 85_000, 680_000]]
+    ['--gpu 1,2 --slots 1=4x170000,2=8x85000', '--gpu 1,2 --slots 2=8x85000,1=4x170000', '--gpu 1,2 --slots 4x170000,8x85000',
+     '--gpu 1,2 --slots 4,8 --context-size 680000', '--gpu 1,2 --preset mixed'].each { |line| assert_equal mixed, shapes[resolve(line)], line }
+    config = resolve('--listen --model M --gpu 1,2 --preset mixed')
+    assert_equal({parallel: [4, 8], context_size: [680_000]*2, queue_depth: 24, cache_sessions: 12},
+                 config.check!.server_arguments.last.slice(:parallel, :context_size, :queue_depth, :cache_sessions))
+    assert_equal ['1=4x170000,2=8x85000', [170_000, 85_000], :preset], [*config.to_h.values_at('slots', 'slot-context'), config.source('slots')]
+    assert_match(/^  slots +1=4x170000,2=8x85000 +preset$/, config.table)
+    # The last shape of a list goes to the GPUs after it as well.
+    assert_equal [4, 8, 8], resolve('--gpu 1,2,3 --preset mixed').slots
+    # Alike after all: as if given once.
+    assert_equal({parallel: 4, context_size: 40_000}, resolve('--listen --model M --gpu 1,2 --slots 1=4x10000,2=4x10000').server_arguments.last.slice(:parallel, :context_size))
+    # A GPU that a flag leaves out keeps what the file says of it.
+    text = "gpu: 1,2\nslots: 4x170000\ngpus:\n  2:\n    slots: 8x85000\n  7: {slots: 1}\n"
+    assert_equal mixed, shapes[file(text)]
+    assert_equal [[1, 4, 170_000, 680_000], [2, 6, 1000, 6000]], shapes[file(text, '--slots 2=6x1000')]
+    assert_equal [[1, 2, 5000, 10_000], [2, 2, 5000, 10_000]], shapes[file(text, '--slots 2x5000')]
+    assert_equal [[1, 4, 170_000, 680_000]], shapes[file(text, '--gpu 1')]
+    assert_equal mixed, shapes[file("gpu: 1,2\ngpus:\n  1: {slots: 4, slot-context: 170000}\n  2: {slots: 8, context-size: 680000}\n")]
+    assert_equal [4, :file], file("gpu: 1,2\ngpus:\n  1: {slots: 4x9000}\n  2: {slots: 4x9000}\n").then { |c| [c.server_arguments.last[:parallel], c.source('slots')] }
+    {'--gpu 1,2 --slots 1=4' => /GPU 2 has no slots/, '--gpu 1,2 --slots 1=4,3=4,2=1' => /names GPU 3, which --gpu does not/, '--slots 1=4' => /names GPU 1/,
+     '--gpu 1 --preset mixed' => /is for 2 GPUs, and --gpu names 1/, '--gpu 1,2 --slots 1=4x5,2=4 --context-size 9' => /leave out --context-size/}.each do |line, message|
+      assert_match message, error(line)
+    end
+    # Where there is no GPU to name.
+    assert_equal 4, resolve('--gpu all --preset mixed --print-config').slots
+    assert_raises(OptionParser::ParseError) { resolve('--slots 4x170000,') }
+  end
+
+  def test_auto_stands_for_one_number
+    assert resolve('--slots 4 --slot-context auto').auto?
+    assert resolve('--slots auto --slot-context 85000').auto?
+    # Another layer's number is as good.
+    assert_equal [:auto, 170_000], resolve('--preset agents-8 --slots auto').then { |c| [c.slots, c.slot_context] }
+    refute resolve('--preset agents-8 --slot-context 9000').auto?
+    assert_match(/nothing to go by/, error('--slots auto --slot-context auto'))
+    assert_match(/needs --slot-context/, error('--slots auto'))
+    assert_match(/needs --slot-context/, error('--slots auto --context-size 5000'))
+    assert_match(/requires --listen/, assert_raises(Options::Usage) { resolve('--model M --slot-context auto').check! }.message)
+    filled = resolve('--gpu 1,2 --preset agents-8 --slots auto').then { |c| c.with_shapes(c.shapes.map { |s| s.dup.tap { |n| n.count, n.size = 6, 1_020_000 } }) }
+    assert_equal [6, 1_020_000, 24, 12, :flag], [filled['slots'], filled['context-size'], filled['queue-depth'], filled['cache-sessions'], filled.source('slots')]
   end
 
   def test_the_admin_token_is_not_shown
@@ -190,7 +234,9 @@ class OptionsTest < Minitest::Test
   def test_mistakes_in_a_config_file_name_their_line
     {"seed: 1\nparalel: 4\n" => /:2: unknown setting 'paralel'. Did you mean 'parallel'\?/,
      "no-batch-decode: true\n" => /:1: .*Write batch-decode: false/,
-     "gpus:\n  1:\n    slots: 4\n" => /:2: gpus: needs per-GPU slots/,
+     "gpus:\n  1:\n    slots: 4\n    seed: 1\n" => /:4: a GPU of its own takes slots, slot-context, context-size, not seed/,
+     "gpus:\n  first: {slots: 4}\n" => /:2: expected a GPU index, not 'first'/, "gpus:\n  1: {slots: '4,8'}\n" => /:2: GPU 1 takes one shape/,
+     "gpus:\n  1: {slots: 4x5, context-size: 9}\n" => /leave out --context-size/,
      "model:\n" => /:1: model has no value/, "slots: 0\n" => /:1: slots: 0 is not a valid value \(expected N/,
      "langfix: 5\n" => /langfix takes true or false/, "seed: x\n" => /seed: x is not/, "slots: [1, 2]\n" => /takes one value/,
      "seed: 1\nseed: 2\n" => /:2: seed is there twice/, "print-config: true\n" => /belongs on the command line/,

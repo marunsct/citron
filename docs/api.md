@@ -29,7 +29,7 @@ An error reply is a JSON object:
 | 503 | `queue_full` | Every slot is busy and the queue is full | Wait `Retry-After` seconds and send it again |
 | 503 | `loop_busy` | Every GPU already runs a request with several passes, and `--loop-queue` more wait | The same |
 | 503 | `gpu_reset` | The GPU was reset, twice, by other requests' failures | The same |
-| 503 | `unavailable` | No GPU is in service | The same. Without `Retry-After` the server will not try again by itself |
+| 503 | `unavailable` | No GPU is in service, or none whose slots hold the prompt | The same. Without `Retry-After` the server will not try again by itself |
 | 503 | `shutting_down` | The server is stopping | Send it again once the server is back |
 
 A stream that has begun already has status 200. It ends with an event that holds the `error` object and then `[DONE]`; its codes are `gpu_reset`, `unavailable`, `shutting_down`, `guided_output_failed`, or none for a failure of the engine. What was sent before is not repeated, so the client decides whether to send the request again.

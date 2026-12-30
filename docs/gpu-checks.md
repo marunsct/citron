@@ -82,12 +82,13 @@ bin/citron --list-gpus
 
 ## The memory plan is what a server takes
 
-Minutes: 15
+Minutes: 20
 Pass: it exits 0; for each preset, plan and VRAM in use differ by at most 0.3 GiB.
 
 ```sh
 diagnostics/check-memory-plan --gpu $GPU $MODEL -- --draft $DRAFT
 diagnostics/check-memory-plan --gpu $GPU --presets agents-8+loop $MODEL -- --draft $DRAFT --looped $ADAPTER
+diagnostics/check-memory-plan --gpu $GPUS --presets mixed $MODEL -- --draft $DRAFT
 ```
 
 ## A GPU without room for the model is left out, and comes back
@@ -106,6 +107,7 @@ Pass: it exits 0; the VRAM in use falls by what was planned, the other GPU goes 
 
 ```sh
 diagnostics/check-gpu-drain --gpus $GPUS $MODEL -- --draft $DRAFT
+diagnostics/check-gpu-drain --gpus $GPUS --slots 4x170000,8x85000 --rounds 1 $MODEL -- --draft $DRAFT --batch-speculate --stable-prefill
 ```
 
 ## Copying drafts, the thinking guard and guided output

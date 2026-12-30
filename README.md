@@ -118,6 +118,8 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 
 With `--listen`, `--gpu` also takes a list such as `--gpu 1,2`. `--gpu all` names every RDNA3 card. Each GPU then holds its own copy of the model with `--parallel` slots, and one endpoint serves them all. Every copy loads at startup, one after another, and the endpoint serves requests as soon as the first is ready. A GPU that fails to load is left out and tried again later (see [When a GPU fails](#when-a-gpu-fails)).
 
+GPUs may have different slots, such as `--slots 1=4x170000,2=8x85000` (or `--preset mixed`): long conversations then go to the large slots and the others wherever there is room. [docs/config.md](docs/config.md#different-slots-for-each-gpu) says how requests are placed.
+
 You can take a GPU out while the server runs and use the card for something else: `POST /admin/gpus/2/drain` lets its requests end, moves its conversations to the shared cache and frees its memory; `/resume` brings it back. See [docs/operations.md](docs/operations.md#take-a-gpu-out-and-bring-it-back).
 
 A waiting request goes to the GPU with the fewest active requests; on a tie it goes to the GPU listed first, so list the GPU on the fastest PCIe link first. A returning conversation goes back to the GPU that still holds it, found by `prompt_cache_key` (or `x-conversation-id`) or, without a key, by matching the start of the prompt. It moves to a less busy GPU only when its home GPU has at least two more active requests, plus one per 64K tokens of conversation. A move parks the conversation in host RAM and resumes it on the other GPU without prefilling it again.

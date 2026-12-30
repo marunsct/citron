@@ -77,6 +77,73 @@ class SetupTest < Minitest::Test
     end
   end
 
+  def test_gpus_with_slots_of_their_own_have_plans_of_their_own
+    with_setup('--listen --gpu 1,2 --preset mixed --cache-size 40960', gpu(1), gpu(2)) do |s|
+      assert_equal '2 GPUs with 4 + 8 slots = 12 requests, up to 170,000 and 85,000 tokens each; queue 24; cache 40 GiB', s.sentence
+      assert_match(/^Memory plan for GPU 1, GiB\n  Weights .*^  KV cache, 4 x 170,000 tokens .*^Memory plan for GPU 2, GiB\n.*^  KV cache, 8 x 85,000 tokens /m, s.report)
+      assert_match(/^GPU 1 \(Card 1\): .* left\nGPU 2 \(Card 2\): .* left\z/, s.report)
+      assert_equal [[1, 4, 680_000], [2, 8, 680_000]], s.to_a.map { |plan| plan.values_at(:gpu, :slots, :context) }
+      assert_operator s.to_a[1][:total], :>, s.to_a[0][:total]
+    end
+    with_setup('--listen --gpu 1,2 --slots 4x170000,8x170000', gpu(1), gpu(2)) do |s|
+      assert_match(/\AThe settings need 28\.\d\d GiB on GPU 2/, s.refusal)
+      assert_match(/; 8x\d+ fits$/, s.refusal)
+    end
+  end
+
+  # What plans of the real layout come to (to 0.05 GiB), at once.
+  def quick_plans(&)
+    plan = lambda do |_, slots:, context:, **|
+      Plan.new(slots: slots, context: context, weights: (13.23*GIB).to_i, kv: context*11_521, state: (0.121*GIB*slots).to_i, scratch: 0, head: 0, drafter: 0, loop: 0)
+    end
+    Plan.stub(:for, plan, &)
+  end
+
+  def test_auto_fills_in_what_fits = quick_plans { check_auto }
+
+  def test_auto_plans_with_the_real_layout
+    with_setup('--listen --gpu 1 --slots auto --slot-context 170000', gpu(1)) do |s|
+      assert_equal 5, s.config.slots
+      assert_operator s.plan.total, :<=, 23.5*GIB
+    end
+  end
+
+  def check_auto
+    total = ->(line) { with_setup("--listen --gpu 1 --slots #{line}", gpu(1)) { |s| s.plan.total } }
+    context = with_setup('--listen --gpu 1,2 --slots 6 --slot-context auto', gpu(1), gpu(2, free: 23)) do |s|
+      assert_equal [6, 0], [s.config.slots, s.config.slot_context % 1000]
+      # Both cards get what the fuller one has room for.
+      assert_operator s.plan.total, :<=, 22.5*GIB
+      assert_match(/^auto leaves 512 MiB free/, s.report)
+      assert_equal 6*s.config.slot_context, s.config.server_arguments.last[:context_size]
+      s.config.to_h['slot-context']
+    end
+    assert_operator total["6x#{context+1000}"], :>, 22.5*GIB
+    slots = with_setup('--listen --gpu 1 --slots auto --slot-context 150000 --vram-reserve 100', gpu(1)) do |s|
+      refute_match(/auto leaves/, s.report)
+      assert_operator s.plan.total, :<=, 24*GIB-100*1024**2
+      s.config.slots
+    end
+    assert_includes 4..6, slots
+    assert_operator total["#{slots+1}x150000"], :>, 24*GIB-100*1024**2
+    # As long as the model takes, and no more slots than a step has rows.
+    model = MODEL.dup.tap { |m| m.metadata = MODEL.metadata.merge('qwen4exp.context_length'=>262_144) }
+    with_setup('--listen --gpu 1 --slot-context auto', gpu(1), model: model) { |s| assert_equal [1, 262_144], [s.config.slots, s.config.slot_context] }
+    with_setup('--listen --gpu 1 --slots auto --slot-context 8000', gpu(1)) { |s| assert_equal 8, s.config.slots }
+    # A smaller card gets less.
+    with_setup('--listen --gpu 1,2 --slots 2 --slot-context auto', gpu(1), gpu(2, free: 16, heap: 16)) do |s|
+      assert_operator s.config.slot_context[0], :>, s.config.slot_context[1]
+      assert_operator s.plans[1].total, :<=, 15.5*GIB
+    end
+  end
+
+  def test_auto_without_room_or_a_gpu
+    {'--listen --gpu 1 --slots 4 --slot-context auto' => [[], /auto needs a GPU to size against/],
+     '--listen --gpu 1 --slots auto --slot-context 100000' => [[gpu(1, free: 13)], /no slot of 100,000 tokens that fits for GPU 1 \(Card 1\): 12\.50 GiB are free/]}.each do |line, (gpus, message)|
+      assert_match(message, assert_raises(Options::Error) { with_setup(line, *gpus) { |_| flunk } }.message)
+    end
+  end
+
   # A GPU that others use for now is left out, as when its load fails.
   def test_one_busy_card_does_not_stop_the_others
     line = '--listen --gpu 1,2 --slots 4x170000'
