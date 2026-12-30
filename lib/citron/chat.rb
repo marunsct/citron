@@ -13,6 +13,8 @@ module Citron
     # template's delimiters (see Chat.tokens).
     OPEN = "\xFF".b.freeze
     CLOSE = "\xFE".b.freeze
+    # Stands for the tokens of an earlier reply (Server::ReplyMemory::Kept).
+    REPLY = "\xFD".b.freeze
     attr_reader :tools
 
     # The request's messages (to name the one a cache miss is about).
@@ -20,6 +22,10 @@ module Citron
 
     # The bytes of each image in the last prompt, in order of appearance.
     attr_reader :images
+
+    # The earlier replies in the last prompt that stand in it as tokens, for
+    # Chat.tokens.
+    attr_reader :kept
 
     # The function a request names in tool_choice, or nil.
     attr_reader :forced_function
@@ -77,7 +83,7 @@ module Citron
         header << "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
         header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
       end
-      @images = []
+      @images, @kept = [], []
       turns = @messages.each_with_index.map do |msg, index|
         raise RequestError, 'invalid chat message' unless msg.is_a?(Hash) && %w[system developer user assistant tool].include?(msg['role'])
         role = msg['role'] == 'developer' ? 'system' : msg['role']
@@ -95,7 +101,11 @@ module Citron
           checked(content)
           content = plain(role == 'assistant' ? content.strip : content)
         end
-        if role == 'assistant'
+        # A symbol, which no request can hold: the reply as it was generated.
+        if role == 'assistant' && (kept = msg[:kept])
+          @kept << kept
+          content = "<think>#{'</think>' if kept.answer}".b + REPLY
+        elsif role == 'assistant'
           content = "<think>#{plain(checked(msg['reasoning_content'] || '').strip)}</think>#{content}"
           calls = msg['tool_calls'] || []
           raise RequestError, 'tool_calls must be an array' unless calls.is_a?(Array)
@@ -114,8 +124,8 @@ module Citron
     # message text only user-defined tokens are matched, as llama.cpp does when
     # not parsing special tokens, so that a message can mention <|im_end|>
     # without ending itself. Without such mentions, the tokens are those of the
-    # unmarked prompt tokenized whole.
-    def self.tokens(vocab, specials, marked)
+    # unmarked prompt tokenized whole. kept: what each REPLY stands for.
+    def self.tokens(vocab, specials, marked, kept = [])
       text = +''.b
       spans = []
       position = 0
@@ -131,12 +141,18 @@ module Citron
         i = spans.bsearch_index { |_, finish| finish > from }
         i && spans[i][0] < to
       end
+      # Ranges of text, and between them tokens or replies.
       pieces = [[0, text.bytesize]]
+      kept.each do |reply|
+        from, to = pieces.pop
+        at = text.index(REPLY, from)
+        pieces.push([from, at], reply, [at + 1, to])
+      end
       specials.each do |id, special, user_defined|
         needle = special.b
         next if needle.empty? || !text.include?(needle)
         pieces = pieces.flat_map do |piece|
-          next [piece] if piece.is_a?(Integer)
+          next [piece] unless piece.is_a?(Array)
           from, to = piece
           out = []
           search = from
@@ -159,6 +175,7 @@ module Citron
       head, tail = ids.first(cut), ids.drop(cut + bare.size)
       head + pieces.flat_map do |piece|
         next [piece] if piece.is_a?(Integer)
+        next piece.ids unless piece.is_a?(Array)
         Vocab.tokens(vocab, text.byteslice(piece[0], piece[1] - piece[0]).force_encoding(Encoding::UTF_8), false, false)
       end + tail
     end
