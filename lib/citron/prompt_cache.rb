@@ -110,9 +110,8 @@ module Citron
     # one conversation (@loop_slot), so one request loops at a time.
     # loop_draft: whether looped requests speculate when there is a drafter.
     # protect: agents that share a key leave each other's parked history in
-    # the store. A request that does not go on with an entry, by the rule that
-    # keeps both when they are parked (SessionStore.continued?), copies the
-    # opening they share (#adopt) instead of taking the entry out.
+    # the store. A request that does not go on with an entry (#continues?)
+    # copies the opening they share (#adopt) instead of taking the entry out.
     # draft_copy: with a drafter, a request that decodes alone may also draft
     # from its own conversation (CopyDraft).
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
@@ -364,7 +363,7 @@ module Citron
       if key && !slot
         mine = free.select { |s| slot_key(s) == key && loops(s) == loops }.map { |s| [SessionStore.common_prefix(slot_tokens(s), ids), s] }
         common, slot = mine.max_by { |n, s| [n, -s] }
-        if slot && reuse && branch?(slot_tokens(slot), common)
+        if slot && reuse && branch?(slot_tokens(slot), common, @prompt_ends[slot])
           empty = free.find { |s| slot_tokens(s).empty? }
           if empty
             slot = empty
@@ -1069,15 +1068,20 @@ module Citron
     end
 
     # Whether a request that shares common tokens with history starts
-    # another branch: it would discard more than half of the history.
-    def branch?(history, common) = !history.empty? && common*2 < history.size
+    # another branch: it would discard more than half of the history, and not
+    # just its reply. prompt_end: tokens of its last prompt, nil if unknown.
+    def branch?(history, common, prompt_end = nil) = !history.empty? && common*2 < history.size && !whole_prompt?(common, prompt_end)
+
+    # A request's own last token is always read again, so a repeat of the
+    # prompt shares one less.
+    def whole_prompt?(common, prompt_end) = !!prompt_end && common >= prompt_end-1
 
     def select_session(key, ids, boundary, reuse, busy: false, header: nil, parts: nil)
       live = @target.tokens
       same = reuse && key == @key
       common, active = same ? match(live,@checkpoints,ids,boundary) : [0,0]
       # Another agent's branch of the same key: park it rather than overwrite it.
-      fork = same && key && branch?(live, common)
+      fork = same && key && branch?(live, common, @prompt_ends[@live])
       # The history this request continues (CacheMiss::History); only to
       # explain the outcome.
       history = CacheMiss::History.new(live, common, @checkpoints, @prompt_ends[@live]) if same && !live.empty? && (key || common.positive?)
@@ -1094,7 +1098,7 @@ module Citron
         best, position = @store.claim(key, floor, layout) do |entry|
           c, n = match(entry.tokens,entry.checkpoints,ids,boundary)
           shared[entry] = held.(entry, c)
-          n unless spare?(key, entry.tokens, c, n)
+          n unless spare?(key, entry, c, n, ids, parts)
         end
         position ||= active
         if !best && @store.disk
@@ -1105,7 +1109,7 @@ module Citron
               next if meta.tokens.size >= @capacity
               c, n = match(meta.tokens,meta.checkpoints,ids,boundary)
               shared[meta] = held.(meta, c)
-              n unless spare?(key, meta.tokens, c, n)
+              n unless spare?(key, meta, c, n, ids, parts)
             end
           end
           if found
@@ -1137,11 +1141,11 @@ module Citron
           # Not common, which says below whether the live one is continued.
           match = [SessionStore.common_prefix(entry.tokens, ids), boundary].min
           # The conversation this request goes on with was #claim's to take.
-          next if entry.key == key && SessionStore.continued?(entry.tokens.size, match)
+          next if entry.key == key && continues?(entry, match, ids, parts)
           opening = match if match > opening
           entry.checkpoints.keys.select { |n| n <= match }.max
         end
-        if !donor && siblings && (found = sibling_on_disk(key, ids, boundary, least, shared))
+        if !donor && siblings && (found = sibling_on_disk(key, ids, boundary, least, shared, parts))
           donor, from = found
           from_disk = true
         end
@@ -1191,24 +1195,35 @@ module Citron
       position
     end
 
-    # Whether a request that shares common tokens with a stored history,
-    # and could resume it at position, leaves it to its own conversation.
-    def spare?(key, history, common, position)
-      key.nil? ? position*4 < history.size : @protect && !SessionStore.continued?(history.size, common)
+    # Whether a request that shares common tokens with a stored history
+    # (held), and could resume it at position, leaves it to its own
+    # conversation.
+    def spare?(key, held, common, position, ids, parts)
+      key.nil? ? position*4 < held.tokens.size : @protect && !continues?(held, common, ids, parts)
+    end
+
+    # Whether the prompt ids, which shares common tokens with a stored history
+    # of its key (held), goes on with that conversation rather than being
+    # another agent's. By size alone (SessionStore.continued?) it does not when
+    # a long reply was sent back without its reasoning, or when the harness cut
+    # or summed up old turns; nobody else would ever come for such a history.
+    # So it does too if it holds all of the last prompt, or one of the replies.
+    def continues?(held, common, ids, parts)
+      SessionStore.continued?(held.tokens.size, common) || whole_prompt?(common, held.prompt_end) || !!parts&.reply_within?(ids, common)
     end
 
     # Another agent's history of key that the disk tier holds, opening the
     # same way past min. It moves to RAM, where this request copies the
     # opening and its own agent finds the rest. Returns it with the
     # checkpoint to start from, or nil.
-    def sibling_on_disk(key, ids, boundary, min, shared)
+    def sibling_on_disk(key, ids, boundary, min, shared, parts)
       return unless @store.disk && @session_limit > 1
       budget = @store.budget
       entry, position, meta = Profile.time('turn/disk claim') do
         @store.disk.claim(key, min, layout) do |found|
           next if found.bytes.to_i > budget
           common = [SessionStore.common_prefix(found.tokens, ids), boundary].min
-          next if SessionStore.continued?(found.tokens.size, common)
+          next if continues?(found, common, ids, parts)
           shared[found] = CacheMiss::History.new(found.tokens, common, found.checkpoints, found.prompt_end)
           found.checkpoints.keys.select { |n| n <= common }.max
         end
@@ -1216,8 +1231,10 @@ module Citron
       return unless entry
       shared[entry] = shared[meta]
       @store.make_room(key, @session_limit-2, entry.bytes, self, entry.tokens)
+      # A copy: once it is in the store another thread may thin it.
+      copy = entry.dup
       @store.add(entry)
-      [entry, position]
+      [copy, position]
     end
 
     # Why the prompt was or was not served whole (CacheStats::REASONS).

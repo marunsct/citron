@@ -121,6 +121,74 @@ class CacheSharingTest < Minitest::Test
     end
   end
 
+  # The reply that decoding leaves behind the prompt in the live slot.
+  def answer(gpu, ids, reply)
+    gpu.instance_variable_get(:@regions)[0].each { |rows| rows.replace(ids+reply) }
+  end
+
+  # An agent whose reasoning is long and not sent back: its next turn shares
+  # all of the last prompt and none of the reply. That history is its own, and
+  # no copy of it stays behind.
+  def test_a_long_reply_that_is_not_sent_back_leaves_no_stale_history
+    # Shares less than half of the history, or more.
+    [[6000, 9000], [40_000, 12_000]].each do |size, reply|
+      [nil, 2048].each do |grid|
+        [:parked, :slot, :disk].each do |held|
+          Dir.mktmpdir('citron-disk') do |dir|
+            fake_caches(slots: 2, stable: grid) do |(cache), (gpu), store|
+              ids = text(size)
+              4.times do
+                warm(cache, ids, 'agent')
+                answer(gpu, ids, text(reply))
+                crowd_out(cache) unless held == :slot
+                if held == :disk
+                  store.disk ||= Citron::DiskTier.new(dir, max_mib: 64, ttl_hours: 1, fingerprint: 'm')
+                  mine = store.entries.find { |entry| entry.key == 'agent' }
+                  store.disk.save(mine)
+                  store.entries.delete(mine)
+                end
+                ids += text(1500)
+                before = gpu.prefilled
+                o = warm(cache, ids, 'agent')
+                assert_equal({parked: 'parked', slot: 'live', disk: 'disk'}[held], o.path)
+                # What is new, and what no checkpoint covers.
+                assert_operator gpu.prefilled-before, :<=, 1500+(grid || 0)
+              end
+              histories = store.entries.count { |entry| entry.key == 'agent' }+cache.residents.count { |r| r.key == 'agent' }
+              assert_equal [1, 0], [histories, store.disk ? store.disk.size : 0]
+              assert_equal 0, store.stats.to_h[:branches]
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # A harness that cuts the end off a conversation, or sums up its old turns,
+  # goes on with it: what it shares holds replies, which no other agent's does.
+  def test_a_shortened_conversation_leaves_no_stale_history
+    mark = -9
+    turn = -> { [mark, *text(4000)] }
+    parts = ->(turns) { Citron::CacheMiss::Parts.new(mark, Array.new(turns) { |i| {'role'=>i.even? ? 'user' : 'assistant'} }) { '' } }
+    [[12, 4], [4, 10]].each do |keep, more|
+      fake_caches(slots: 1, sessions: 8) do |(cache), _, store|
+        # Message 0 is the template's.
+        turns = Array.new(16) { turn.call }
+        4.times do |i|
+          warm(cache, turns.flatten, 'agent', parts: parts.(turns.size-1))
+          warm(cache, text(3000), "other#{i}")
+          turns = turns.first(keep)+Array.new(more) { turn.call }
+          assert_equal 'parked', warm(cache, turns.flatten, 'agent', parts: parts.(turns.size-1)).path
+        end
+        assert_empty(store.entries.select { |entry| entry.key == 'agent' })
+        # Another agent with the same instructions shares no reply.
+        warm(cache, text(3000), 'last')
+        warm(cache, turns.first(2).flatten+turn.call, 'agent', parts: parts.(2))
+        assert_equal([turns.sum(&:size)-1], store.entries.select { |entry| entry.key == 'agent' }.map { |entry| entry.tokens.size })
+      end
+    end
+  end
+
   # Five agents of one key that share an opening: the store keeps four
   # histories, and each agent that still has one gets it back whole.
   def test_five_agents_of_one_key

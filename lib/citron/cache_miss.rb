@@ -83,6 +83,13 @@ module Citron
         !a.nil? && a.size == EDIT && a == b
       end
 
+      # Whether the first n tokens of ids hold a whole reply of the model's.
+      # Agents that share instructions part before one; what comes after it
+      # belongs to one conversation.
+      def reply_within?(ids, n)
+        @messages.first([ids.first(n).count(@marker)-2, 0].max).any? { |message| message['role'] == 'assistant' }
+      end
+
       # Where the prompt's last turn, the one the model is to write, begins.
       def reply_at(ids) = ids.rindex(@marker)
 
