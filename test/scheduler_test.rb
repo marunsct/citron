@@ -214,4 +214,81 @@ class SchedulerTest < Minitest::Test
     assert_raises(Citron::Scheduler::Unavailable) { t.join }
     assert_nil s.position(ticket)
   end
+
+  def test_a_group_comes_back_into_service
+    s = Citron::Scheduler.new(slots: [1, 1], depth: 2, poll: 5)
+    s.disable(0)
+    gate, picked = Queue.new, Queue.new
+    first, second = s.enqueue, s.enqueue
+    a = Thread.new { first.run { |g| picked << g; gate.pop } }
+    assert_equal 1, picked.pop
+    b = Thread.new { second.run { |g| picked << g } }
+    wait_until { s.queued == 1 }
+    s.enable(0) # Wakes the waiting request at once, well before the 5 s poll.
+    assert_equal 0, picked.pop
+    gate << :go
+    [a, b].each(&:join)
+    assert_equal 0, s.active
+  end
+
+  # A request that lost its GPU goes ahead of those that never ran, however
+  # long the line, and behind others that lost theirs before it.
+  def test_a_request_that_runs_again_goes_to_the_front
+    s = Citron::Scheduler.new(slots: [1], depth: 2, poll: 0.01, claim_timeout: 0.05)
+    gate, order = Queue.new, Queue.new
+    lost = Array.new(2) { s.enqueue.tap { |t| t.run {} } }
+    holder = s.enqueue
+    holding = Thread.new { holder.run { gate.pop } }
+    wait_until { s.active == 1 }
+    fresh = Array.new(2) { s.enqueue }
+    waiting = fresh.each_with_index.map { |t, i| Thread.new { t.run { order << [:new, i] } } }
+    assert_raises(Citron::Scheduler::Full) { s.enqueue }
+    sleep 0.06 # Older than a ticket that is never claimed may get.
+    again = lost.map { |t| s.requeue(t) }
+    assert_equal [0, 1, 2, 3], [*again, *fresh].map { |t| s.position(t) }
+    assert_equal 4, s.queued
+    waiting += again.each_with_index.map { |t, i| Thread.new { t.run { order << [:again, i] } } }
+    gate << :go
+    [holding, *waiting].each(&:join)
+    assert_equal [[:again, 0], [:again, 1], [:new, 0], [:new, 1]], Array.new(4) { order.pop }
+    # The wait counts from the first time in line.
+    assert_operator again.first.wait_ms, :>=, 60
+    s.disable(0)
+    assert_raises(Citron::Scheduler::Unavailable) { s.requeue(lost.first) }
+    s.close
+    assert_raises(Citron::Scheduler::Closed) { s.requeue(lost.first) }
+  end
+
+  # The slot of a GPU that still loads is free, but a request waits for it.
+  def test_requests_that_turned_the_free_slots_down_count_as_queued
+    s = Citron::Scheduler.new(slots: [2, 2], depth: 8, poll: 0.01)
+    assert_equal 0, s.tap(&:enqueue).queued # It can start at once.
+    s = Citron::Scheduler.new(slots: [2, 2], depth: 8, poll: 0.01)
+    ready = false
+    threads = Array.new(3) { s.enqueue }.map { |t| Thread.new { t.run(choose: ->(free) { free.first.first if ready }) {} } }
+    wait_until { s.queued == 3 }
+    ready = true
+    threads.each(&:join)
+    # A request for a looped place waits alone: those behind it may start.
+    looped = s.enqueue(passable: true)
+    waiting = Thread.new { looped.run(choose: ->(free) { free.first.first unless ready }) {} }
+    wait_until { s.queued == 1 }
+    s.enqueue
+    assert_equal 1, s.queued
+    ready = false
+    waiting.join
+  end
+
+  def test_estimates_the_wait_from_how_long_slots_are_held
+    s = Citron::Scheduler.new(slots: [1, 1], depth: 8)
+    assert_nil s.estimate
+    s.enqueue.run { sleep 0.1 }
+    3.times { s.enqueue }
+    assert_in_delta 0.15, s.estimate, 0.05
+    s.disable(0)
+    assert_in_delta 0.3, s.estimate, 0.1
+    assert_in_delta 0.1, s.estimate(1), 0.05
+    s.disable(1)
+    assert_nil s.estimate
+  end
 end

@@ -32,6 +32,7 @@ module Citron
       @lock = Mutex.new
       @changed = ConditionVariable.new
       @closed = false
+      @hold_ms = nil
     end
 
     # Refuse new requests and send the waiting ones away with Closed;
@@ -52,15 +53,20 @@ module Citron
     def groups = @groups.dup
 
     class Ticket
-      attr_reader :enqueued_at
+      attr_reader :enqueued_at, :again
       # passable: later requests may start while this one, though first in
       # line, can use none of the free slots (it needs one on a given GPU).
-      attr_accessor :wait_ms, :claimed, :passable, :declined
+      # held: it has turned down a free slot, so it waits although one is free.
+      attr_accessor :wait_ms, :claimed, :passable, :declined, :held
 
-      def initialize(scheduler, passable = false)
+      # again: the ticket of an earlier run that this one repeats.
+      def initialize(scheduler, passable = false, again = nil)
         @scheduler = scheduler
         @passable = passable
-        @enqueued_at = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
+        @again = !again.nil?
+        # Its caller is already here to wait, and has waited since then.
+        @claimed = @again
+        @enqueued_at = again&.enqueued_at || Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
         @wait_ms = 0.0
       end
 
@@ -89,16 +95,64 @@ module Citron
       end
     end
 
+    # A place at the front of the line for a request that was accepted and
+    # ran, and has to run again: ahead of every request that has not started,
+    # behind others that run again, and whatever the depth. ticket: the one it
+    # ran with; its wait goes on, so wait_ms covers the lost run too.
+    def requeue(ticket)
+      @lock.synchronize do
+        raise Closed, 'the server is shutting down' if @closed
+        raise Unavailable, 'no GPU is available' if @disabled.all?
+        # Passable: it may wait for one GPU while another has a slot free.
+        front = Ticket.new(self, true, ticket)
+        @waiting.insert(@waiting.index { |other| !other.again } || @waiting.size, front)
+        # Those behind it see their new place.
+        @changed.broadcast
+        front
+      end
+    end
+
     def busy? = @lock.synchronize { @free.sum < @slots }
     # Slots in use, in all groups or in one.
     def active(group = nil) = @lock.synchronize { group ? @groups[group] - @free[group] : @slots - @free.sum }
-    def queued = @lock.synchronize { [@waiting.size - free_slots, 0].max }
+
+    # Requests that wait: those in line, less the ones that can start now. One
+    # that turned down the free slots waits (for a GPU that still loads, or a
+    # looped place), and so do those that may not pass it.
+    def queued
+      @lock.synchronize do
+        free, blocked = free_slots, false
+        @waiting.count do |ticket|
+          blocked ||= ticket.held && !ticket.passable
+          blocked || ticket.held || (free -= 1).negative?
+        end
+      end
+    end
+
+    # Seconds until a slot is free for one more request, roughly: the line
+    # ahead of it at the pace that slots were freed lately. nil before any
+    # request has finished.
+    def estimate(ahead = nil)
+      @lock.synchronize do
+        slots = @groups.each_index.sum { |g| @disabled[g] ? 0 : @groups[g] }
+        (ahead || @waiting.size) * @hold_ms / 1000 / slots if @hold_ms && slots.positive?
+      end
+    end
 
     # Take a group out of service, such as a replica that failed to load.
+    # Requests there keep their slots until they end.
     def disable(group)
       @lock.synchronize do
         @disabled[group] = true
         @changed.broadcast
+      end
+    end
+
+    # Put a group back in service.
+    def enable(group)
+      @lock.synchronize do
+        @disabled[group] = false
+        reconsider
       end
     end
 
@@ -116,10 +170,13 @@ module Citron
 
     def run(ticket, cancelled, on_position, choose = nil)
       group = acquire(ticket, cancelled, on_position, choose)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
       begin
         yield group
       ensure
+        held = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
         @lock.synchronize do
+          @hold_ms = @hold_ms ? 0.9*@hold_ms + 0.1*held : held
           @free[group] += 1
           reconsider
         end
@@ -168,9 +225,12 @@ module Citron
             @changed.broadcast
             return group
           end
-          if ticket.passable && !ticket.declined && turn?(ahead) && free_slots.positive?
-            ticket.declined = true
-            @changed.broadcast
+          if turn?(ahead) && free_slots.positive?
+            ticket.held = true
+            if ticket.passable && !ticket.declined
+              ticket.declined = true
+              @changed.broadcast
+            end
           end
         end
         # Callbacks run outside the lock: they may write to a slow socket.
