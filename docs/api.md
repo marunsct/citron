@@ -1,6 +1,6 @@
 # The HTTP API
 
-The [README](../README.md) describes the endpoints and Citron's own request fields. This page says what can go wrong with a request and what a client should do.
+The [README](../README.md) describes the endpoints and Citron's own request fields. This page says what can go wrong with a request, what a client should do about it, and how a client works with the [prompt cache](#prompt-cache).
 
 ## Errors
 
@@ -50,7 +50,7 @@ A client may send an `X-Request-Id` of its own, up to 128 printable ASCII charac
 | `shutdown` | The server stopped first |
 | `refused` | It never ran: `refusal` is the error's code and `http` its status |
 
-`requeued` says that the request lost its GPU before any output and ran again: `gpu_failure` for its own GPU's failure, `gpu_reset` for another request's. Its `queue_ms` covers the lost run.
+`requeued` says that the request lost its GPU before any output and ran again: `gpu_failure` for its own GPU's failure, `gpu_reset` for another request's. Its `queue_ms` covers the lost run; every other number is that of the run that answered.
 
 ## Health
 
@@ -63,3 +63,67 @@ A client may send an `X-Request-Id` of its own, up to 128 printable ASCII charac
 | `degraded` | 200 | At least one GPU serves and at least one is out of service |
 | `failed` | 503 | No GPU is in service |
 | `stopping` | 503 | The server is shutting down |
+
+## Prompt cache
+
+Citron keeps each conversation's cache under its `prompt_cache_key` (or the `x-conversation-id` header). The two calls here let a harness tell it what it knows. Both are citron's own: look for `cache_release` and `cache_pin` in `citron.features` of `GET /props` before using them. Nothing changes for a client that uses neither.
+
+### Release a finished conversation
+
+```sh
+curl http://127.0.0.1:8080/v1/cache/release -H 'Content-Type: application/json' -d '{"prompt_cache_key": "run-17/review"}'
+```
+
+```json
+{"released": 1, "bytes": 1043333120}
+```
+
+The key's parked histories are dropped, those of `loop_passes: 3` and those on disk included. `released` counts them and `bytes` is the host memory they held. A conversation of the key that is still in a GPU slot is the first to make way for a new one, and is not parked.
+
+Send it when a stage or an agent is done. All agents that share the key are released together. The next request of the key takes the release back; it prefills whatever is gone, so a wrong call costs one cache miss.
+
+### Pin an opening before a fan-out
+
+Agents that start at the same time with the same opening each prefill it. To prefill it once, send the messages they share first:
+
+```json
+{"messages": [...], "tools": [...], "n_predict": 0, "citron": {"cache_pin": true}}
+```
+
+`max_tokens: 0` works too, only together with `cache_pin`. The server reads the prompt up to the reply's turn, pins it, and answers without generating. Then start the agents: with any key, on any GPU, each begins at the pin.
+
+* `timings.cache_pinned_tokens` says how many tokens the pin holds. 0 means there is none: the server has no room for pins (`--pin-prefixes`, 0 by default), the opening is shorter than 1024 tokens or holds an image, or its pin would take more than a quarter of the cache.
+* Under `--stable-prefill` the pin ends at the last grid point, and each agent prefills the rest.
+* An agent starts from the pin only if its prompt begins with all of it. Share whole messages, with the same tools and reasoning effort; text added to the end of a shared message does not match.
+* A pin is dropped when others are used more recently, beyond `--pin-prefixes`.
+
+### Why a prompt missed the cache
+
+`timings` and the request log say how the cache served each request:
+
+| Field | Meaning |
+| --- | --- |
+| `cache_path` | Where the cached tokens came from: `live`, `parked`, `pin`, `shared`, `disk` or `none` |
+| `cache_reason` | Whether the prompt matched the history held for it: `hit`, `diverged`, `tools_or_effort_changed`, `key_busy`, `evicted`, `key_not_found`, `no_key` or `cache_prompt_false` |
+| `cache_diverged_at`, `cache_restored_at` | The first token that differs from that history, and the checkpoint the request resumed from |
+| `cache_cause` | What changed (below) |
+| `cache_part` | The message it changed in: `index` of `of` messages, `role`, and `tool` for a tool's result or an assistant's calls. Message 0 is the template's own, with the role `header` (the reasoning effort) or `tools` (the tool list); `reply` is the turn the model is to write |
+| `cache_lost_tokens` | Tokens prefilled that the cache would have served had nothing changed |
+| `cache_pinned_tokens` | With `cache_pin`: the tokens pinned |
+
+| `cache_cause` | Meaning | What helps |
+| --- | --- | --- |
+| `none` | Nothing changed | |
+| `reply_resent_differently` | The prompt departs inside the last reply | Send replies and tool calls back as they came, reasoning included or left out the same way each time |
+| `earlier_text_changed` | A message of the previous prompt changed | Append; keep times, counters and reminders out of old messages |
+| `system_changed` | The system message did | The same |
+| `tools_changed` | The tool list did | Keep its order and content; use `tool_choice` to restrict it |
+| `effort_changed` | The reasoning effort did | Keep it for a key |
+| `new_branch` | Another conversation under the same key, or one rewritten from early on | A key for each agent |
+| `new_key` | Nothing was held under this key | Pin what new conversations share |
+| `evicted` | The history was dropped for room | A larger cache, or release what is finished |
+| `key_busy` | Another request was using the key | A key for each agent |
+
+The request log also has `history_tokens` (how long the history was), `discarded_tokens` (how much of it lies past the divergence), `openings` (hashes of the first 2K, 4K, 8K and 16K tokens) and `tokenize_ms`.
+
+`GET /stats/misses/text` returns the last 50 misses, newest first, with 24 tokens of text `before` the divergence and the `old` and `new` text after it. It needs `--cache-explain-text`, and since it quotes prompts it answers only on the server's machine and not through a proxy (403 otherwise).

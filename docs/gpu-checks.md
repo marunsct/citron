@@ -53,6 +53,15 @@ Pass: it exits 0; plain requests match a plain server and looped ones a looped s
 diagnostics/check-loop-on-request --gpu $GPU $ADAPTER $MODEL
 ```
 
+## Agents that share a cache key or a pinned opening
+
+Minutes: 10
+Pass: it exits 0; every line says SAME, and the protected stage returns with fewer than 2400 tokens to prefill, the other one with more than 20000.
+
+```sh
+diagnostics/check-shared-cache --gpu $GPU --draft $DRAFT $MODEL
+```
+
 ## The cost of a decode step at 4 to 8 rows
 
 Minutes: 20

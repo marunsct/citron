@@ -1,0 +1,75 @@
+#!/usr/bin/env ruby
+# Do agents that share a cache key, or a pinned opening, get the logits that a
+# cold prefill gives, and how much is prefilled for that? A stage's
+# conversation is parked, a subagent with the same opening runs under the same
+# key, and the stage returns: with sibling protection and without it. Then an
+# opening is pinned as citron.cache_pin does and an agent starts from it.
+# Compares the 64 top logits bit for bit, on a --stable-prefill grid.
+#
+#   diagnostics/check-shared-cache [--gpu N] [--draft D] [--grid 2048] MODEL.gguf
+require 'optparse'
+require_relative '../lib/citron/prompt_cache'
+
+gpu, draft, grid = 1, nil, 2048
+OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf"
+  opts.on('--gpu N', Integer) { |v| gpu = v }
+  opts.on('--draft FILE') { |v| draft = v }
+  opts.on('--grid N', Integer) { |v| grid = v }
+end.parse!
+path = ARGV.shift or abort 'model required'
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+source = Citron::Vocab.tokens(vocab, Dir[File.expand_path('../lib/citron/*.rb', __dir__)].sort.map { |f| File.read(f) }.join)
+abort "need 60000 tokens of text, have #{source.size}" if source.size < 60_000
+sampling = Citron::Sampling.new(temperature: 0)
+$stdout.sync = true
+
+opening = source[0, 20_000]
+stage = opening + source[20_000, 20_000]
+subagent = opening + source[41_000, 3000]
+agent = opening + source[45_000, 3000]
+others = [source[50_000, 5000], source[55_000, 5000]]
+
+failed = false
+[true, false].each do |protect|
+  cache = Citron::PromptCache.new(model, vocab, 45_056, draft: draft, gpu_index: gpu, sessions: 16, ram_mib: 16_384, slots: 2, pins: 8,
+                                  stable: grid, protect: protect)
+  # Prefill, then the likeliest next tokens as (id, logit) pairs.
+  prefill = lambda do |ids, key, reuse = true, **options|
+    cache.generate(ids, 0, sampling: sampling, seed: 1, reuse: reuse, key: key, **options)
+    target = cache.instance_variable_get(:@target)
+    row = target.step(ids.last)
+    cache.instance_variable_get(:@drafter)&.inject(ids.size-1, 1)
+    [row.unpack('L<e'*(row.bytesize/8)), ids.size-1-cache.cached_tokens, cache.outcome.path]
+  end
+  # Two other conversations take both slots.
+  crowd = -> { others.each_with_index { |ids, i| prefill.(ids, "other#{i}") } }
+  report = lambda do |name, (warm, fresh, from), prompt|
+    cold, = prefill.(prompt, 'cold', false)
+    same = warm == cold
+    failed ||= !same
+    puts format('%-14s %-26s from %-6s prefilled %6d of %6d  %s', protect ? 'protected' : 'not protected', name, from, fresh, prompt.size,
+                same ? 'SAME' : 'DIFFERENT')
+    fresh
+  end
+
+  prefill.(stage, 'stage')
+  crowd.call
+  report.('a subagent starts', prefill.(subagent, 'stage'), subagent)
+  crowd.call
+  turn = stage + source[40_000, 300]
+  fresh = report.('the stage returns', prefill.(turn, 'stage'), turn)
+  if protect && fresh > grid + 300
+    puts "FAILED: the stage's own history was #{stage.size} tokens"
+    failed = true
+  end
+  cache.generate(opening + [source[0]], 0, sampling: sampling, seed: 1, reuse: true, key: 'warm', pin: opening.size)
+  pinned = cache.outcome.pinned
+  puts "pinned #{pinned} tokens"
+  failed ||= !pinned.positive?
+  crowd.call
+  report.('an agent starts', prefill.(agent, 'agent'), agent)
+  cache.close
+end
+exit(failed ? 1 : 0)
