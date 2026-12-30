@@ -108,7 +108,11 @@ class FailingCacheTest < Minitest::Test
           sleep rng.rand*0.05
           gone.close
         end
-        reply = reply(rig.post('/v1/chat/completions', body), body[:stream]) or next
+        response = rig.post('/v1/chat/completions', body)
+        reply = reply(response, body[:stream]) or next
+        # With the larger slots out of service, a smaller one ends it early.
+        record = rig.app.request_log.records(type: 'request').find { |r| r['id'] == response['x-request-id'] }
+        next if record['finish_reason'] == 'length' && record['generated_tokens'] < 60
         first = @lock.synchronize { @replies[talk.inspect] ||= reply }
         assert_equal first, reply
         talk += [{role: 'assistant', content: reply}, {role: 'user', content: "next #{rng.rand(1000)}"}] unless rng.rand < 0.25
