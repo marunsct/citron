@@ -688,4 +688,91 @@ class SlotsTest < Minitest::Test
   ensure
     scheduler&.close
   end
+
+  # A step that raises has gone past its own handling: nothing on this thread
+  # can be trusted any more, but nobody may wait for it for ever.
+  def test_a_gpu_thread_that_fails_answers_every_request
+    scheduler = Citron::SlotScheduler.new(2)
+    died = Queue.new
+    scheduler.on_death = ->(error) { died << error }
+    step = Object.new
+    def step.call = raise(NoMemoryError, 'device lost twice')
+    ready = Queue.new
+    works = [->(pause, _) { pause.call; ready << 1; sleep 0.02; pause.call(step) },
+             ->(pause, _) { ready << 1; loop { pause.call; sleep 0.001 } },
+             ->(_, _) { flunk 'must not run' }]
+    results = nil
+    _, log = capture_io do
+      threads = works.map do |work|
+        Thread.new do
+          scheduler.run(:same, work)
+        rescue StandardError => e
+          e
+        end
+      end
+      2.times { ready.pop }
+      results = threads.map { |t| t.join(5)&.value }
+      assert_raises(Citron::EngineError) { scheduler.run(:same, ->(_, _) { :ok }) }
+    end
+    assert_equal [Citron::EngineError]*3, results.map(&:class)
+    assert_match(/device lost twice/, results.first.message)
+    assert_match(/GPU thread citron-gpu stopped.*device lost twice/m, log)
+    assert_equal 'device lost twice', died.pop.message
+    assert_empty died
+    assert scheduler.dead?
+    assert_equal [0, 0, 0], [scheduler.processing, scheduler.queued, scheduler.cancel_all]
+  ensure
+    scheduler&.close
+  end
+
+  # A client that leaves as the thread fails must not wait either.
+  def test_a_client_that_leaves_a_failed_gpu_thread_gets_its_own_error
+    scheduler = Citron::SlotScheduler.new(1)
+    step = Object.new
+    def step.call = (sleep 0.05; raise 'boom')
+    capture_io do
+      assert_raises(IOError) do
+        scheduler.run(:same, ->(pause, out) { out.call(1); pause.call(step) }) { |_| raise IOError, 'client left' }
+      end
+    end
+  ensure
+    scheduler&.close
+  end
+
+  # Moving a conversation out does not wait for one of the running requests
+  # to end, whether they take turns or share steps.
+  def test_maintenance_runs_at_the_next_turn_beside_full_slots
+    [false, true].each do |shared|
+      scheduler = Citron::SlotScheduler.new(2, quantum: 1000)
+      step = Object.new
+      def step.call = sleep(0.003)
+      stop, turns = false, 0
+      threads = Array.new(2) do
+        Thread.new { scheduler.run(:same, ->(pause, _) { (turns += 1; sleep 0.003; pause.call(*(shared ? [step] : []))) until stop }) }
+      end
+      sleep 0.001 until turns > 10
+      before = turns
+      assert_equal :moved, scheduler.run(:same, ->(_, _) { :moved }, slotless: true)
+      assert_operator turns-before, :<=, 6
+      # It took no slot: a third request still waits.
+      waiting = Thread.new { scheduler.run(:same, ->(_, _) { stop }) }
+      # Seen between turns, when both hold their slots.
+      states = Array.new(50) { sleep 0.001; [scheduler.processing, scheduler.queued] }
+      assert_includes states, (shared ? [0, 1] : [1, 1])
+      assert_equal [1], states.map(&:last).uniq
+      stop = true
+      assert_equal true, waiting.value
+      threads.each(&:join)
+    ensure
+      stop = true
+      scheduler&.close
+    end
+  end
+
+  # Such as a GPU that is loaded again while the server closes.
+  def test_a_closed_scheduler_refuses_work_at_once
+    scheduler = Citron::SlotScheduler.new(1)
+    scheduler.close
+    assert_raises(IOError) { scheduler.run(:same, ->(_, _) { :ok }) }
+  end
 end
