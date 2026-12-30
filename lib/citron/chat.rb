@@ -180,6 +180,18 @@ module Citron
       end + tail
     end
 
+    # The JSON types that a parameter's schema names, in type or in the
+    # branches of anyOf or oneOf. A branch that names none (a $ref, an enum)
+    # may be a string as well as anything else. Empty where nothing is said.
+    def self.types(schema)
+      return [] unless schema.is_a?(Hash)
+      return Array(schema['type']) if schema['type'] || !union?(schema)
+      union(schema).flat_map { |branch| types(branch).then { |named| named.empty? ? ['string'] : named } }.uniq
+    end
+
+    def self.union(schema) = schema['anyOf'] || schema['oneOf']
+    def self.union?(schema) = schema.is_a?(Hash) && !schema['type'] && union(schema).is_a?(Array) && !union(schema).empty?
+
     # How a call is read when it is not as the template has it:
     #   off      not at all; it stays text
     #   safe     a reply that ends after </function> without </tool_call> made
@@ -265,17 +277,8 @@ module Citron
       nil
     end
 
-    # The JSON types that a parameter's schema names, in type or in the
-    # branches of anyOf or oneOf. A branch that names none (a $ref, an enum)
-    # may be a string as well as anything else. Empty where nothing is said.
-    def types(schema)
-      return [] unless schema.is_a?(Hash)
-      return Array(schema['type']) if schema['type'] || !union?(schema)
-      union(schema).flat_map { |branch| types(branch).then { |named| named.empty? ? ['string'] : named } }.uniq
-    end
-
-    def union(schema) = schema['anyOf'] || schema['oneOf']
-    def union?(schema) = schema.is_a?(Hash) && !schema['type'] && union(schema).is_a?(Array) && !union(schema).empty?
+    def types(schema) = Chat.types(schema)
+    def union?(schema) = Chat.union?(schema)
 
     # val as the JSON value it spells, or val itself when it spells none or
     # one that cannot be written back (1e999 reads as Infinity).

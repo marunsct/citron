@@ -1,3 +1,4 @@
+require_relative '../chat'
 require_relative 'schema'
 
 module Citron
@@ -144,7 +145,8 @@ module Citron
       def self.loose(schema)
         properties = schema['properties'].is_a?(Hash) ? schema['properties'] : {}
         properties = properties.to_h do |name, property|
-          types = property.is_a?(Hash) ? Array(property['type']) & Json::TYPES.keys : []
+          # The types that Chat#fits? checks the reply by.
+          types = Chat.types(property) & Json::TYPES.keys
           [name, types.empty? ? {} : {'type' => types}]
         end
         required = Array(schema['required']).grep(String) & properties.keys
