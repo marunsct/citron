@@ -48,6 +48,7 @@ module Citron
       warn "citron: #{Build.describe}"
       warn banner if banner
       app = new(path, request_log: log, **options)
+      warn "citron: anyone who can reach #{host} may use this server; --api-key-file FILE asks them for a key" unless Auth.loopback?(host) || app.key?
       server = app.http(host, port, ui)
       yield server, app if block_given?
       url = "http://#{host.include?(':') ? "[#{host}]" : host}:#{server.config[:Port]}"
@@ -95,7 +96,7 @@ module Citron
       # service, and seconds between attempts to load it again (0: never, for
       # either). retry_check: called with the replica before an attempt; false
       # skips it. By default: whether plan fits the GPU (Service#room?).
-      # model_alias:
+      # api_key, api_key_file, check_host, allow_host: see Auth. model_alias:
       # other names that requests may give the model. sse_keepalive: seconds a
       # stream may be silent (0: for ever), by default what each API needs.
       # retry_after: the Retry-After of a refused request, in seconds or :auto.
@@ -115,7 +116,7 @@ module Citron
                      draft_copy: false, thinking_guard: false, reasoning_budget: nil, answer_reserve: DEFAULT_ANSWER_RESERVE,
                      thinking_loop_detect: 'log', tool_call_recovery: 'safe', guided_output: false, guided_fallback: 'fail',
                      config: nil, plan: nil, engine: nil,
-                     model_alias: nil, sse_keepalive: nil,
+                     api_key: nil, api_key_file: nil, check_host: false, allow_host: nil, model_alias: nil, sse_keepalive: nil,
                      gpu_fail_after: Replica::FAIL_AFTER, gpu_retry: GPU_RETRY_SECONDS, retry_check: nil, retry_after: nil,
                      loop_queue: 0, loop_quantum: nil, admin_token: nil, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
@@ -127,7 +128,8 @@ module Citron
         @service_lock, @load_lock, @service_changed = Mutex.new, Mutex.new, ConditionVariable.new
         @cache_disk_save, @shutdown_grace = cache_disk_save, shutdown_grace
         @stable_header = stable_header
-        @model_alias, @sse_keepalive = model_alias, sse_keepalive
+        @api_key = Auth.key(api_key, api_key_file)
+        @check_host, @allow_host, @model_alias, @sse_keepalive = check_host, allow_host, model_alias, sse_keepalive
         @replies = ReplyMemory.new
         @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
         @sampling_options = sampling_options
@@ -300,6 +302,8 @@ module Citron
       end
 
       def closing? = !!@closing
+      # Whether requests need a key.
+      def key? = !!@api_key
 
       # Write the resident conversations, then the parked ones and pins, to
       # the disk tier before the replicas close (--cache-disk).

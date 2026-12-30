@@ -28,9 +28,11 @@ module Citron
     module Http
       # ui: the directory of the chat UI, or nil to serve without one.
       def http(host, port, ui)
-        server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
+        server = Listener.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
           DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
             'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
+        @host_names = own_names(host)
+        server.admit = ->(req, res) { admit(req, res) }
         %w[/v1 /props /slots /health /tools /metrics /stats /dashboard /admin /tokenize /detokenize /apply-template /api/hello].each do |prefix|
           server.mount_proc(prefix) { |req,res| handle(req,res) }
         end
@@ -71,7 +73,7 @@ module Citron
                    return export_requests(req, res)
                  when '/stats/misses/text' then return miss_texts(req, res)
                  when '/slots' then slots
-                 when %r{\A/admin/} then return admin(req, res)
+                 when Admin.method(:path?) then return admin(req, res)
                  when '/v1/cache/release' then return release_cache(req, res)
                  when '/v1/models' then {object: 'list', data: [@name, *@model_alias].map { |id| model.merge(id: id) }}
                  when '/api/hello' then {}
