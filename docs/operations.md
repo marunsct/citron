@@ -54,7 +54,7 @@ First find out what it waits for: `queue_ms` in its `timings` is the wait for a 
 
 1. Send the chat's requests with [high priority](api.md#priority). A chat goes first when a slot comes free, which costs nobody anything.
 2. If the agents themselves wait longer than 30 seconds, most of them count as urgent too by then, and the chat gains little in its worst cases. Raise `--queue-age-limit`, such as to 120.
-3. If it should not wait at all, keep a slot for it: `--reserve-slots 1`. Only requests of high priority may have that slot, so it does nothing for a client that does not send one, and the agents have one less. It counts over all GPUs together, so the chat may start on another GPU than its last message; its conversation then moves there. Where GPUs have slots of different sizes, a long chat may still wait for a large one.
+3. If it should not wait at all, keep a slot for it: `--reserve-slots 1`. Only requests of high priority may have that slot, so it does nothing for a client that does not send one, and the agents have one less. The first chat then starts at once. While it runs, the agents may take all the other slots, so a second chat at the same time waits as before; `--reserve-slots 2` is for two. It counts over all GPUs together, so the chat may start on another GPU than its last message; its conversation then moves there. Where GPUs have slots of different sizes, a long chat may still wait for a large one.
 
 A simulation of 12 agent runs on two GPUs with 4 slots each, and a chat message a minute (two runs of two hours; no GPU was involved):
 

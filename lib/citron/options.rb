@@ -260,7 +260,7 @@ module Citron
              more: "The requests of their subagents then have low priority, and OpenAI's service_tier counts: priority as high, flex as low. Without it only citron.priority and X-Citron-Priority count, which nobody sends unasked. An agent that waits for its subagents gets slower by it while every slot is taken. See docs/clients.md."
       option 'reserve-slots', Integer, arg: 'N', to: :server, default: 0, check: NONNEGATIVE,
              help: 'Slots that only requests of high priority take',
-             more: 'Of all GPUs together. The others run in the rest, so a chat that sends high priority starts at once beside any number of agents. The slot is idle otherwise: one of eight costs the agents about 6% of their requests per hour (simulated). See docs/operations.md.'
+             more: 'Of all GPUs together. The others run in the rest, so the first chat that sends high priority starts at once beside any number of agents. While that one runs, the others may have all the other slots, and a second chat waits. The slot is idle otherwise: one of eight costs the agents about 6% of their requests per hour (simulated). See docs/operations.md.'
       option 'prefill-turn', Integer, arg: 'TOKENS', to: :server, shown: '8192', check: POSITIVE,
              help: 'Prompt tokens to read before others get a turn',
              more: 'A multiple of the width in which the model reads prompts (4096 for the IQ3_XXS model in slots of 32,768 tokens or more). 4096 shortens the longest waits inside other replies by about a third, with as many requests an hour (simulated). No effect with --stable-prefill, which pauses at every grid point.'
