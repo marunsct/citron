@@ -38,12 +38,15 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 | `--[no-]vram-check` | Refuse to start if the memory plan does not fit. Checked before the model loads. With --no-vram-check the server starts, and a GPU whose memory runs out fails to load. | on |
 | `--[no-]batch-decode` | Decode requests in different slots in one GPU step. | on |
 | `--slot-quantum N` | Tokens before a request yields the GPU to another. Decoded tokens before a request yields the GPU to one in another slot. | 32 |
+| `--gpu-fail-after N` | Failures in a row that take a GPU out of service. The other GPUs then serve alone. 0 never takes one out. | 3 |
+| `--gpu-retry SECONDS` | How often to load a GPU that is out of service. Skipped while other programs hold the memory that the model needs there, unless --no-vram-check. 0 for never. | 60 |
 
 ## Queue and scheduling
 
 | Option | What it does | Default |
 | --- | --- | --- |
 | `--queue-depth N` | Requests that may wait; more get 503. With a preset, twice the number of slots. | 8 |
+| `--retry-after SECONDS\|auto` | Retry-After of a request refused while busy. In seconds. auto estimates it from the queue, at most 30. | 1 |
 | `--shutdown-grace N` | Seconds running requests get to finish at shutdown. Then they are cancelled. | 5 |
 
 ## Cache
