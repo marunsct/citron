@@ -161,7 +161,7 @@ module Citron
       if defer
         @pending_injection = mode
       else
-        Compute.check(Compute.run_chain(@chain,1,mode))
+        Compute.check(Compute.run_chain(@chain,1,mode,true))
       end
       @next_pos=pos+n
     end
@@ -186,7 +186,7 @@ module Citron
       rings = regions.map { |r| r*RING_WORDS }
       params = [0,rows.size,0,0,0,1,0,0] + positions.fill(0,rows.size...8) + rings.fill(0,rows.size...8)
       @host[@inject_params*4,INJECT_WORDS*4] = params.pack('L*')
-      Compute.check(Compute.run_chain(@chain,1,2))
+      Compute.check(Compute.run_chain(@chain,1,2,true))
       rows.each do |region,pos|
         state = @regions[region]
         state[0] ||= pos
@@ -209,7 +209,7 @@ module Citron
 
     def flush_injection
       return unless @pending_injection
-      Compute.check(Compute.run_chain(@chain,1,@pending_injection))
+      Compute.check(Compute.run_chain(@chain,1,@pending_injection,true))
       @pending_injection = nil
     end
 
@@ -237,7 +237,7 @@ module Citron
         Compute.check(Compute.run_draft(@ctx,@pending_injection))
         @pending_injection = nil
       else
-        Compute.check(Compute.run_chain(@chain,1,0))
+        Compute.check(Compute.run_chain(@chain,1,0,true))
       end
       if @gpu_times
         count = Compute.last_times(@ctx,@gpu_times,@forecast_labels.size)

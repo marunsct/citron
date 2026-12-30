@@ -36,6 +36,7 @@ int citron_begin_extra(Compute *c, unsigned slot);
 void citron_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count);
 int citron_swap_regions(Compute *c, const uint64_t *triples, uint32_t count, uint64_t scratch, uint32_t scratch_bytes);
 int citron_zero_regions(Compute *c, const uint64_t *pairs, uint32_t count);
-int citron_run_chain(Compute **groups, uint32_t count, int mode);
+// poll: wait without letting the CPU sleep, for runs of a few milliseconds.
+int citron_run_chain(Compute **groups, uint32_t count, int mode, int poll);
 int citron_run_draft(Compute *c, uint32_t inject_mode);
 int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint);
