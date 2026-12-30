@@ -1,4 +1,5 @@
 require 'digest'
+require_relative '../build'
 require_relative '../prompt_cache'
 require_relative '../replica'
 require_relative '../request_log'
@@ -36,6 +37,7 @@ module Citron
       log = RequestLog.new(options.delete(:request_log), hours: options.delete(:request_log_hours) || RequestLog::DEFAULT_HOURS)
       # The server's own log goes to hourly files beside the request log too.
       $stderr = log.tee($stderr)
+      warn "citron: #{Build.describe}"
       app = new(path, request_log: log, **options)
       server = app.http(host, port, ui)
       yield server, app if block_given?

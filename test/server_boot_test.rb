@@ -76,6 +76,10 @@ class ServerBootTest < Minitest::Test
       assert_equal [2, 4096, {'depth' => 3, 'queued' => 0}],
                    [props['total_slots'], props.dig('default_generation_settings', 'n_ctx'), props['queue']]
       assert_equal [{'gpu' => nil, 'state' => 'ready', 'slots' => 2, 'processing' => 0}], props['replicas']
+      build = props.dig('citron', 'build')
+      assert_equal RUBY_VERSION, build['ruby']
+      assert_kind_of Array, props.dig('citron', 'features')
+      assert_match(/\Acitron: commit #{build['commit'] || 'unknown'}/, rig.log)
       assert_equal [[0, false, 4096], [1, false, 4096]], rig.get('/slots').json.map { |s| s.values_at('id', 'is_processing', 'n_ctx') }
       assert_equal({'status' => 'ok'}, rig.get('/health').json)
       assert_equal 'rig', rig.get('/v1/models').json.dig('data', 0, 'id')

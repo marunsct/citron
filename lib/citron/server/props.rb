@@ -1,5 +1,11 @@
+require_relative '../build'
+
 module Citron
   class Server
+    # Names of what this server can do beyond llama-server's API, for clients
+    # to look up in /props. Each part of the server adds its own.
+    def self.features = @features ||= []
+
     # What the server is and offers: /props, /slots and the passes it runs.
     module Props
       private
@@ -17,6 +23,7 @@ module Citron
            n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
            top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
            presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}},
+         citron: {features: Server.features, build: BUILD},
          **(store ? {prompt_cache: store.stats.to_h(store.occupancy)} : {})}
       end
 

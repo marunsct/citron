@@ -1,5 +1,6 @@
 require 'etc'
 require 'rbconfig'
+require_relative 'lib/citron/build'
 
 JOBS = ENV.fetch('JOBS', [Etc.nprocessors, 8].min).to_s
 NATIVE_BUILD = 'build/citron-native'
@@ -25,11 +26,13 @@ end
 desc 'Build the Ruby extension with statically linked llama.cpp and ggml (WERROR=1: no warnings in the C files)'
 task native: :submodule do
   build_native
+  Citron::Build.record(commit: Citron::Build.commit)
 end
 
 desc 'Compile Vulkan shaders and quantization tables'
 task shaders: :submodule do
   sh 'make', '-f', 'ext/citron/shaders.mk', '-j', JOBS, 'all'
+  Citron::Build.record(glslc: IO.popen(%w[glslc --version], &:gets).to_s.strip)
 end
 
 desc 'Prepare the bundled llama.cpp chat UI for citron --listen'
