@@ -15,7 +15,9 @@ module Citron
   # files and the cache format), and for the same layout (PromptCache#layout).
   class DiskTier
     # 3: entries saved before could hold another request's rows (pins).
-    FORMAT = 3
+    # 4: prompt tails of 1024 and 2048 rows round differently (the packed
+    # mixer-down), so older rows no longer match what this version computes.
+    FORMAT = 4
 
     # Large strings (KV rows, recurrent states) are written as they are
     # after a Marshal header that holds the rest, so that saving a
