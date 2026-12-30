@@ -76,6 +76,33 @@ class CacheServerTest < Minitest::Test
     end
   end
 
+  # A count of conversations that binds long before the bytes do is said so.
+  def test_the_session_limit_and_the_byte_limit
+    limit = lambda do |**options|
+      ServerRig.open(**options) do |rig|
+        store = rig.app.instance_variable_get(:@store)
+        gpus = Array(options[:gpu_index]).size.clamp(1..)
+        sessions = rig.app.parked_sessions(options.fetch(:cache_sessions, 4), gpus, store.limit/1024**2)
+        [sessions, rig.log.lines.grep(/--cache-sessions/).first(1).join]
+      end
+    end
+    assert_equal [4, ''], limit.()
+    assert_equal [32, ''], limit.(gpu_index: [1, 2], cache_sessions: 16, cache_ram: 40_960)
+    sessions, line = limit.(gpu_index: [1, 2], cache_sessions: 4, cache_ram: 40_960)
+    assert_equal 8, sessions
+    assert_match(/--cache-sessions 4 keeps at most 8 conversations, about 8 of the 40 GiB/, line)
+    assert_equal [161, ''], limit.(gpu_index: [1, 2], cache_sessions: :auto, cache_ram: 40_960)
+  end
+
+  def test_the_command_line_checks_the_session_limit
+    run = ->(*args) { IO.popen([RbConfig.ruby, File.expand_path('../bin/citron', __dir__), '--listen', '1', *args], err: [:child, :out], &:read).lines.first }
+    assert_match(/cache-sessions must be positive or auto/, run.('--cache-sessions', '0'))
+    assert_match(/cache-sessions must be positive or auto/, run.('--cache-sessions', 'some'))
+    options = %w[--cache-sessions auto --no-protect-siblings --cache-park-thin --cache-explain-text]
+    assert_match(/missing required option: --model/, run.(*options))
+    assert_match(/missing required option: --model/, run.('--cache-sessions', '16'))
+  end
+
   def test_a_client_releases_a_key
     serve do |rig, _, store|
       assert_includes rig.get('/props').json.dig('citron', 'features'), 'cache_release'

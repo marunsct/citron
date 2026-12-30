@@ -71,6 +71,8 @@ module Citron
   # between GPUs by being parked on one and resumed on the other.
   #
   # Each entry has one owner at a time: #claim removes the entry it returns.
+  # What the store hands out of an entry that stays (#donor, #persist) is a
+  # copy of its struct, since #thin may give the entry fewer checkpoints.
   #
   # Shadows are copies of conversations that are still resident on a GPU
   # (background sync, PromptCache#sync_step). Only the cache that made one
@@ -120,12 +122,15 @@ module Citron
     # CacheStats for every replica sharing this store.
     attr_reader :stats
 
-    def initialize(ram_mib: 8192, max_mib: ram_mib, storage: :ram, meminfo: MEMINFO, status: STATUS)
+    # park_thin: before dropping a conversation for room, drop checkpoints
+    # of the oldest ones (#thin).
+    def initialize(ram_mib: 8192, max_mib: ram_mib, storage: :ram, meminfo: MEMINFO, status: STATUS, park_thin: false)
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       raise ArgumentError, 'cache size limit must not be below the cache size' if max_mib < ram_mib
       @soft, @hard = ram_mib*1024**2, max_mib*1024**2
       @file_backed = storage == :file
       @meminfo, @status = meminfo, status
+      @park_thin = park_thin && !@file_backed
       # Bytes that evictions freed, and those already handed back.
       @released = @returned = 0
       @entries = []
@@ -378,7 +383,7 @@ module Citron
           n = yield entry
           best, position = entry, n if n && n > position
         end
-        best && [best, position]
+        best && [best.dup, position]
       end
     end
 
@@ -398,6 +403,7 @@ module Citron
           drop_shadow(@shadows.first.first, cache)
           @stats.evicted('shadow')
         end
+        @entries.each { |entry| held.call > limit ? thin(entry) : break } if @park_thin
         while !@entries.empty? && (@entries.size > count || held.call > limit)
           cause = @entries.size > count ? 'count' : 'bytes'
           entry = @entries.shift
@@ -409,6 +415,24 @@ module Citron
           @stats.evicted('pin')
         end
       end
+    end
+
+    # Leave entry its end, its two newest checkpoints and those of the coarse
+    # grid that distance alone would keep (PromptCache.thin_checkpoints): a
+    # returning turn still finds its way back near the end. Each one less
+    # frees a recurrent state, the bytes of some 5,000 tokens' rows.
+    private def thin(entry)
+      bytes = entry.layout&.first or return
+      # One at the end is the end state itself, and costs nothing.
+      positions = entry.checkpoints.keys.sort - [entry.tokens.size]
+      keep = positions.last(2) | PromptCache.thin_checkpoints(positions.select { |n| (n % PromptCache::SPACING).zero? }, entry.tokens.size)
+      dropped = positions.size - keep.size
+      return if dropped.zero?
+      # A new table: another thread may be reading the old one (#donor).
+      entry.checkpoints = entry.checkpoints.reject { |n, _| positions.include?(n) && !keep.include?(n) }
+      entry.bytes -= dropped*bytes
+      @released += dropped*bytes
+      @stats.count(:thinned_checkpoints, dropped)
     end
 
     # Hand an evicted keyed conversation to a background thread that writes
@@ -554,7 +578,7 @@ module Citron
     # the monotonic deadline. Returns how many were written.
     def persist(deadline)
       return 0 unless @disk
-      entries, pins = @lock.synchronize { [@entries.reverse, @pins.dup] }
+      entries, pins = @lock.synchronize { [@entries.reverse.map(&:dup), @pins.dup] }
       written = 0
       (entries.map { |e| [e, 'parked'] } + pins.map { |p| [p, 'pin'] }).each do |entry, kind|
         break if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline

@@ -45,7 +45,7 @@ class CacheStressTest < Minitest::Test
     SEEDS.each do |seed|
       openings = Array.new(3) { text(9000) }
       # About 15 conversations of these sizes.
-      store = fake_store(ram_mib: 3)
+      store = fake_store(ram_mib: 3, park_thin: seed.odd?)
       errors = Queue.new
       # The watcher says when it trims.
       capture_io do
@@ -59,8 +59,10 @@ class CacheStressTest < Minitest::Test
               300.times do
                 key = "k#{rng.rand(10)}"
                 ids = lock.synchronize { next_turn(rng, convs, key, openings[rng.rand(3)], 500..6000, 8000, 50..3000, 40_000) }
-                case rng.rand(10)
+                case rng.rand(12)
                 when 0 then nil while cache.sync_step
+                when 10 then store.release([key])
+                when 11 then warm(cache, ids, key, pin: 8192+rng.rand(1000))
                 when 1
                   idle = cache.residents.reject { |r| r.busy || r.size.zero? }.sample(random: rng)
                   cache.move_out(idle.slot, idle.key, idle.size) if idle
@@ -86,7 +88,7 @@ class CacheStressTest < Minitest::Test
       openings = Array.new(3) { text(20_000) }
       errors = []
       done = 0
-      fake_caches(slots: 4, store: fake_store(ram_mib: 8), pins: 4, sync: true, capacity: 120_000,
+      fake_caches(slots: 4, store: fake_store(ram_mib: 8, park_thin: seed.odd?), pins: 4, sync: true, capacity: 120_000,
                   **OPTIONS[seed % OPTIONS.size]) do |(cache), _, store|
         convs = {}
         start = lambda do
@@ -94,13 +96,15 @@ class CacheStressTest < Minitest::Test
           ids = next_turn(rng, convs, key, openings[rng.rand(3)], 500..30_000, 20_000, 50..12_000, 90_000)
           key = nil if rng.rand < 0.1
           cancelled = rng.rand < 0.1
+          store.release(["k#{rng.rand(6)}"]) if rng.rand < 0.05
+          pin = {pin: 20_000+rng.rand(500)} if rng.rand < 0.05
           Fiber.new do
             pauses = 0
             pause = lambda do |_ = nil|
               Fiber.yield
               raise Citron::PromptCache::Cancelled if cancelled && (pauses += 1) > 1
             end
-            warm(cache, ids, key, pause: pause)
+            warm(cache, ids, key, pause: pause, **(pin || {}))
             :done
           rescue Citron::PromptCache::Cancelled
             :done

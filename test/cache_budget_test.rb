@@ -59,6 +59,52 @@ class CacheBudgetTest < Minitest::Test
     end
   end
 
+  # Two thirds of a parked conversation of 40K tokens are recurrent states.
+  # With park_thin the oldest give up those in the middle first.
+  def test_parked_conversations_get_thinner_before_they_go
+    sizes = [false, true].map do |thin|
+      store = fake_store(ram_mib: 8192, park_thin: thin)
+      fake_caches(slots: 1, sessions: 1000, state: STATE, kv: KV, store: store) do |(cache), (gpu), _|
+        talks = Array.new(12) { text(40_000) }
+        talks.each_with_index { |ids, i| warm(cache, ids, "old#{i}") }
+        # A checkpoint at the end is the end state itself.
+        states = ->(e) { (e.checkpoints.keys | [e.tokens.size]).size }
+        counted = ->(e) { gpu.kv_bytes(e.tokens.size) + states.(e)*STATE + e.tokens.size*8 }
+        store.entries.each { |e| assert_equal counted.(e), e.bytes }
+        assert_operator store.held_bytes, :<=, store.budget
+        kept = store.size
+        if thin
+          oldest = store.entries.first
+          assert_equal [36_864, 38_912, 39_999], oldest.checkpoints.keys.last(3)
+          assert_operator store.stats.to_h[:thinned_checkpoints], :>, 0
+          # The turn after the last prompt still finds it whole, and one that
+          # rewrites the end goes back a little.
+          i = oldest.key[/\d+/].to_i
+          assert_equal 'hit', warm(cache, talks[i]+[1], "old#{i}").reason
+          i = store.entries.first.key[/\d+/].to_i
+          warm(cache, talks[i].first(39_500)+text(300), "old#{i}")
+          assert_equal 38_912, cache.cached_tokens
+        end
+        kept
+      end
+    end
+    assert_operator sizes[1], :>=, sizes[0]+2
+  end
+
+  # Another GPU reads an entry that is thinned meanwhile.
+  def test_a_reader_keeps_the_checkpoints_it_was_shown
+    store = fake_store(park_thin: true)
+    entry = Citron::PromptCache::Parked.new('K', text(40_000), [], 0, nil, (1..15).to_h { |i| [i*2048, i] }, 16*STATE, false, [STATE, 1])
+    store.add(entry)
+    shown, = store.donor('other', 0) { 2048 }
+    store.stub(:budget, 0) { store.send(:thin, entry) }
+    assert_equal [8192, 16_384, 24_576, 28_672, 30_720], entry.checkpoints.keys
+    assert_equal 6*STATE, entry.bytes
+    assert_equal 1, shown.checkpoints.fetch(2048)
+  ensure
+    store&.close
+  end
+
   # GPU 0 copied its idle conversation to the store; GPU 1's parks push the
   # copy out. GPU 0 must not go on holding its rows, which nothing counts.
   def test_a_dropped_background_copy_is_let_go
