@@ -2,9 +2,11 @@ require 'minitest/mock'
 require_relative '../../lib/citron/replica'
 
 # Prompt caches over a GPU that only remembers what it was given: attention
-# rows by position and recurrent states by the position they were saved at. It
+# rows by position and recurrent states by the tokens they were saved for. It
 # raises when a restored state or restored rows do not belong to the tokens,
 # so a test that ends without an error also proves what the cache restored.
+# A state is a string that is filled again when the cache recycles it, as the
+# real one's are: one that somebody still needed no longer fits then.
 module FakeGpu
   class Target
     # Tokens computed; those restored are not counted.
@@ -24,7 +26,8 @@ module FakeGpu
     def position = tokens.size
     def state_bytes = @state
     def kv_bytes(n) = @kv*n
-    def snapshot(into: nil) = position
+    def snapshot(into: nil) = [(into || [+'']).tap { |parts| parts[0].replace(stamp) }, nil]
+    def stamp = FakeGpu.stamp(tokens)
     def slot_tokens(region) = @regions[region][0]
     def truncate_kv(kv, n) = kv.slice!(n..)
     def swap_slot(region) = (@regions[0], @regions[region] = @regions[region], @regions[0])
@@ -38,8 +41,8 @@ module FakeGpu
     end
 
     def rewind(n, state)
-      raise "wrong checkpoint #{state.inspect} for #{n}" unless (state || 0) == n
       tokens.slice!(n..)
+      raise "wrong checkpoint #{state.inspect} for #{stamp}" unless state ? state[0][0] == stamp : n.zero?
       raise 'wrong attention rows' unless @regions[0][1].first(n) == tokens
     end
 
@@ -62,6 +65,8 @@ module FakeGpu
       stored ? @regions[0][1] = data.first(n) : data.concat(@regions[0][1].first(n))
     end
   end
+
+  def self.stamp(tokens) = "#{tokens.size}:#{tokens.hash}"
 
   # Host memory never binds here: only ram_mib does.
   def fake_store(ram_mib: 40_960, **options) = Citron::SessionStore.new(ram_mib: ram_mib, meminfo: '/nonexistent', **options)

@@ -35,7 +35,8 @@ class CacheSharingTest < Minitest::Test
     fake_caches(pins: 8) do |(cache), _, store|
       40.times do |i|
         tokens = opening+text(24_000)
-        store.add(Citron::PromptCache::Parked.new("other#{i}", tokens, tokens.dup, 0, nil, {8192=>[8192,nil], 16_384=>[16_384,nil]}, 1, false,
+        points = [8192, 16_384].to_h { |n| [n, [[[FakeGpu.stamp(tokens.first(n))], nil], nil]] }
+        store.add(Citron::PromptCache::Parked.new("other#{i}", tokens, tokens.dup, 0, nil, points, 1, false,
                                                   cache.send(:layout)))
       end
       mine = opening+text(80_000)
