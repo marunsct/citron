@@ -40,7 +40,9 @@ What happens to its conversations: one that sits idle there moves to another GPU
 
 `/admin` answers only requests from the machine itself: from a loopback address, for a host name such as `localhost`, and not through a proxy. Others get `403`.
 
-With `--admin-token TOKEN`, whoever sends `Authorization: Bearer TOKEN` may use it from anywhere, and nobody without it, on the machine or not. Put the token into the config file (`admin-token: ...`), and make that readable for you only: other users see a command line. The server speaks plain HTTP, so on a network you do not trust, use a tunnel or a proxy with TLS.
+On a server with an `--api-key` they need the key, too.
+
+With `--admin-token TOKEN`, whoever sends `Authorization: Bearer TOKEN` may use it from anywhere, and nobody without it, on the machine or not. The API key does not open `/admin` then, nor does the token open anything else. Put the token into the config file (`admin-token: ...`), and make that readable for you only: other users see a command line. The server speaks plain HTTP, so on a network you do not trust, use a tunnel or a proxy with TLS.
 
 ## As a systemd service
 

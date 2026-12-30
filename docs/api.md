@@ -1,6 +1,6 @@
 # The HTTP API
 
-The [README](../README.md) describes the endpoints and Citron's own request fields. This page says what can go wrong with a request, what a client should do about it, and how a client works with the [prompt cache](#prompt-cache). [output.md](output.md) describes `response_format`, strict tools and ending a request's reasoning.
+The [README](../README.md) describes the endpoints and Citron's own request fields. This page says what can go wrong with a request, what a client should do about it, and how a client works with the [prompt cache](#prompt-cache). [output.md](output.md) describes `response_format`, strict tools and ending a request's reasoning, and [clients.md](clients.md) the endpoints that Claude Code and Codex use, and access control.
 
 ## Errors
 
@@ -20,10 +20,12 @@ An error reply is a JSON object:
 | 400 | `loop_unsupported` | The server does not run that many `loop_passes` | Ask for a number listed in `/props` under `loop.passes` |
 | 400 | `loop_context_exceeded` | The prompt is too long to run with several passes | Shorten it, or use one pass |
 | 400 | `guided_schema_unsupported` | `--guided-output` cannot hold a reply to this schema; `param` and the message say where | Leave the keyword out of the schema |
-| 404 | `model_not_found` | `model` names another model | Use the name in `/v1/models` |
+| 401 | `unauthorized` | The server was started with `--api-key`, and the request has no or another key. For `/admin`, see [GPUs](#gpus) | Send it as a bearer token, as `x-api-key` or as the password of HTTP Basic |
+| 404 | `model_not_found` | `model` names another model | Use a name in `/v1/models` |
 | 404 | `not_found` | `/v1/chat/completions/control`: no such request waits or runs | Nothing: it has ended |
 | 413 | `request_too_large` | The body is over 64 MiB | Send less |
 | 415 | `invalid_request` | The body is not `application/json` | Set `Content-Type` |
+| 421 | `host_not_allowed` | With `--check-host`: the `Host` header names another host | Use the server's address, or start it with `--allow-host NAME` |
 | 500 | `null` | The engine failed. The request was tried twice if a GPU was the cause | Report it; the server's log has the cause under `request_id` |
 | 500 | `guided_output_failed` | The model gave no continuation that the requested format allows ([output.md](output.md#its-limits)). No GPU failed, and the request was not tried twice | Send it again, with another `seed` if it has one, or start the server with `--guided-fallback relax` |
 | 503 | `queue_full` | Every slot is busy and the queue is full | Wait `Retry-After` seconds and send it again |
@@ -33,6 +35,18 @@ An error reply is a JSON object:
 | 503 | `shutting_down` | The server is stopping | Send it again once the server is back |
 
 A stream that has begun already has status 200. It ends with an event that holds the `error` object and then `[DONE]`; its codes are `gpu_reset`, `unavailable`, `shutting_down`, `guided_output_failed`, or none for a failure of the engine. What was sent before is not repeated, so the client decides whether to send the request again.
+
+`/v1/messages` answers in the form of Anthropic's API instead: `{"type": "error", "error": {"type": "overloaded_error", "message": "..."}, "request_id": "..."}`. The statuses are the same; there are no codes, and a prompt that is too long says `Prompt is too long: N tokens > M maximum`. `/v1/responses` has the errors above, but with the code `server_is_overloaded` for `queue_full`, `loop_busy` and `unavailable`, since Codex waits and retries on that one. A stream of either ends with an `error` or `response.failed` event.
+
+## Tokens and templates
+
+As in llama-server. None of these waits for a slot or uses a GPU; look for `tokenize` in `citron.features` of `GET /props`.
+
+| Request | Reply |
+| --- | --- |
+| `POST /tokenize` `{"content": TEXT}` | `{"tokens": [ID, ...]}`. `add_special` (false) adds the tokens that open a prompt, `parse_special` (true) reads the text of a special token as that token, and `with_pieces` (false) gives `{"id", "piece"}` for each, with bytes for a part of a character |
+| `POST /detokenize` `{"tokens": [ID, ...]}` | `{"content": TEXT}` |
+| `POST /apply-template` `{"messages": [...], "tools": [...]}` | `{"prompt": TEXT}`: what a chat request with these fields becomes |
 
 ## Request names
 
@@ -78,7 +92,7 @@ It may also label requests, such as with the run or the stage they belong to: wi
 
 | Status | `code` | Meaning |
 | --- | --- | --- |
-| 401 | `unauthorized` | The `--admin-token` is missing or wrong |
+| 401 | `unauthorized` | The `--admin-token` is missing or wrong; without one, the `--api-key` |
 | 403 | `unauthorized` | Without `--admin-token`, only the machine itself may ask |
 | 404 | `not_found` | The server has no such GPU |
 | 409 | `last_gpu` | No other GPU is ready; `?force=1` drains it all the same |
