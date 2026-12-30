@@ -109,8 +109,9 @@ static VALUE tokens(int argc, VALUE *argv, VALUE self) {
     VALUE model, text, parse, add;
     rb_scan_args(argc, argv, "22", &model, &text, &parse, &add);
     bool parse_special = NIL_P(parse) || RTEST(parse), add_special = NIL_P(add) || RTEST(add);
-    const struct llama_vocab *v = vocabulary(model);
+    /* First: converting text may run Ruby code, which may close the model. */
     StringValue(text);
+    const struct llama_vocab *v = vocabulary(model);
     long length = RSTRING_LEN(text);
     if (length > INT32_MAX) rb_raise(rb_eRangeError, "prompt too long");
     if (length == 0 && !add_special) return rb_ary_new();
@@ -126,9 +127,17 @@ static VALUE tokens(int argc, VALUE *argv, VALUE self) {
     return result;
 }
 
+/* llama.cpp looks an id up without a check, or with one that throws a C++
+ * exception through these C frames and ends the process. */
+static llama_token token_id(const struct llama_vocab *v, VALUE token) {
+    int id = NUM2INT(token);
+    if (id < 0 || id >= llama_vocab_n_tokens(v)) rb_raise(rb_eRangeError, "token %d is not in the vocabulary", id);
+    return id;
+}
+
 static VALUE piece(VALUE self, VALUE model, VALUE token) {
     const struct llama_vocab *v = vocabulary(model);
-    int id = NUM2INT(token);
+    llama_token id = token_id(v, token);
     char local[256];
     int n = llama_token_to_piece(v, id, local, sizeof(local), 0, false);
     if (n >= 0) return rb_str_new(local, n);
@@ -156,7 +165,8 @@ static VALUE specials(VALUE self, VALUE model) {
 }
 
 static VALUE eog(VALUE self, VALUE model, VALUE token) {
-    return llama_vocab_is_eog(vocabulary(model), NUM2INT(token)) ? Qtrue : Qfalse;
+    const struct llama_vocab *v = vocabulary(model);
+    return llama_vocab_is_eog(v, token_id(v, token)) ? Qtrue : Qfalse;
 }
 
 void citron_init_vocab(VALUE citron) {

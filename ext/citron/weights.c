@@ -119,10 +119,14 @@ static VALUE ple_rows(VALUE self, VALUE ids, VALUE count, VALUE history, VALUE d
     unsigned n = NUM2UINT(count), d = NUM2UINT(depth), per = NUM2UINT(per_gram);
     if (d == 0) rb_raise(rb_eArgError, "empty n-gram history");
     size_t bytes = product((size_t)d * per, sizeof(uint32_t));
+    /* Read from the model file; every row index is taken modulo one of them. */
+    const uint32_t *table_sizes = citron_buffer_input(sizes, bytes);
+    for (size_t i = 0; i < (size_t)d * per; ++i)
+        if (!table_sizes[i]) rb_raise(rb_eArgError, "empty n-gram table");
     citron_ple_rows(citron_buffer_input(ids, n * sizeof(uint32_t)), n,
                 citron_buffer_output(history, d * sizeof(uint32_t)), d,
                 citron_buffer_input(multipliers, ((size_t)d + 1) * sizeof(uint64_t)),
-                citron_buffer_input(offsets, bytes), citron_buffer_input(sizes, bytes), per, NUM2UINT(eos),
+                citron_buffer_input(offsets, bytes), table_sizes, per, NUM2UINT(eos),
                 citron_buffer_output(rows, product(bytes, n)));
     return Qnil;
 }
