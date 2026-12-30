@@ -88,6 +88,9 @@ module Citron
       @gate = reserve(width*256)
     end
 
+    # GPU memory it takes; the selector tables stay in the host's.
+    def arena_bytes = @words*4
+
     def run(buffers:nil, lifetime:nil)
       @buffers = buffers
       raise 'missing shared draft buffers' if (@shared_head && !buffers) || (buffers && buffers.size!=6)
@@ -97,7 +100,7 @@ module Citron
       code = File.expand_path('../../build/dflash2.spv',__dir__)
       profile = ENV['CITRON_PROFILE_DRAFT']=='1'
       @profile_labels = [] if profile
-      Compute.open(@words*4,code,profile_decode:profile,host_table_bytes:2*@vocab*512,
+      Compute.open(arena_bytes,code,profile_decode:profile,host_table_bytes:2*@vocab*512,
                    parent:buffers&.first&.first,shared_buffers:buffers ? 6 : 0, lifetime:lifetime) do |ctx,upload|
         @ctx = ctx
         buffers&.each_with_index { |(source,_),i| Compute.check(Compute.bind_shared_buffer(ctx,2+i,source)) }
