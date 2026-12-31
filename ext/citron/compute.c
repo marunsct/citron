@@ -126,14 +126,14 @@ static unsigned chain_count(VALUE array, VALUE count) {
 typedef struct Dispatch {
     Compute **items;
     unsigned n, mode;
-    int head, restore, checkpoint, target, status;
+    int head, restore, checkpoint, target, poll, status;
 } Dispatch;
 
 static void *dispatch_without_gvl(void *ptr) {
     Dispatch *d = ptr;
     d->status = d->target
         ? citron_run_target(d->items, d->n, d->head, d->mode, d->restore, d->checkpoint)
-        : citron_run_chain(d->items, d->n, (int)d->mode);
+        : citron_run_chain(d->items, d->n, (int)d->mode, d->poll);
     return NULL;
 }
 
@@ -148,8 +148,12 @@ static int dispatch(VALUE array, VALUE count, Dispatch *d) {
     return d->status;
 }
 
-static VALUE run_chain(VALUE self, VALUE array, VALUE count, VALUE mode) {
-    Dispatch d = {.mode = (unsigned)NUM2INT(mode)};
+/* run_chain(contexts, count, mode, poll = false): poll waits without letting the
+ * CPU sleep, for runs of a few milliseconds. */
+static VALUE run_chain(int argc, VALUE *argv, VALUE self) {
+    VALUE array, count, mode, poll;
+    rb_scan_args(argc, argv, "31", &array, &count, &mode, &poll);
+    Dispatch d = {.mode = (unsigned)NUM2INT(mode), .poll = RTEST(poll)};
     return INT2NUM(dispatch(array, count, &d));
 }
 
@@ -196,8 +200,24 @@ static VALUE r_begin_extra(VALUE self, VALUE ctx, VALUE mode) {
     return INT2NUM(citron_begin_extra(gpu(ctx), NUM2UINT(mode)));
 }
 
+typedef struct Draft {
+    Compute *gpu;
+    uint32_t mode;
+    int status;
+} Draft;
+
+static void *draft_without_gvl(void *ptr) {
+    Draft *d = ptr;
+    d->status = citron_run_draft(d->gpu, d->mode);
+    return NULL;
+}
+
+/* As dispatch: the wait must not hold back the other GPU's thread. */
 static VALUE r_run_draft(VALUE self, VALUE ctx, VALUE mode) {
-    return INT2NUM(citron_run_draft(gpu(ctx), NUM2UINT(mode)));
+    Draft d = {.gpu = gpu(ctx), .mode = NUM2UINT(mode)};
+    rb_thread_call_without_gvl(draft_without_gvl, &d, NULL, NULL);
+    RB_GC_GUARD(ctx);
+    return INT2NUM(d.status);
 }
 
 static VALUE r_input(VALUE self, VALUE ctx, VALUE offset, VALUE bytes) {
@@ -407,7 +427,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "mapped", mapped, 1);
     rb_define_singleton_method(mod, "compact_staging", compact, 3);
     rb_define_singleton_method(mod, "transfer_address", transfer, 3);
-    rb_define_singleton_method(mod, "run_chain", run_chain, 3);
+    rb_define_singleton_method(mod, "run_chain", run_chain, -1);
     rb_define_singleton_method(mod, "run_target", run_target, 6);
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);

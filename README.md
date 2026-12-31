@@ -79,6 +79,21 @@ Use `--langfix` to reduce unintended language switching in the answer. Citron sk
 
 Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/1574631bdf25566d969a65292cc41234da4228c8/mlx/default_t3/loop_adapter_mlx.safetensors) and pass its path with `--looped /path/to/loop_adapter_mlx.safetensors`. Add `--draft "$draft_gguf"` to use DFlash2 with the three-pass target.
 
+On its own `--looped` runs three passes for every request. With `--listen`, add `--loop-on-request` to let each request choose:
+
+```sh
+bin/citron --listen --model "$gguf" --looped "$adapter" --loop-on-request 65536 --parallel 4 --context-size 680000 --draft "$draft_gguf"
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"loop_passes": 3, "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+* A request without `loop_passes`, or with `1`, runs the plain model as if the adapter were not loaded: it batches, speculates and keeps its share of `--context-size`.
+* A request with `loop_passes: 3` may hold up to the number of tokens given to `--loop-on-request` (default 65536), prompt and reply together. Each GPU runs one such request at a time. It takes turns with the others, `--slot-quantum` tokens at a time, and speculates with `--draft` whoever else decodes (`--no-loop-draft` turns that off).
+* The server never answers with another number of passes than asked for. It returns 400 `loop_unsupported` when it cannot run that many, 400 `loop_context_exceeded` when the prompt is too long, and 503 `loop_busy` with `Retry-After` when every GPU already has a looped request. Every reply names its passes in `timings.loop_passes`. An older server ignores the field, so check that `GET /props` lists 3 under `loop.passes` before sending it.
+* Plain and looped conversations share nothing in the prompt cache, even under one `prompt_cache_key`: each kind keeps its own history. A conversation that switches starts from an empty cache, so choose per task and not per turn.
+* The extra state takes about 1 GiB per GPU at 65536 tokens and four 170K slots. Prompts then run in chunks of up to 2048 tokens instead of 4096, and a looped prompt in chunks of 128, so its prefill is several times slower. `diagnostics/check-loop-on-request` compares both kinds with servers of one kind.
+
+`CITRON_POLL=0` makes Citron sleep instead of polling while it waits for short GPU runs. That frees a CPU core per GPU during decoding, at some cost in speed.
+
 ### Parallel Requests
 
 `--parallel N` keeps N conversations resident on the GPU at once. Like llama-server, the slots split `--context-size`: `--parallel 4` with the default 256K window serves up to 4 × 64K tokens, in about the same VRAM. Requests take turns on the GPU after each 8K-token prefill chunk and every `--slot-quantum` decoded tokens (default 32), so one long prompt no longer blocks short ones. Switching between resident conversations moves their KV and recurrent state within VRAM. Only a conversation that loses its slot is parked in host RAM, as with `--parallel 1`. Requests that are decoding at the same time share one batched GPU step (up to 8 rows), so their combined throughput grows with the number of slots; `--no-batch-decode` turns this off. With DFlash2 (`--draft`), a request speculates while it decodes alone and joins the batched steps while at least `--draft-batch-min` requests (default 2) decode at once; each slot keeps its own drafter context, so speculation resumes when the others finish. `--draft-batch-adapt` (experimental, off by default) lets two or three requests keep speculating in turns while that measures faster than their batched steps. `--langfix` requests batch as well: each row keeps its own language phase. `diagnostics/bench-parallel-slots` measures the difference against a running server.

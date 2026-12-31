@@ -72,7 +72,8 @@ module Citron
       @hidden,@norm,@convolved,@proj = Array.new(4) { reserve(32*2048) }
       @dynamic = reserve(width*512)
       @q = reserve(width*2048)
-      @k,@v = Array.new(2) { reserve(32*256) }
+      # Of each layer, as an injection computes those of all at once.
+      @k,@v = Array.new(2) { Array.new(5) { reserve(32*256) } }
       @tiles = reserve(width*16*64*130)
       @ff = reserve(width*6144)
       @qx = reserve(32*10240/32*10)
@@ -160,7 +161,7 @@ module Citron
       if defer
         @pending_injection = mode
       else
-        Compute.check(Compute.run_chain(@chain,1,mode))
+        Compute.check(Compute.run_chain(@chain,1,mode,true))
       end
       @next_pos=pos+n
     end
@@ -185,7 +186,7 @@ module Citron
       rings = regions.map { |r| r*RING_WORDS }
       params = [0,rows.size,0,0,0,1,0,0] + positions.fill(0,rows.size...8) + rings.fill(0,rows.size...8)
       @host[@inject_params*4,INJECT_WORDS*4] = params.pack('L*')
-      Compute.check(Compute.run_chain(@chain,1,2))
+      Compute.check(Compute.run_chain(@chain,1,2,true))
       rows.each do |region,pos|
         state = @regions[region]
         state[0] ||= pos
@@ -208,7 +209,7 @@ module Citron
 
     def flush_injection
       return unless @pending_injection
-      Compute.check(Compute.run_chain(@chain,1,@pending_injection))
+      Compute.check(Compute.run_chain(@chain,1,@pending_injection,true))
       @pending_injection = nil
     end
 
@@ -236,7 +237,7 @@ module Citron
         Compute.check(Compute.run_draft(@ctx,@pending_injection))
         @pending_injection = nil
       else
-        Compute.check(Compute.run_chain(@chain,1,0))
+        Compute.check(Compute.run_chain(@chain,1,0,true))
       end
       if @gpu_times
         count = Compute.last_times(@ctx,@gpu_times,@forecast_labels.size)
@@ -321,13 +322,14 @@ module Citron
       end
     end
 
-    def dispatch(pipe,grid,*args)
+    # joined: whether the next step waits for this one.
+    def dispatch(pipe,grid,*args,joined:true)
       @profile_labels << @stage if @profile_labels
       x,y,z=grid
-      Compute.record_grid(@ctx,pipe,args.pack('L*').ljust(64,"\0"),x,y||1,z||1)
+      Compute.public_send(joined ? :record_grid : :record_grid_unjoined,@ctx,pipe,args.pack('L*').ljust(64,"\0"),x,y||1,z||1)
     end
 
-    def matrix(name,input,out,batch,gate:nil,prepared:false)
+    def matrix(name,input,out,batch,gate:nil,prepared:false,joined:true)
       head = name=='output.weight'
       t=head ? @head : @model.tensors.fetch(name)
       cols,rows=t.dims
@@ -341,19 +343,24 @@ module Citron
       shader="dflash2_head#{tile}" if head && @shared_head
       weights = head && @shared_head ? @buffers.last.last : @weights.fetch(name)
       pipe=kernel(shader,[format,second_format])
-      dispatch(pipe,[rows/4,batch/tile],input,@qx,out,cols,weights,gate ? @weights.fetch(gate) : 0,0,0,0,rows)
+      dispatch(pipe,[rows/4,batch/tile],input,@qx,out,cols,weights,gate ? @weights.fetch(gate) : 0,0,0,0,rows,joined:joined)
     end
 
     def norm(x,out,weight,batch)
       dispatch(0,[1,batch],0,x,out,2048,@weights.fetch(weight),1)
     end
 
-    def kv(layer,batch,input,mode)
+    # Keys and values of the input that is quantized in @qx, and their place in
+    # the ring: two steps, each independent of other layers' and of queries.
+    def project_kv(layer,batch,input,joined:false)
       block="blk.#{layer}."
-      matrix(block+'attn_k.weight',input,@k,batch,prepared:true)
-      matrix(block+'attn_v.weight',input,@v,batch,prepared:true)
+      matrix(block+'attn_k.weight',input,@k[layer],batch,prepared:true,joined:false)
+      matrix(block+'attn_v.weight',input,@v[layer],batch,prepared:true,joined:joined)
+    end
+
+    def store_kv(layer,batch,mode,joined:false)
       keys,values=@kv[layer]
-      dispatch(0,[2,batch],0,@k,keys,128,@weights.fetch(block+'attn_k_norm.weight'),2,mode==1 ? @inject_params : @params,mode,values,@v)
+      dispatch(0,[2,batch],0,@k[layer],keys,128,@weights.fetch("blk.#{layer}.attn_k_norm.weight"),2,mode==1 ? @inject_params : @params,mode,values,@v[layer],joined:joined)
     end
 
     def record_injection(n)
@@ -366,7 +373,8 @@ module Citron
       matrix('fc.weight',@features,@hidden,n)
       norm(@hidden,@norm,'enc.output_norm.weight',n)
       dispatch(kernel('prepare'),[2048*n/32],@norm,0,0,0,0,@qx,0,0,0)
-      5.times { |i| kv(i,n,@norm,1) }
+      5.times { |i| project_kv(i,n,@norm,joined:i==4) }
+      5.times { |i| store_kv(i,n,1,joined:i==4) }
     end
 
     def convolution(prefix,x,out,side,residual=0)
@@ -385,8 +393,9 @@ module Citron
         matrix(b+'attn_conv_proj.weight',@norm,@dynamic,n)
         convolution(b+'attn',@norm,@convolved,0)
         dispatch(kernel('prepare'),[2048*n/32],@convolved,0,0,0,0,@qx,0,0,0)
-        kv(i,n,@convolved,2)
+        project_kv(i,n,@convolved)
         matrix(b+'attn_q.weight',@convolved,@proj,n,prepared:true)
+        store_kv(i,n,2)
         dispatch(0,[16,n],0,@proj,@q,128,@weights.fetch(b+'attn_q_norm.weight'),16,@params,0)
         dispatch(0,[64,n,16],2,@q,@tiles,*@kv[i],@params)
         dispatch(0,[16,n],3,@tiles,@convolved)

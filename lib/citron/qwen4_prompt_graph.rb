@@ -9,15 +9,27 @@ module Citron
 
     # RADV exposes a 32-bit storage buffer range. Larger context allocations
     # may require fewer layers in an arena, even with compact weights.
-    def self.groups(model, layers, capacity, batch, taps: nil, looped: nil, **options)
+    #
+    # loop_context: with an adapter, let each request choose one pass or
+    # three. The groups of passes two and three then hold the state of one
+    # sequence of up to loop_context tokens and take at most LOOP_BATCH rows
+    # of a prompt at once, whatever the other groups do. The last pass ends by
+    # writing its output over the first one's, which is where the layers
+    # after the loop read their input, so leaving those groups out of a run
+    # gives the ordinary model (Qwen4Verifier#loops=).
+    LOOP_BATCH = 128
+    def self.groups(model, layers, capacity, batch, taps: nil, looped: nil, loop_context: nil, **options)
+      raise ArgumentError, 'looping on request needs an adapter' if loop_context && !looped
       if looped && (layers.to_a != (0...40).to_a ||
           model.metadata.values_at('qwen4exp.embedding_length','qwen4exp.hyper_connection.count','qwen4exp.expert_count') != [2048,4,256])
         raise ArgumentError, '--looped requires the 40-layer, four-stream Qwen4-35B-A3B'
       end
       options[:taps] = taps if taps
       options[:adapter] = looped if looped
+      options[:loop_tile] = true if loop_context
       sections = looped ? [[0...12,1],[12...28,3],[28...40,1]] : [[layers,1]]
       groups = []
+      exit = nil
       sections.each do |section,visits|
         slices = []
         section.each do |layer|
@@ -28,8 +40,9 @@ module Citron
           slices.last << layer
         end
         anchor = groups.last
-        slices = slices.flat_map { |slice| build_slice(model,slice,capacity,batch,options,visits) }
-        slices.transpose.each_with_index do |pass,i|
+        slices = slices.flat_map { |slice| build_slice(model,slice,capacity,batch,options,visits,loop_context) }
+        passes = slices.transpose
+        passes.each_with_index do |pass,i|
           if i.positive?
             # The entry uses the prelude output. All four mixers read the previous pass's exit.
             pass.each { |g| g.reference = groups.last }
@@ -37,13 +50,21 @@ module Citron
           end
           groups.concat(pass)
         end
+        next unless loop_context
+        passes.first.first.source = exit if exit
+        exit = nil
+        if visits > 1
+          exit = passes.first.last
+          passes.last.last.handoff = exit
+        end
       end
       bytes = groups.map(&:scratch_bytes).compact.max
-      groups.each { |g| g.workspace_bytes = bytes } if bytes
+      # The later passes of a loop on request keep their scratch in the arena.
+      groups.each { |g| g.workspace_bytes = bytes if g.scratch_bytes } if bytes
       groups
     end
 
-    def self.build_slice(model,slice,capacity,batch,options,visits)
+    def self.build_slice(model,slice,capacity,batch,options,visits,loop_context=nil)
       copies = []
       split = (slice.size+1)/2
       begin
@@ -54,7 +75,13 @@ module Citron
             args = options.merge(pass:pass,owner:copies.first,start:copies.last.arena_bytes/4)
             args[:taps] = [] if options[:taps]
           end
-          graph = new(model,slice,capacity,batch:batch,checkpoints:false,**args)
+          size, width = capacity, batch
+          if pass.positive? && loop_context
+            size, width = [capacity,loop_context].min, [batch,LOOP_BATCH].min
+            args = args.except(:batch_rows,:loop_tile).merge(slots:1)
+            args[:loop_mode] = copies.first.tail_modes.to_h.fetch(width) if width < batch
+          end
+          graph = new(model,slice,size,batch:width,checkpoints:false,**args)
           break if graph.arena_bytes > 0xffff_ffff
           if graph.ple_input && graph.ple_input >> 30 == 1
             i = slice.index { |layer| model.metadata.fetch('qwen4exp.ple.layers').include?(layer) }
@@ -73,11 +100,13 @@ module Citron
         raise unless e.message == 'temporary layout exceeds uint32' && slice.size > 1
       end
       raise RangeError, 'one layer exceeds the arena limit' if slice.size == 1
-      [slice.take(split),slice.drop(split)].flat_map { |half| build_slice(model,half,capacity,batch,options,visits) }
+      [slice.take(split),slice.drop(split)].flat_map { |half| build_slice(model,half,capacity,batch,options,visits,loop_context) }
     end
 
     attr_writer :reference
-    attr_reader :scratch_bytes, :tail_modes
+    attr_reader :scratch_bytes, :tail_modes, :pass
+    # The most prompt rows one dispatch of this group takes.
+    def prefill_rows = @batch
 
     # Record a full-size matrix schedule for the aligned part of a known
     # remainder. The final short schedule consumes real tokens only.
@@ -88,13 +117,17 @@ module Citron
     # prompt recorded the graphs.
     CACHED_SHORT_TAILS = [[16,21],[8,38],[4,39]].freeze
 
-    def self.tail_modes(batch, tokens=nil, cached:false)
+    # loop_tile adds the width that a loop on request prefills with.
+    def self.tail_modes(batch, tokens=nil, cached:false, loop_tile:false)
       bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
       short = tokens && !cached ? tokens%batch%32 : 0
       modes = [[bulk,20],[32,14],[short,21]]
       modes.concat(CACHED_SHORT_TAILS) if cached
+      # A 2048-row server takes the same tiles as a 4096-row one below that.
+      modes.concat([[1024,26],[512,29],[256,27],[128,30]]) if cached && batch == 2048
+      modes << [LOOP_BATCH,30] if loop_tile
       modes = modes.select { |width,_| width>1 && width<batch }
-      return cached ? modes.uniq(&:first).sort_by { |width,_| -width } : modes unless batch == 4096 && tokens
+      return cached || loop_tile ? modes.uniq(&:first).sort_by { |width,_| -width } : modes unless batch == 4096 && tokens
       # A cached graph outlives its first prompt. Keep the largest aligned
       # remainder and progressively smaller tiles to avoid repeated 32-row runs.
       modes.concat([[batch-128,25],[1024,26],[256,27]])
@@ -108,9 +141,10 @@ module Citron
     # row a decode step of another sequence (see #build_batch_schedules).
     BATCH_MODES = (2..8).to_h { |width| [width,29+width] }.freeze
 
-    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,adapter:nil,pass:0,batch_rows:false,**options)
+    def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,adapter:nil,pass:0,batch_rows:false,loop_tile:false,loop_mode:nil,**options)
       @batch_rows_enabled = batch_rows
-      @tail_modes = self.class.tail_modes(batch,prompt_tokens,cached:cached)
+      @pass, @loop_mode = pass, loop_mode
+      @tail_modes = self.class.tail_modes(batch,prompt_tokens,cached:cached,loop_tile:loop_tile)
       @shared_scratch = batch >= 1024 && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
       if pass.positive?
@@ -154,6 +188,12 @@ module Citron
         args = [phase,*@bridge_args].pack('L*').ljust(64, "\0")
         Compute.record_grid(ctx,@bridge_kernel,args,groups,width,1)
       end
+    end
+
+    # What the layers after the loop read (see .groups).
+    def record_aux_outputs(ctx,width)
+      super
+      Compute.link(ctx,ctx,@handoff.output*4,@output*4,width*input_width*4) if @handoff
     end
 
     def build_tail_schedules
@@ -243,6 +283,14 @@ module Citron
     end
 
     def record_extra_schedules(ctx,previous,readback)
+      if @loop_mode
+        # The other groups take this many rows as a tail, in a mode of its
+        # own, and one submission names one mode for its whole chain.
+        Compute.check(Compute.begin_extra(ctx,@loop_mode-2))
+        record_prompt_rows(ctx,previous,@batch,@prompt_dispatches)
+        record_aux_outputs(ctx,@batch)
+        Compute.check(Compute.finish(ctx))
+      end
       @tails&.each do |mode,(width,_,_,dispatches)|
         Compute.check(Compute.begin_extra(ctx,mode-2))
         record_prompt_rows(ctx,previous,width,dispatches)

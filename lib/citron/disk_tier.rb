@@ -14,7 +14,10 @@ module Citron
   # only used by a server with the same fingerprint (the model and drafter
   # files and the cache format), and for the same layout (PromptCache#layout).
   class DiskTier
-    FORMAT = 2
+    # A tag of its own: entries that data-parallelism wrote (3, 4) may hold
+    # pins, which this version does not read. main-3: prompt tails of 1024 and
+    # 2048 rows round differently (the packed mixer-down) than in 2.
+    FORMAT = 'main-3'.freeze
 
     # Large strings (KV rows, recurrent states) are written as they are
     # after a Marshal header that holds the rest, so that saving a

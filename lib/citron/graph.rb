@@ -8,6 +8,15 @@ module Citron
     KERNELS = %w[decode attention_tile prepare].freeze
     attr_reader :input, :output, :position, :checkpoints, :ctx
     attr_writer :storage_bytes
+    # Set when a loaded adapter loops only the requests that ask for it
+    # (Qwen4PromptGraph.groups): the group whose output this one's input
+    # comes from, if not the one recorded before it, and the group whose
+    # retained output this one's output replaces.
+    attr_accessor :source, :handoff
+
+    # Which visit of its layers this group is; later visits only run for
+    # looped requests.
+    def pass = 0
     protected attr_reader :weights
 
     # Resident sequence slots. Every per-sequence buffer (KV rows and recurrent
