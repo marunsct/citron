@@ -507,7 +507,7 @@ class SharedStoreTest < Minitest::Test
 
   def test_short_pins_are_counted_apart_and_kept_three_times_as_many
     store = Citron::SessionStore.new
-    pin = Struct.new(:tokens, :bytes)
+    pin = Struct.new(:tokens, :bytes, :origin)
     long = Array.new(3) { |i| pin.new([i]*8192, 1) }
     short = Array.new(5) { |i| pin.new([i]*2048, 1) }
     store.pins.concat(long + short)

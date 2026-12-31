@@ -215,7 +215,7 @@ Every record has `t` (when it was written, seconds since 1970) and `type` (`requ
 | `prompt_tokens`, `cached_tokens`, `prefill_tokens` | The prompt, what the cache served of it, and what was computed. If the prompt was not read to its end, `prefill_tokens` is what was |
 | `prefill_per_second`, `decode_per_second` | Tokens by `prefill_ms` and `decode_ms`, waits included |
 | `generated_tokens`, `reasoning_tokens`, `budget_ended`, `deadline` | The reply, its reasoning, whether a budget ended that, and whether `--max-request-seconds` ended the reply |
-| `cache_path`, `cache_reason`, `cache_diverged_at`, `cache_restored_at`, `cache_part`, `cache_cause`, `cache_lost_tokens`, `history_tokens`, `discarded_tokens`, `openings` | How the cache served it ([api.md](api.md#why-a-prompt-missed-the-cache)) |
+| `cache_path`, `cache_reason`, `cache_diverged_at`, `cache_restored_at`, `cache_part`, `cache_cause`, `cache_lost_tokens`, `cache_held_ms`, `history_tokens`, `discarded_tokens`, `openings` | How the cache served it ([api.md](api.md#why-a-prompt-missed-the-cache)) |
 | `tokenize_ms` | Time to turn the prompt into tokens |
 | `draft_n`, `draft_accepted`, `draft_batched_n`, `draft_by_pos`, `draft_copy_n`, `draft_copy_accepted` | Drafted tokens, how many held, tokens decoded in shared steps, and drafts by place in the block and by copying |
 | `empty_reply`, `ended_in_reasoning`, `thinking_loop_at`, `tool_calls`, `guided` | What the reply held ([output.md](output.md)) |
@@ -349,7 +349,7 @@ histogram_quantile(0.95, sum by (le) (rate(citron_time_to_first_token_seconds_bu
 | `citron_prompt_cache_lost_tokens_total`, `citron_prompt_cache_duplicate_opening_tokens_total` | counter | `cause`; `holder` |
 | `citron_prompt_cache_recomputed_tokens_total`, `citron_prompt_cache_divergences_total`, `citron_prompt_cache_divergence_discarded_tokens_total`, `citron_prompt_cache_key_busy_total` | counter | |
 | `citron_prompt_cache_parks_total`, `citron_prompt_cache_restores_total`, `citron_prompt_cache_moves_total`, `citron_prompt_cache_branches_total`, `citron_prompt_cache_releases_total`, `citron_prompt_cache_thinned_checkpoints_total` | counter | |
-| `citron_prompt_cache_pin_restores_total`, `citron_prompt_cache_shared_restores_total`, `citron_prompt_cache_opening_pins_total` | counter | |
+| `citron_prompt_cache_pin_restores_total`, `citron_prompt_cache_shared_restores_total`, `citron_prompt_cache_opening_pins_total`, `citron_prompt_cache_opening_holds_total` | counter | |
 | `citron_prompt_cache_disk_restores_total`, `citron_prompt_cache_disk_overflows_total` | counter | |
 | `citron_prompt_cache_evictions_total` | counter | `cause` |
 | `citron_prompt_cache_store_bytes`, `citron_prompt_cache_store_entries` | gauge | `kind` |

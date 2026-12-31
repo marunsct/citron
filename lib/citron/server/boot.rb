@@ -110,7 +110,7 @@ module Citron
       # parallel_tool_calls false counts. client_priority_hints: whether what
       # clients say to any server tells how urgent a request is (Priority).
       # loop_quantum: as quantum, for them. admin_token: opens /admin to other
-      # machines (Admin).
+      # machines (Admin). hold_openings: PromptCache's hold.
       def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: nil,
                      cache_limit: nil,
                      cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil,
@@ -124,7 +124,7 @@ module Citron
                      config: nil, plan: nil, engine: nil,
                      api_key: nil, api_key_file: nil, check_host: false, allow_host: nil, model_alias: nil, sse_keepalive: nil,
                      gpu_fail_after: Replica::FAIL_AFTER, gpu_retry: GPU_RETRY_SECONDS, retry_check: nil, retry_after: nil,
-                     loop_queue: 0, loop_quantum: nil, admin_token: nil, queue_age_limit: 30, reserve_slots: 0, prefill_turn: nil,
+                     loop_queue: 0, loop_quantum: nil, admin_token: nil, queue_age_limit: 30, reserve_slots: 0, prefill_turn: nil, hold_openings: 0,
                      max_request_seconds: nil, honor_parallel_tool_calls: false, client_priority_hints: false, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
         @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
@@ -215,7 +215,7 @@ module Citron
                           pins:pin_prefixes,share:share_prefixes,draft_window:stable_draft_window,
                           stable:(stable_prefill.is_a?(Integer) ? stable_prefill : (PromptCache::FINE_SPACING if stable_prefill)),
                           loop_context:@loop_context,loop_draft:loop_draft,protect:protect_siblings,draft_copy:draft_copy,
-                          prefill_turn:prefill_turn)
+                          prefill_turn:prefill_turn,hold:hold_openings)
         end
         @replicas = gpus.each_with_index.map do |gpu, i|
           cache = engine.call(i, gpu, capacities[i], slots[i])

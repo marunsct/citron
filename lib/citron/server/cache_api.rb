@@ -5,7 +5,7 @@ require_relative '../errors'
 
 module Citron
   class Server
-    features << 'cache_release' << 'cache_pin'
+    features << 'cache_release' << 'cache_pin' << 'cache_pin_tokens'
 
     # What a client may tell the prompt cache, and ask it: requests of its
     # own under /v1/cache, and the citron.cache_pin field of a completion.
@@ -32,7 +32,9 @@ module Citron
         fields = data.fetch('citron', {})
         raise RequestError.new('citron must be an object', param: 'citron') unless fields.is_a?(Hash)
         pin = fields.fetch('cache_pin', false)
-        raise RequestError.new('citron.cache_pin must be boolean', param: 'citron.cache_pin') unless [true, false].include?(pin)
+        unless [true, false].include?(pin) || (pin.is_a?(Integer) && pin.positive?)
+          raise RequestError.new('citron.cache_pin must be boolean or a positive number of tokens', param: 'citron.cache_pin')
+        end
         raise RequestError.new('citron.label must be a string', param: 'citron.label') unless [nil, String].any? { |type| type === fields['label'] }
         fields
       end
@@ -52,8 +54,12 @@ module Citron
 
       # The tokens of a prompt that citron.cache_pin keeps for every
       # conversation that opens the same way: all but the reply's opening,
-      # which other conversations do not share.
-      def pin_position(ids, parts) = parts&.reply_at(ids) || ids.size-1
+      # which other conversations do not share. asked: the field; a number is
+      # the most tokens to keep, for an opening that ends inside a message.
+      def pin_position(ids, parts, asked = true)
+        whole = parts&.reply_at(ids) || ids.size-1
+        asked == true ? whole : [asked, whole].min
+      end
 
       # A JSON object that a request brings, or nil once it was answered.
       def json_body(req, res)

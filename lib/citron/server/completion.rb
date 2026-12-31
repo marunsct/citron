@@ -121,8 +121,13 @@ module Citron
         # Ignored without --honor-parallel-tool-calls, as it always was.
         single = @honor_parallel_tool_calls && !flag.('parallel_tool_calls', true)
         pin = extensions['cache_pin']
-        limit = token_limit(data, ids, passes, loops, pin)
         parts = prompt_parts(conversation) if chat
+        if pin
+          asked, pin = pin, pin_position(ids, parts, pin)
+          # Nothing after a number of tokens is read, pinned or not.
+          ids = ids.first(pin+1) unless asked == true
+        end
+        limit = token_limit(data, ids, passes, loops, pin)
         thinking = chat && effort != 'off'
         control = Control.new if thinking
         guided = guided_output(data['response_format'], conversation) if chat && @guided_output
@@ -146,7 +151,7 @@ module Citron
                 # A request that changes these shares no prefix with the previous one.
                 header: ([sampling.header_effort, conversation.tools].hash if chat),
                 loops: loops, extensions: extensions, priority: priority, need: (tokens_needed(data, ids, limit) if loops == 1), steered: steered,
-                cache: {parts: parts, pin: (pin_position(ids, parts) if pin)}.compact,
+                cache: {parts: parts, pin: pin || nil}.compact,
                 options: {**reply, include_usage: stream_options['include_usage'], reuse: flag.('cache_prompt', true), seed: seed, stops: stops,
                           effort: effort, thinking: thinking, budget: budget, passes: passes, control: control, guided: guided,
                           single_call: single,
@@ -668,7 +673,7 @@ module Citron
                   decode_ms: account[:decode_ms].round, decode_per_second: stats[:predicted_per_second].to_f.round(1),
                   cache_path: stats[:cache_path], cache_reason: stats[:cache_reason], cache_diverged_at: stats[:cache_diverged_at],
                   cache_restored_at: stats[:cache_restored_at], cache_part: stats[:cache_part], cache_cause: stats[:cache_cause],
-                  cache_lost_tokens: stats[:cache_lost_tokens], history_tokens: cache&.history, discarded_tokens: cache&.discarded,
+                  cache_lost_tokens: stats[:cache_lost_tokens], cache_held_ms: stats[:cache_held_ms]&.round, history_tokens: cache&.history, discarded_tokens: cache&.discarded,
                   openings: (entry[:openings] unless entry[:openings].to_h.empty?), tokenize_ms: entry[:tokenize_ms], draft_n: stats[:draft_n], draft_accepted: stats[:draft_n_accepted],
                   draft_batched_n: stats[:draft_batched_n], loop_passes: (entry[:loop_passes] if entry[:loop_passes].to_i > 1),
                   **time.except(:duration_ms, :queue_ms, :prefill_ms, :decode_ms), **reply_fields(entry[:timings])}.compact

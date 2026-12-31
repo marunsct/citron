@@ -170,7 +170,8 @@ class CacheServerTest < Minitest::Test
       reply = rig.post('/v1/completions', {prompt: words('bare', 3000), n_predict: 0, citron: {cache_pin: true}})
       assert_equal store.pins.last.tokens.size, reply.json.dig('timings', 'cache_pinned_tokens')
 
-      {'citron.cache_pin'=>[{citron: {cache_pin: 1}, n_predict: 0}, {citron: {cache_pin: true}}, {citron: {cache_pin: true}, max_tokens: 5}],
+      {'citron.cache_pin'=>[*[0, -5, 1.5, '8', [], {}].map { |pin| {citron: {cache_pin: pin}, n_predict: 0} },
+                            {citron: {cache_pin: true}}, {citron: {cache_pin: true}, max_tokens: 5}, {citron: {cache_pin: 4000}}],
        'citron'=>[{citron: 'pin', n_predict: 0}], nil=>[{max_tokens: 0}, {citron: {cache_pin: false}, max_tokens: 0}]}.each do |param, bodies|
         bodies.each do |body|
           reply = rig.chat(**body)
@@ -181,6 +182,52 @@ class CacheServerTest < Minitest::Test
       assert_equal 200, rig.chat(n_predict: 0, citron: {other: 1}).code
     end
     serve { |rig,| assert_equal 0, rig.chat(n_predict: 0, citron: {cache_pin: true}).json.dig('timings', 'cache_pinned_tokens') }
+  end
+
+  # The agents' prompts part inside the message that opens them, where a pin of
+  # whole messages would serve none.
+  def test_a_client_pins_so_many_tokens_of_a_message
+    documents = words('document', 3000)
+    agent = ->(task) { [msg('system', 'Rules.'), msg('user', "#{documents}\n#{task}")] }
+    [nil, 2048].each do |grid|
+      serve(cache: {pins: 2, stable: grid}) do |rig, targets,|
+        assert_includes rig.get('/props').json.dig('citron', 'features'), 'cache_pin_tokens'
+        prompt = rig.post('/apply-template', {messages: agent.('First.'), tools: TOOLS}).json['prompt']
+        shared = rig.post('/tokenize', {content: prompt[0, prompt.index(documents)+documents.size]}).json['tokens'].size-1
+        pin = lambda do |asked|
+          rig.chat(messages: agent.('First.'), tools: TOOLS, n_predict: 0, citron: {cache_pin: asked}).json.dig('timings', 'cache_pinned_tokens')
+        end
+        at = grid ? shared/grid*grid : shared
+        assert_equal at, pin.(shared)
+        # No more of the prompt was read than is pinned.
+        assert_equal at, targets.sum(&:prefilled)
+        assert_equal ['pin', at], read(rig, agent.('Second.'), key: 'second', tools: TOOLS).values_at('cache_path', 'cache_n')
+        # Too few to be worth a pin, and more than there are.
+        before = targets.sum(&:prefilled)
+        assert_equal 0, pin.(1000)
+        assert_operator targets.sum(&:prefilled)-before, :<=, 1000
+        assert_equal pin.(true), pin.(1_000_000)
+      end
+    end
+  end
+
+  # Agents that start at once, with nothing pinned for them (--hold-openings).
+  def test_a_fan_out_reads_its_opening_once
+    shared = [msg('system', words('rule', 2000)), msg('user', words('context', 400))]
+    serve(cache: {pins: 2, stable: 2048, hold: 30}, parallel: 4) do |rig, targets,|
+      # A GPU takes its time.
+      read(rig, [msg('user', 'Hi')], key: 'first')
+      targets.first.define_singleton_method(:prefill) { |ids, &block| sleep(0.05).then { super(ids, &block) } }
+      before = targets.first.prefilled
+      timings = Array.new(4) { |i| Thread.new { read(rig, shared+[msg('user', "Part #{i}.")], key: "agent#{i}") } }.map(&:value)
+      waited, reading = timings.partition { |t| t['cache_held_ms'] }
+      assert_equal [3, ['pin'], 0], [waited.size, waited.map { |t| t['cache_path'] }.uniq, reading.first['cache_n']]
+      pinned = waited.first['cache_n']
+      assert_operator pinned, :>=, 6144
+      assert_operator targets.first.prefilled-before, :<, pinned+4*2100
+      assert_includes rig.get('/metrics').body, "citron_prompt_cache_opening_holds_total 3\n"
+      assert_equal 3, rig.app.request_log.records.count { |record| record['cache_held_ms'].to_i.positive? }
+    end
   end
 
   # A request that loses its GPU runs again on the other one: there it reads

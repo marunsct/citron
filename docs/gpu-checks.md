@@ -55,8 +55,8 @@ diagnostics/check-loop-on-request --gpu $GPU $ADAPTER $MODEL
 
 ## Agents that share a cache key or a pinned opening
 
-Minutes: 10
-Pass: it exits 0; every line says SAME, and the protected stage returns with fewer than 2400 tokens to prefill, the other one with more than 20000.
+Minutes: 12
+Pass: it exits 0; every line says SAME, and the protected stage returns with fewer than 2400 tokens to prefill, the other one with more than 20000. Of two agents that start at once, the second prefills fewer than 3600.
 
 ```sh
 diagnostics/check-shared-cache --gpu $GPU --draft $DRAFT $MODEL

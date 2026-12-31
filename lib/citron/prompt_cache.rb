@@ -33,7 +33,9 @@ module Citron
     # layout: sizes that tie the bytes to the graphs that wrote them; every
     # replica of a server records the same graphs, so any can resume it.
     # prompt_end: tokens of its last prompt; those after are the reply.
-    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned, :layout, :prompt_end)
+    # origin: why a pin was made (SessionStore#pin): :asked by a client,
+    # :parted where two conversations parted, nil at a place that two passed.
+    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned, :layout, :prompt_end, :origin)
     # Spare sets of recurrent-state strings kept for the next snapshot.
     # Filling fresh 60 MB allocations costs several times the copy itself.
     STATE_POOL = 2
@@ -118,10 +120,12 @@ module Citron
     # where a checkpoint interval has more: a multiple of the prefill batch, so
     # that the dispatches are the same ones. With a grid, every grid point is
     # such a pause already.
+    # hold: seconds that a new conversation waits at most for a request in
+    # another slot to read the opening they share (#await_opening); 0 for none.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil, sync: false,
                    draft_batch_adapt: false, batch_speculate: false, pins: 0, share: true, stable: nil, draft_window: false,
-                   loop_context: nil, loop_draft: true, protect: true, draft_copy: false, prefill_turn: nil)
+                   loop_context: nil, loop_draft: true, protect: true, draft_copy: false, prefill_turn: nil, hold: 0)
       raise ArgumentError, 'draft-copy needs a drafter: add --draft FILE' if draft_copy && !draft
       # Each slot's index of its conversation, made by its first request.
       @copy_drafts = Array.new(slots) if draft_copy
@@ -155,6 +159,8 @@ module Citron
       # Spill files pack each range once, so they cannot grow a copy in place.
       @sync = sync && !@file_backed
       @pin_limit = @file_backed ? 0 : pins
+      raise ArgumentError, 'hold-openings needs --pin-prefixes and --cache-storage ram' if hold.positive? && !@pin_limit.positive?
+      @hold = hold*1000.0
       # share: copy openings across keys (#adopt) and pin where two parted.
       @share = share && !@file_backed
       @protect = protect && !@file_backed
@@ -262,6 +268,10 @@ module Citron
       @prompt_ends = Array.new(@slots)
       @prompts = Array.new(@slots)
       @running = [].freeze
+      # Per slot: the end of the piece of its prompt being read, and where in
+      # it other requests wait for it to come by (#await_opening).
+      @read_to = Array.new(@slots)
+      @awaited = Array.new(@slots) { [] }
       # Per slot: its Shadow, and the lowest position rewritten since the
       # shadow last caught up (nil: nothing).
       @shadows = Array.new(@slots)
@@ -494,6 +504,7 @@ module Citron
       timings.slot = slot if timings.respond_to?(:slot=)
       Profile.time('turn/activate') { activate(slot) }
       Profile.time('turn/change passes') { set_loops(slot, loops, key) }
+      held = await_opening(slot, key, ids, loops, pause, graphs) if @hold.positive? && pause && reuse && !copy
       @target.sampling = sampling
       # A failure of the caller's block says nothing about the device state.
       caller_error = nil
@@ -526,6 +537,7 @@ module Citron
       # Other requests plan their own during this one's pauses.
       opening = pin.positive? ? pin : @opening
       outcome = @outcome
+      outcome.held = held
       Profile.time('turn/rewind') do
         unless position == @target.position
           target_state, draft_state = saved_state(@checkpoints[position])
@@ -551,9 +563,11 @@ module Citron
           stop = [boundary, (pos / SPACING + 1) * SPACING].min
           fine = (pos / FINE_SPACING + 1) * FINE_SPACING
           stop = fine if fine < stop && fine >= boundary - FINE_WINDOW
-          # Where this prompt parts from another key's conversation (#maybe_pin).
-          stop = opening if opening && opening > pos && opening < stop
+          # Where this prompt parts from another key's conversation (#maybe_pin),
+          # or another request's from it.
+          stop = [opening, *@awaited[slot]].select { |n| n && n > pos && n < stop }.min || stop
         end
+        @read_to[slot] = stop
         # Everything before the window falls out of the drafter's sliding
         # window. With a grid the drafter takes every token instead, so that
         # what a checkpoint saves does not depend on this prompt's length,
@@ -577,15 +591,17 @@ module Citron
             end
           end
         end
-        if checkpoint?(stop, boundary, limit, opening)
-          Profile.time('turn/checkpoint') { checkpoint(stop, ids, opening) }
+        ends = [opening, *@awaited[slot]].compact
+        shared = ends.include?(stop) ? stop : ends.max
+        if checkpoint?(stop, boundary, limit, shared)
+          Profile.time('turn/checkpoint') { checkpoint(stop, ids, shared, asked: pin.positive? && stop == pin) }
         end
         yield_gpu.call if @target.position < boundary
       end
       if copy
         # Served whole from the cache, the prompt never stopped to be pinned.
-        checkpoint(pin, ids, pin) if pin.positive? && !@store.pinned?(ids.first(pin), layout)
-        outcome.pinned = pin.positive? && @store.pinned?(ids.first(pin), layout) ? pin : 0
+        checkpoint(pin, ids, pin, asked: true) if pin.positive? && !@store.pinned?(ids.first(pin), layout)
+        outcome.pinned = pin.positive? && @store.ask_pin(ids.first(pin), layout) ? pin : 0
       end
       if limit.zero?
         timings&.finish_prompt
@@ -682,6 +698,78 @@ module Citron
          (stop % FINE_SPACING == 0 && stop >= boundary - FINE_WINDOW))
     end
 
+    # Before the prompt ids of a new conversation is read in slot: while a
+    # request in another slot of this GPU is still reading an opening that ids
+    # shares, and the cache holds OPENING_MIN tokens less of it, wait for that
+    # one to come to where they part. It pins the opening there, and this
+    # request then starts from the pin like any other. Returns the milliseconds
+    # that took, nil if there was nothing to wait for.
+    #
+    # The slot stands idle meanwhile, where it would have read the same tokens
+    # by turns with the other request; so both are done sooner. Only a request
+    # that waits for nothing any more is waited for (@prompts), so there is
+    # always one that goes on. If it fails or is cancelled, the first of those
+    # that wait reads the opening and the others wait for that one. None waits
+    # for longer than @hold in all.
+    private def await_opening(slot, key, ids, loops, pause, graphs)
+      started = nil
+      clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) }
+      while (reader, position = opening_being_read(slot, key, ids, loops))
+        started ||= clock.call
+        break if clock.call-started >= @hold
+        # The conversation that the slot held may be asked for while this waits.
+        unless slot_tokens(slot).empty?
+          park
+          empty_slot(slot)
+          publish
+        end
+        @drafter&.flush_injection
+        prompt, awaited = @prompts[reader], @awaited[reader]
+        awaited << position
+        begin
+          while clock.call-started < @hold
+            Profile.away { pause.call }
+            raise Stale, 'GPU state was reset by another request' unless @lifetime.equal?(graphs)
+            break unless @prompts[reader].equal?(prompt) && slot_tokens(reader).size < position
+          end
+        ensure
+          awaited.delete_at(awaited.index(position))
+        end
+        activate(slot)
+      end
+      return unless started
+      @store.stats.count(:opening_holds)
+      clock.call-started
+    end
+
+    # The slot of a request that has yet to read what most its prompt and ids
+    # share, and how many tokens those are; nil if the cache serves ids nearly
+    # as many, or could not pin them. slot, the live one, is the request's own.
+    private def opening_being_read(slot, key, ids, loops)
+      boundary = ids.size-1
+      return if boundary < OPENING_MIN
+      shared, reader = (0...@slots).filter_map do |s|
+        prompt = @prompts[s]
+        next if s == slot || !prompt || !@read_to[s] || loops(s) != loops || prompt.size <= OPENING_MIN || prompt[OPENING_MIN-1] != ids[OPENING_MIN-1]
+        n = [SessionStore.common_prefix(prompt, ids), boundary, prompt.size-1].min
+        n -= n % @grid if @grid
+        # Of the piece it is reading now, only the end can still be pinned.
+        [n, -s] if n >= [OPENING_MIN, @read_to[s]].max && n > slot_tokens(s).size
+      end.max
+      return unless shared && ids.first(shared).none?(&:negative?)
+      return unless pin_bytes(shared) <= @store.budget/4 && @store.takes_pin?(shared, @pin_limit)
+      [-reader, shared] if shared-served(key, ids, boundary, shared-OPENING_MIN) >= OPENING_MIN
+    end
+
+    # Whether the cache serves ids more than least tokens already: how many
+    # then, or least.
+    private def served(key, ids, boundary, least)
+      from = ->(tokens, checkpoints) { match(tokens, checkpoints, ids, boundary).last if tokens.size > least && tokens[least] == ids[least] }
+      best = [least, (from.(@target.tokens, @checkpoints) if key == @key).to_i, @store.pin_for(ids, least, boundary, layout)&.tokens&.size.to_i].max
+      _, position = @store.donor(key, best, layout, siblings: true) { |entry| from.(entry.tokens, entry.checkpoints) if @share || entry.key == key }
+      position || best
+    end
+
     # Let go of the background copies that the store dropped for room, often
     # for another GPU: it no longer counts their rows (up to 1.9 GB each).
     private def forget_dropped_shadows
@@ -707,6 +795,7 @@ module Citron
     # Slot s now runs the prompt ids (nil: none).
     private def run_prompt(s, ids)
       @prompts[s] = ids
+      @read_to[s] = nil
       @running = @prompts.each_with_index.filter_map { |prompt, i| [prompt, loops(i)].freeze if prompt }.freeze
     end
 
@@ -1462,14 +1551,15 @@ module Citron
       size
     end
 
-    # At a checkpoint every SPACING tokens: once two conversations that go
-    # on differently have reached this one with the same opening, keep the
+    # At a checkpoint every SPACING tokens: once two conversations have
+    # reached this one with the same opening (SessionStore#sighted), keep the
     # opening as a pin. Prefill always stops at these positions, so a pin
     # holds exactly what prefilling the opening would.
     #
     # An opening where this prompt parts from another key's conversation
     # (#plan_opening) is pinned at once: two conversations already share it.
-    private def maybe_pin(position, ids, planned)
+    # So is one that a client asked for.
+    private def maybe_pin(position, ids, planned, asked: false)
       opening = position == planned
       return unless @pin_limit.positive? && ids && position.positive? && (opening || position % SPACING == 0) && ids.size > position
       return unless @target.tokens.size == position && @target.respond_to?(:kv_bytes)
@@ -1478,23 +1568,23 @@ module Citron
       return unless @target.tokens == prefix
       # Image placeholders are equal for different images.
       return if prefix.any?(&:negative?)
-      # The rest of the prompt tells conversations apart. (One conversation
-      # prefilled again at a later turn counts as another: harmless, as
-      # its opening is then worth keeping too.)
-      return unless opening || @store.sighted(prefix, ids[position..].hash, @pin_limit, layout)
-      pinned = pin_live(position, prefix)
+      # The key tells conversations apart, or without one the rest of the prompt.
+      return unless opening || @store.sighted(prefix, ids[position..].hash, @pin_limit, layout, @key)
+      pinned = pin_live(position, prefix, *((asked ? :asked : :parted) if opening))
       @store.stats.count(:opening_pins) if opening && pinned
     end
 
+    private def pin_bytes(position) = @target.kv_bytes(position) + state_bytes + position*8
+
     # Pin prefix, the first position tokens of the live conversation, from
-    # its checkpoint there. Whether the store took it.
-    private def pin_live(position, prefix)
-      bytes = @target.kv_bytes(position) + state_bytes + position*8
-      return false if bytes > @store.budget/4
+    # its checkpoint there. origin: see Parked. Whether the store took it.
+    private def pin_live(position, prefix, origin = nil)
+      bytes = pin_bytes(position)
+      return false if bytes > @store.budget/4 || (origin != :asked && !@store.takes_pin?(position, @pin_limit))
       kv = []
       Profile.time('turn/pin') { @target.transfer_kv(position,kv) }
       target, draft = @checkpoints.fetch(position)
-      @store.pin(Parked.new(nil,prefix,kv,target,draft,{},bytes,false,layout), @pin_limit, self)
+      @store.pin(Parked.new(nil,prefix,kv,target,draft,{},bytes,false,layout,nil,origin), @pin_limit, self)
     end
 
     # Pin the first position tokens of ids from an idle conversation in a slot
@@ -1507,7 +1597,7 @@ module Citron
       end
       return unless slot && @target.respond_to?(:kv_bytes)
       activate(slot)
-      @store.stats.count(:opening_pins) if !@store.pinned?(opening, layout) && pin_live(position, opening)
+      @store.stats.count(:opening_pins) if !@store.pinned?(opening, layout) && pin_live(position, opening, :asked)
     end
 
     # keep_live: park the live conversation even if it has entry's key
@@ -1728,7 +1818,8 @@ module Citron
       kept.drop(1)
     end
 
-    def checkpoint(position, ids = nil, opening = nil)
+    # opening: a position to pin at (#maybe_pin), asked: by a client.
+    def checkpoint(position, ids = nil, opening = nil, asked: false)
       kept = @checkpoints.select { |n,_| n % SPACING == 0 || n >= position - FINE_WINDOW }
       bytes = state_bytes
       budget = @store.budget
@@ -1749,7 +1840,7 @@ module Citron
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = snapshot
-      maybe_pin(position, ids, opening)
+      maybe_pin(position, ids, opening, asked: asked)
     end
   end
 end
