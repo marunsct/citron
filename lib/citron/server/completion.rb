@@ -146,7 +146,7 @@ module Citron
                 # A request that changes these shares no prefix with the previous one.
                 header: ([sampling.header_effort, conversation.tools].hash if chat),
                 loops: loops, extensions: extensions, priority: priority, need: (tokens_needed(data, ids, limit) if loops == 1), steered: steered,
-                cache: {parts: parts, pin: (pin_position(ids, parts) if pin)}.compact,
+                cache: {parts: parts, pin: (pin_position(ids, parts, pin) if pin)}.compact,
                 options: {**reply, include_usage: stream_options['include_usage'], reuse: flag.('cache_prompt', true), seed: seed, stops: stops,
                           effort: effort, thinking: thinking, budget: budget, passes: passes, control: control, guided: guided,
                           single_call: single,

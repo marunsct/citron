@@ -20,7 +20,7 @@ What the endpoints are, which fields a request may have, what can go wrong and w
 | `GET /admin/gpus`, `POST /admin/gpus/INDEX/drain`, `/resume` | [GPUs](#gpus) |
 | `GET /dashboard`, `/stats`, `/stats/...`, `/metrics` | [observability.md](observability.md) |
 
-A feature that a client should look for before it uses it is named in `citron.features` of `GET /props`: `admin_gpus`, `cache_pin`, `cache_release`, `control`, `guided_output`, `messages`, `priority`, `responses`, `tokenize`.
+A feature that a client should look for before it uses it is named in `citron.features` of `GET /props`: `admin_gpus`, `cache_pin`, `cache_pin_tokens`, `cache_release`, `control`, `guided_output`, `messages`, `priority`, `responses`, `tokenize`.
 
 ## Fields of a request
 
@@ -42,7 +42,7 @@ For `POST /v1/chat/completions`; `/v1/completions` takes the same with `prompt` 
 | `citron.priority` (or the header `X-Citron-Priority`), `service_tier` | Its [place in line](#priority) |
 | `parallel_tool_calls` | `false` ends the reply after [one tool call](#shorter-replies-than-the-model-would-give), with `--honor-parallel-tool-calls`. Otherwise ignored |
 | `user`, `citron.label` | A [label](#request-names) |
-| `citron.cache_pin` | [Pin this opening](#pin-an-opening-before-a-fan-out) |
+| `citron.cache_pin` | [Pin this opening](#pin-an-opening-before-a-fan-out): `true`, or its number of tokens |
 | `return_progress`, `timings_per_token` | As llama-server's: progress of a stream's prompt, and `timings` in every chunk |
 
 **Refused**, with `unsupported_parameter` and the field in `param`: `n` other than 1, `logprobs`, `logit_bias`, `echo`, `suffix`, a `frequency_penalty` other than 0, `continue_final_message`, and `add_generation_prompt: false`.
@@ -175,7 +175,7 @@ Requests wait for a slot in arrival order. A client may say that one is more or 
 
 ## Prompt cache
 
-Citron keeps each conversation's cache under its `prompt_cache_key` (or the `x-conversation-id` header). The two calls here let a harness tell it what it knows. Both are citron's own: look for `cache_release` and `cache_pin` in `citron.features` of `GET /props` before using them. Nothing changes for a client that uses neither.
+Citron keeps each conversation's cache under its `prompt_cache_key` (or the `x-conversation-id` header). The two calls here let a harness tell it what it knows. Both are citron's own: look for `cache_release`, `cache_pin` and `cache_pin_tokens` in `citron.features` of `GET /props` before using them. Nothing changes for a client that uses neither.
 
 ### Release a finished conversation
 
@@ -201,9 +201,17 @@ Agents that start at the same time with the same opening each prefill it. To pre
 
 `max_tokens: 0` works too, only together with `cache_pin`. The server reads the prompt up to the reply's turn, pins it, and answers without generating. Then start the agents: with any key, on any GPU, each begins at the pin. A `prompt_cache_key` on the request itself changes nothing: the pin belongs to no key, and a conversation of that key which already holds the opening stays as it is.
 
+Where the shared text is only the start of a message, such as documents with each agent's task after them, say how many tokens to pin (`cache_pin_tokens` in `citron.features`):
+
+```json
+{"messages": [...], "tools": [...], "n_predict": 0, "citron": {"cache_pin": 30000}}
+```
+
+The server reads and pins no more than that, counted from the start of the prompt, tools and system message included. More than the prompt has stands for `true`. To count, cut the text of `POST /apply-template` where the agents' prompts part and send it to `POST /tokenize`. The last token there may belong to the next word in the full prompt, so ask for one less, or leave it to the grid of `--stable-prefill`.
+
 * `timings.cache_pinned_tokens` says how many tokens the pin holds. 0 means there is none: the server has no room for pins (`--pin-prefixes`, 0 by default), the opening is shorter than 1024 tokens or holds an image, or its pin would take more than a quarter of the cache.
 * Under `--stable-prefill` the pin ends at the last grid point, and each agent prefills the rest.
-* An agent starts from the pin only if its prompt begins with all of it. Share whole messages, with the same tools and reasoning effort; text added to the end of a shared message does not match.
+* An agent starts from the pin only if its prompt begins with all of it. Share whole messages, with the same tools and reasoning effort; text added to the end of a shared message does not match, unless the pin ends before it.
 * Beyond `--pin-prefixes`, pins that the server made itself go first, and then the one that a client asked for and that was not used for longest.
 
 ### Why a prompt missed the cache
