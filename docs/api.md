@@ -204,7 +204,7 @@ Agents that start at the same time with the same opening each prefill it. To pre
 * `timings.cache_pinned_tokens` says how many tokens the pin holds. 0 means there is none: the server has no room for pins (`--pin-prefixes`, 0 by default), the opening is shorter than 1024 tokens or holds an image, or its pin would take more than a quarter of the cache.
 * Under `--stable-prefill` the pin ends at the last grid point, and each agent prefills the rest.
 * An agent starts from the pin only if its prompt begins with all of it. Share whole messages, with the same tools and reasoning effort; text added to the end of a shared message does not match.
-* A pin is dropped when others are used more recently, beyond `--pin-prefixes`.
+* Beyond `--pin-prefixes`, pins that the server made itself go first, and then the one that a client asked for and that was not used for longest.
 
 ### Why a prompt missed the cache
 

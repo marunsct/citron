@@ -33,7 +33,9 @@ module Citron
     # layout: sizes that tie the bytes to the graphs that wrote them; every
     # replica of a server records the same graphs, so any can resume it.
     # prompt_end: tokens of its last prompt; those after are the reply.
-    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned, :layout, :prompt_end)
+    # origin: why a pin was made (SessionStore#pin): :asked by a client,
+    # :parted where two conversations parted, nil at a place that two passed.
+    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned, :layout, :prompt_end, :origin)
     # Spare sets of recurrent-state strings kept for the next snapshot.
     # Filling fresh 60 MB allocations costs several times the copy itself.
     STATE_POOL = 2
@@ -576,14 +578,14 @@ module Citron
           end
         end
         if checkpoint?(stop, boundary, limit, opening)
-          Profile.time('turn/checkpoint') { checkpoint(stop, ids, opening) }
+          Profile.time('turn/checkpoint') { checkpoint(stop, ids, opening, asked: pin.positive?) }
         end
         yield_gpu.call if @target.position < boundary
       end
       if copy
         # Served whole from the cache, the prompt never stopped to be pinned.
-        checkpoint(pin, ids, pin) if pin.positive? && !@store.pinned?(ids.first(pin), layout)
-        outcome.pinned = pin.positive? && @store.pinned?(ids.first(pin), layout) ? pin : 0
+        checkpoint(pin, ids, pin, asked: true) if pin.positive? && !@store.pinned?(ids.first(pin), layout)
+        outcome.pinned = pin.positive? && @store.ask_pin(ids.first(pin), layout) ? pin : 0
       end
       if limit.zero?
         timings&.finish_prompt
@@ -1460,14 +1462,15 @@ module Citron
       size
     end
 
-    # At a checkpoint every SPACING tokens: once two conversations that go
-    # on differently have reached this one with the same opening, keep the
+    # At a checkpoint every SPACING tokens: once two conversations have
+    # reached this one with the same opening (SessionStore#sighted), keep the
     # opening as a pin. Prefill always stops at these positions, so a pin
     # holds exactly what prefilling the opening would.
     #
     # An opening where this prompt parts from another key's conversation
     # (#plan_opening) is pinned at once: two conversations already share it.
-    private def maybe_pin(position, ids, planned)
+    # So is one that a client asked for.
+    private def maybe_pin(position, ids, planned, asked: false)
       opening = position == planned
       return unless @pin_limit.positive? && ids && position.positive? && (opening || position % SPACING == 0) && ids.size > position
       return unless @target.tokens.size == position && @target.respond_to?(:kv_bytes)
@@ -1476,23 +1479,25 @@ module Citron
       return unless @target.tokens == prefix
       # Image placeholders are equal for different images.
       return if prefix.any?(&:negative?)
-      # The rest of the prompt tells conversations apart. (One conversation
-      # prefilled again at a later turn counts as another: harmless, as
-      # its opening is then worth keeping too.)
-      return unless opening || @store.sighted(prefix, ids[position..].hash, @pin_limit, layout)
-      pinned = pin_live(position, prefix)
+      # The longer pin that this prompt is about to make would replace it.
+      return if !opening && planned && planned > position && pin_bytes(planned) <= @store.budget/4
+      # The key tells conversations apart, or without one the rest of the prompt.
+      return unless opening || @store.sighted(prefix, ids[position..].hash, @pin_limit, layout, @key)
+      pinned = pin_live(position, prefix, *((asked ? :asked : :parted) if opening))
       @store.stats.count(:opening_pins) if opening && pinned
     end
 
+    private def pin_bytes(position) = @target.kv_bytes(position) + state_bytes + position*8
+
     # Pin prefix, the first position tokens of the live conversation, from
-    # its checkpoint there. Whether the store took it.
-    private def pin_live(position, prefix)
-      bytes = @target.kv_bytes(position) + state_bytes + position*8
-      return false if bytes > @store.budget/4
+    # its checkpoint there. origin: see Parked. Whether the store took it.
+    private def pin_live(position, prefix, origin = nil)
+      bytes = pin_bytes(position)
+      return false if bytes > @store.budget/4 || (origin != :asked && !@store.takes_pin?(position, @pin_limit))
       kv = []
       Profile.time('turn/pin') { @target.transfer_kv(position,kv) }
       target, draft = @checkpoints.fetch(position)
-      @store.pin(Parked.new(nil,prefix,kv,target,draft,{},bytes,false,layout), @pin_limit, self)
+      @store.pin(Parked.new(nil,prefix,kv,target,draft,{},bytes,false,layout,nil,origin), @pin_limit, self)
     end
 
     # Pin the first position tokens of ids from an idle conversation in a slot
@@ -1505,7 +1510,7 @@ module Citron
       end
       return unless slot && @target.respond_to?(:kv_bytes)
       activate(slot)
-      @store.stats.count(:opening_pins) if !@store.pinned?(opening, layout) && pin_live(position, opening)
+      @store.stats.count(:opening_pins) if !@store.pinned?(opening, layout) && pin_live(position, opening, :asked)
     end
 
     # keep_live: park the live conversation even if it has entry's key
@@ -1726,7 +1731,8 @@ module Citron
       kept.drop(1)
     end
 
-    def checkpoint(position, ids = nil, opening = nil)
+    # opening: a position to pin at (#maybe_pin), asked: by a client.
+    def checkpoint(position, ids = nil, opening = nil, asked: false)
       kept = @checkpoints.select { |n,_| n % SPACING == 0 || n >= position - FINE_WINDOW }
       bytes = state_bytes
       budget = @store.budget
@@ -1747,7 +1753,7 @@ module Citron
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = snapshot
-      maybe_pin(position, ids, opening)
+      maybe_pin(position, ids, opening, asked: asked)
     end
   end
 end

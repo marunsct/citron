@@ -190,7 +190,7 @@ class DiskTierTest < Minitest::Test
     with_cache(disk, pins: 2) do |c|
       warm(c, opening + [1,2,3], 'A')
       warm(c, opening + [4,5,6], 'B')
-      assert_equal 2, c.store.pins.size # 8192 and 16384
+      assert_equal [16_384], c.store.pins.map { |pin| pin.tokens.size }
       c.store.persist(deadline)
     end
     with_cache(disk, pins: 2) do |c|

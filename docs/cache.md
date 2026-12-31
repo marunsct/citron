@@ -35,7 +35,15 @@ Near the end of each prompt (the last 16,384 tokens) the state is saved every 2,
 
 A new conversation starts from another one that is parked and opens the same way, up to the last saved state that both share (`cache_path` is `shared`). `--no-share-prefixes` turns this off.
 
-`--pin-prefixes N` (0 by default) also keeps up to N openings for good, such as a long system prompt with its tools. An opening is pinned at a multiple of 8,192 tokens once two conversations that go on differently have both computed it. Where a new conversation shares at least 2,048 tokens with one of another key, the place where they part is pinned at once. Up to 3N shorter openings of 2,048, 4,096 and 6,144 tokens are kept besides. Any conversation on any GPU then starts there, with or without a key. The result is the same as computing it. To pin an opening before agents start with it, see [api.md](api.md#pin-an-opening-before-a-fan-out).
+`--pin-prefixes N` (0 by default) also keeps up to N openings for good, such as a long system prompt with its tools. An opening is pinned at a multiple of 8,192 tokens once conversations of two keys have both computed it. Where a new conversation shares at least 2,048 tokens with one of another key, the place where they part is pinned at once. Up to 3N shorter openings of 2,048, 4,096 and 6,144 tokens are kept besides. Any conversation on any GPU then starts there, with or without a key. The result is the same as computing it. To pin an opening before agents start with it, see [api.md](api.md#pin-an-opening-before-a-fan-out).
+
+Which pins take the N places:
+
+* A conversation that is read again, after a rewrite or because it was dropped, does not count as a second one. That needs a key: without one, two prompts that go on differently after the opening count as two conversations.
+* A long opening takes one place. Its pin replaces those at multiples of 8,192 tokens inside it, but not those where conversations parted, since others start there.
+* The pin that was not used for longest goes first. Those that a client asked for go after all others, so N of them leave no place for the server's own choice.
+
+So N should cover the long openings in use at one time, such as the number of runs times the number of tool lists.
 
 ## The same reply for the same prompt
 

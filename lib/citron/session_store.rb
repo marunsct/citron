@@ -185,26 +185,55 @@ module Citron
     attr_reader :pins
 
     # A conversation reached a checkpoint at prefix (tokens), followed by
-    # tokens hashing to next. True once another conversation, followed by
-    # something else, did too and no pin holds this prefix yet: the caller
-    # then pins it. Openings computed for another layout do not count.
-    def sighted(prefix, next_hash, limit, layout = nil)
+    # tokens hashing to next. True once another conversation did too and no
+    # pin holds this prefix yet: the caller then pins it. Openings computed
+    # for another layout do not count.
+    #
+    # A long opening takes one of few places, so there a conversation is what
+    # its key says: one that is read again after a rewrite or an eviction is
+    # still the same. Without a key, or for a short opening, which agents of
+    # one key may share, it is what follows: two that go on differently are
+    # two. So clients that send no key share openings as well, and one of
+    # their conversations that is read again, longer by then, counts twice.
+    def sighted(prefix, next_hash, limit, layout = nil, key = nil)
       @lock.synchronize do
         return false if limit.zero? || @pins.any? { |pin| pin.tokens.size == prefix.size && same_layout?(pin.layout, layout) && pin.tokens == prefix }
         seen = (@sightings[[prefix.size, prefix.hash, layout]] ||= [])
-        seen << next_hash unless seen.include?(next_hash)
+        who = small?(prefix) ? next_hash : key || next_hash
+        seen << who unless seen.include?(who)
         @sightings.shift while @sightings.size > SIGHTINGS
-        seen.size >= 2
+        seen.size >= 2 && takes_pin?(prefix.size, limit)
       end
+    end
+
+    # Whether a pin of size tokens that no client asked for would stay: it goes
+    # before those that one asked for (#drop_pins).
+    def takes_pin?(size, limit)
+      small = size < SMALL_PIN
+      @lock.synchronize { @pins.count { |pin| pin.origin == :asked && small?(pin.tokens) == small } < (small ? limit*SMALL_PINS : limit) }
+    end
+
+    # A client asks for a pin that may be here already. Whether it is.
+    def ask_pin(prefix, layout)
+      @lock.synchronize { @pins.select { |pin| same_layout?(pin.layout, layout) && pin.tokens == prefix }.each { |pin| pin.origin = :asked }.any? }
     end
 
     # Whether a pin made for layout holds exactly prefix.
     def pinned?(prefix, layout) = @lock.synchronize { @pins.any? { |pin| same_layout?(pin.layout, layout) && pin.tokens == prefix } }
 
-    # Add a pin if it fits the budget (dropping shadows and older pins).
+    # Add a pin if it fits the budget (dropping shadows and older pins). A long
+    # one takes the place of the pins inside it that were made on the way
+    # (PromptCache#maybe_pin): who starts with all of it needs none of them.
+    # Those where conversations parted, or that a client asked for, stay.
     def pin(entry, limit, cache)
       @lock.synchronize do
-        @pins.delete_if { |pin| same_layout?(pin.layout, entry.layout) && pin.tokens == entry.tokens }
+        same, others = @pins.partition { |pin| same_layout?(pin.layout, entry.layout) && pin.tokens == entry.tokens }
+        entry.origin = :asked if same.any? { |pin| pin.origin == :asked }
+        inside = small?(entry.tokens) ? [] : others.select { |pin| on_the_way?(pin, entry) }
+        (same+inside).each do |pin|
+          @pins.delete_if { |other| other.equal?(pin) }
+          @released += pin.bytes
+        end
         @pins << entry
         @sightings.delete([entry.tokens.size, entry.tokens.hash, entry.layout])
         live = cache.respond_to?(:live_checkpoint_bytes) ? cache.live_checkpoint_bytes : 0
@@ -215,12 +244,22 @@ module Citron
     end
 
     private def same_layout?(a, b) = a.nil? || b.nil? || a == b
+    private def small?(tokens) = tokens.size < SMALL_PIN
+
+    # Whether pin holds an earlier part of longer, up to a multiple of SPACING,
+    # and was made there only because conversations passed it.
+    private def on_the_way?(pin, longer)
+      size = pin.tokens.size
+      pin.origin.nil? && size >= SMALL_PIN && (size % PromptCache::SPACING).zero? && size < longer.tokens.size &&
+        same_layout?(pin.layout, longer.layout) && longer.tokens.first(size) == pin.tokens
+    end
 
     # Drop the least recently used pins beyond limit long ones and
-    # SMALL_PINS*limit short ones (under the lock), yielding for each.
+    # SMALL_PINS*limit short ones (under the lock), yielding for each. Those
+    # that a client asked for go last.
     private def drop_pins(limit)
       [[false, limit], [true, limit*SMALL_PINS]].each do |small, most|
-        group = @pins.select { |pin| (pin.tokens.size < SMALL_PIN) == small }
+        group = @pins.select { |pin| small?(pin.tokens) == small }.partition { |pin| pin.origin != :asked }.flatten(1)
         group.first([group.size-most, 0].max).each do |pin|
           @pins.delete(pin)
           @released += pin.bytes
