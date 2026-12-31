@@ -64,6 +64,16 @@ wait_for = lambda do |what, &ready|
 end
 state = ->(name) { wait_for.("#{name} GPU #{last}") { (gpu = report.call)['state'] == name && gpu } }
 
+# Each short request below leaves a conversation of its own in the cache. By
+# number (--cache-sessions, 4 for each GPU by default) they would push out the
+# one that is watched in a few seconds, drained or not; by size they do not.
+extra = ['--cache-sessions', 'auto', *extra] unless extra.any? { |arg| arg.start_with?('--cache-sessions') }
+# The conversations that the cache dropped so far, by cause.
+dropped = lambda do
+  Net::HTTP.get(URI("http://127.0.0.1:#{port}/metrics")).scan(/^citron_prompt_cache_evictions_total\{cause="(\w+)"\} (\d+)/)
+    .reject { |_, n| n == '0' }.map { |cause, n| "#{n} for #{cause}" }.join(', ')
+end
+
 server = spawn(citron, '--listen', port.to_s, '--gpu', gpus, '--slots', slots, '--model', model, *extra)
 begin
   state.('ready')
@@ -96,7 +106,9 @@ begin
     admin.('drain')
     reply = timings.(chat.("#{key} #{text} And the last item?", 8, prompt_cache_key: key))
     abort "FAILED: GPU #{last} answered while it was drained" if reply['gpu'] == last
-    abort "FAILED: the conversation was read again: #{reply}" if reply['cache_n'] < reply['prompt_n']
+    if reply['cache_n'] < reply['prompt_n']
+      abort "FAILED: the conversation was read again (#{reply['cache_cause']}; dropped from the cache so far: #{dropped.call}): #{reply}"
+    end
     after = state.('drained')
     puts format('round %d: drained in %.1f s; the conversation went on with %d of %d tokens cached (%s)', round+1,
                 Process.clock_gettime(Process::CLOCK_MONOTONIC)-started, reply['cache_n'], reply['cache_n']+reply['prompt_n'], reply['cache_path'])

@@ -103,7 +103,7 @@ diagnostics/check-gpu-recovery --gpus $GPUS $MODEL
 ## A GPU is drained and comes back under load
 
 Minutes: 10
-Pass: it exits 0; the VRAM in use falls by what was planned, the other GPU goes on with the conversation from the cache, and no request fails. It needs both GPUs of the list to itself.
+Pass: it exits 0; the VRAM in use falls by what was planned, the other GPU goes on with the conversation from the cache, and no request fails. The check sets `--cache-sessions auto`: its own short requests would otherwise push the conversation out of the cache. It needs both GPUs of the list to itself.
 
 ```sh
 diagnostics/check-gpu-drain --gpus $GPUS $MODEL -- --draft $DRAFT

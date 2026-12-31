@@ -174,6 +174,7 @@ dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: f
   table.stack td::before, table.stack tbody th::before { content: attr(data-label); color: var(--ink-2); text-align: left; flex: none; } table.stack td:empty, table.stack .wide { display: none; }
   table.stack td.full { display: block; } table.stack td.full::before { content: none; }
   #percentiles th { white-space: normal; } #percentiles td { padding-left: 5px; padding-right: 5px; } #percentiles td:last-child { padding-right: 0; }
+  #memory th { white-space: normal; } #memory td { min-width: 0; }
   .tall { max-height: none; } .brief { max-width: none; }
   /* The slots stay one line each, without the last two columns. */
   table.slim th, table.slim td { padding: 5px 5px; white-space: normal; } table.slim :is(th, td):nth-child(n+6), table.slim .meter { display: none; } table.slim .name { max-width: 14ch; }
