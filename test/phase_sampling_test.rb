@@ -313,6 +313,14 @@ class PhaseSamplingTest < Minitest::Test
     assert_nil run.(own)
     # Four repeats of the same tokens within the last 1,024 at a check.
     assert_equal 4096, run.(own.first(3700) + phrase * 20)
+    # Text that repeats without being a loop: a rule of dashes, a row of zeros,
+    # a line that is quoted again and again.
+    other = Array.new(1024) { random.rand(100_000) }
+    with = ->(*parts) { other.dup.tap { |list| parts.each { |at, tokens| list[at, tokens.size] = tokens } } }
+    line = phrase.first(20)
+    [with.([500, [42]*200]), with.([500, [7, 8]*60]), with.(*(0..9).map { |i| [i*100, line] })].each { |tokens| refute loops.in?(tokens) }
+    [[42], [7, 8], phrase, (1..200).to_a].each { |unit| assert loops.in?(unit.cycle.first(1024)) }
+    assert loops.in?(with.([200, phrase*8]))
     trail = own.reduce(loops::Trail.start) { |at, id| at.add(id) }
     assert_equal [6000, own.last(1024)], [trail.count, trail.last(1024)]
     kept = 0

@@ -31,12 +31,16 @@ module Citron
       Link.new
     end
 
+    # What this process may hold on a GPU, by its driver; nil if it does not
+    # tell. Some list the extension and leave the value 0.
+    def budget(device) = (device[:budget] if device[:budget]&.positive?)
+
     # The bytes a new process may take on a GPU: its budget, which leaves out
     # what others hold, or the whole heap where the driver tells no budget.
-    def available(device) = device[:budget] ? [device[:budget]-device[:usage], 0].max : device[:heap]
+    def available(device) = budget(device) ? [budget(device)-device[:usage], 0].max : device[:heap]
 
     # Bytes that other processes hold, nil if unknown.
-    def used(device) = device[:budget] && [device[:heap]-device[:budget]+device[:usage], 0].max
+    def used(device) = budget(device) && [device[:heap]-budget(device)+device[:usage], 0].max
 
     # Bytes in use on a GPU now, whoever holds them, nil if unknown. From the
     # kernel where it tells, as a driver's budget may keep a margin.

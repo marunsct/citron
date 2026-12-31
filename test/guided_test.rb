@@ -104,7 +104,8 @@ class GuidedTest < Minitest::Test
       'properties' => {'path' => {'type' => 'string'}, 'count' => {'anyOf' => [{'type' => 'integer'}, {'type' => 'null'}]},
                        'mode' => {'enum' => %w[r w rw]}, 'both' => {'type' => ['string', 'object']}, 'opts' => {'type' => 'object', 'additionalProperties' => {'type' => 'boolean'}}}
     }}},
-    {'type' => 'function', 'function' => {'name' => 'edits', 'parameters' => {'properties' => {'n' => {'type' => 'integer', 'minimum' => 3}, 'any' => {}}}}},
+    {'type' => 'function', 'function' => {'name' => 'edits', 'parameters' => {'properties' => {'n' => {'type' => 'integer', 'minimum' => 3}, 'any' => {},
+     'maybe' => {'anyOf' => [{'type' => 'integer'}, {'type' => 'null'}]}}}}},
     {'type' => 'function', 'function' => {'name' => 'none', 'strict' => true}}
   ].freeze
 

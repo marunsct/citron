@@ -183,17 +183,20 @@ module Citron
               throw :stop, 'stop' unless output.write(Vocab.piece(@vocab,id))
             end
           end
-          # The reply ended inside a call, which may be whole all the same.
-          if call_bytes
+          # The reply ended inside a call, which may be whole all the same. Not
+          # if the limit cut it: what looks like its end may be part of a value.
+          if call_bytes && timings.predicted_n == limit
+            # No mistake of the model's.
+            broken_call = true unless thinking && held.empty?
+          elsif call_bytes
             body = call_bytes.dup.force_encoding('UTF-8').scrub
             call, result = conversation.read_call(body, closed: false, recovery: recovery)
             if !call
-              # One cut off by the limit is no mistake of the model's.
-              timings.predicted_n == limit ? broken_call = true : spoil.call(body, result) unless thinking && held.empty?
+              spoil.call(body, result) unless thinking && held.empty?
             elsif !thinking
               make.call(call, result)
               call_bytes = nil
-            elsif timings.predicted_n < limit
+            else
               held << [call, "<tool_call>#{body}".b, result]
               call_bytes = nil
             end

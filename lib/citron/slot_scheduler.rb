@@ -63,6 +63,8 @@ module Citron
     # Called on the GPU thread with the error that ended it, before its
     # requests learn of it.
     attr_writer :on_death
+    # Called on the GPU thread with an error that ended background work.
+    attr_writer :on_idle_error
 
     def dead? = !!@dead
 
@@ -270,6 +272,7 @@ module Citron
     rescue StandardError => e
       warn "citron background work failed: #{e.message}"
       @idle_done = true
+      @on_idle_error&.call(e)
     end
 
     # slots: how many slots @active may fill; run_step passes fewer while

@@ -87,6 +87,8 @@ class CacheServerTest < Minitest::Test
       end
     end
     assert_equal [4, ''], limit.()
+    # Nobody asked for the size, so there is nothing to change.
+    assert_equal [8, ''], limit.(gpu_index: [1, 2])
     assert_equal [32, ''], limit.(gpu_index: [1, 2], cache_sessions: 16, cache_ram: 40_960)
     sessions, line = limit.(gpu_index: [1, 2], cache_sessions: 4, cache_ram: 40_960)
     assert_equal 8, sessions
@@ -188,7 +190,7 @@ class CacheServerTest < Minitest::Test
     serve(cache: {pins: 2}, gpu_index: [1, 2]) do |rig, targets, store|
       rig.wait_until { rig.get('/health').json['status'] == 'ok' }
       read(rig, shared.first(1)+[msg('user', 'Before.')], key: 'warm')
-      targets.first.define_singleton_method(:prefill) { |_| raise 'Vulkan returned -4' }
+      targets.first.define_singleton_method(:prefill) { |_| raise Citron::GpuError, 'Vulkan returned -4' }
       asked = {messages: shared, prompt_cache_key: 'warm', n_predict: 0}
       first, second = rig.chat(**asked, citron: {cache_pin: true}), rig.chat(**asked, messages: shared+[msg('user', 'More.')])
       assert_equal [200, 200], [first.code, second.code]
@@ -197,9 +199,11 @@ class CacheServerTest < Minitest::Test
       assert_includes store.pins.map { |pin| pin.tokens.size }, pinned
       _, ran, after = records = rig.app.request_log.records
       assert_equal 3, records.size
-      assert_equal ['ok', 'gpu_failure', 'evicted', 'GPU 2'], ran.values_at('status', 'requeued', 'cache_cause', 'gpu')
+      assert_equal ['ok', 'gpu_failure', 'new_key', 'GPU 2'], ran.values_at('status', 'requeued', 'cache_cause', 'gpu')
       assert_equal first.json['timings'].values_at('cache_n', 'prompt_n', 'cache_lost_tokens'), ran.values_at('cached_tokens', 'prefill_tokens', 'cache_lost_tokens')
-      assert_operator ran['cache_lost_tokens'], :>, 4000
+      # The pin is nobody's: the key's own next request learns what became of
+      # its history, which the pin made up for.
+      assert_equal [0, 'evicted', 0], [ran['cache_lost_tokens'], *after.values_at('cache_cause', 'cache_lost_tokens')]
       assert_equal %w[2k 4k 8k], ran['openings'].keys
       assert_equal ['ok', nil, pinned], after.values_at('status', 'requeued', 'cached_tokens')
     end

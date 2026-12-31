@@ -14,11 +14,11 @@ class ReliabilityTest < Minitest::Test
     Resident = Citron::PromptCache::Resident
     # Called with the request's seed for each token: an error to raise, or nil.
     attr_accessor :fault
-    attr_reader :prepared, :loads
+    attr_reader :prepared, :loads, :resets
 
     def initialize(...)
       super
-      @busy, @keys, @prepared, @loads = Array.new(slots, false), Array.new(slots), 0, 0
+      @busy, @keys, @prepared, @loads, @resets = Array.new(slots, false), Array.new(slots), 0, 0, 0
       publish
     end
 
@@ -55,6 +55,7 @@ class ReliabilityTest < Minitest::Test
       raise
     rescue StandardError => e
       raise if e.equal?(client)
+      @resets += 1
       @life, @busy, @keys = nil, Array.new(slots, false), Array.new(slots)
       raise
     ensure
@@ -67,7 +68,7 @@ class ReliabilityTest < Minitest::Test
     def publish = @residents = (0...slots).map { |s| Resident.new(s, @keys[s], @keys[s] ? 100 : 0, [], @busy[s], 1).freeze }.freeze
   end
 
-  def lost = RuntimeError.new('Vulkan returned -4')
+  def lost = Citron::GpuError.new('Vulkan returned -4')
 
   def open(gpus: 2, **options)
     reply = 'Hello.'
@@ -97,7 +98,8 @@ class ReliabilityTest < Minitest::Test
     assert_empty router.instance_variable_get(:@places).select(&:started)
     assert_empty router.instance_variable_get(:@claims)
     app.replicas.each do |r|
-      %i[@jobs @active @waiting].each { |name| assert_empty r.slot_scheduler.instance_variable_get(name), name }
+      # A failed GPU that is tried again has a job now and then.
+      rig.wait_until { %i[@jobs @active @waiting].all? { |name| r.slot_scheduler.instance_variable_get(name).empty? } }
       assert_equal r.failed?, scheduler.instance_variable_get(:@disabled)[r.index]
     end
   end
@@ -142,7 +144,7 @@ class ReliabilityTest < Minitest::Test
     check = ->(replica) { checks << replica.gpu_index; fits }
     open(gpus: 1, gpu_retry: 0.05, retry_check: check) do |rig, engine|
       engine.fail_prepare = lost
-      engine.fail_load = RuntimeError.new('GPU memory is full')
+      engine.fail_load = Citron::GpuError.new('GPU memory is full')
       3.times { |i| assert_equal 500, rig.chat("Hi #{i}").code }
       assert_equal %w[failed], states(rig)
       down = rig.get('/health')
@@ -246,6 +248,21 @@ class ReliabilityTest < Minitest::Test
     end
   end
 
+  # Reading the prompt again is no news to a client that shows progress.
+  def test_the_progress_of_a_request_that_runs_again_never_goes_back
+    open do |rig, *engines|
+      engines.each { |engine| engine.prefill_chunk = 256 }
+      engines[0].fail(lost)
+      engines[1].cached = 300
+      reply = rig.chat('word '*1500, stream: true, return_progress: true)
+      progress = reply.events.grep(Hash).filter_map { |e| e['prompt_progress'] }
+      processed = progress.map { |fields| fields['processed'] }
+      assert_equal processed.sort, processed
+      assert_equal progress.last['total'], processed.last
+      assert_equal [['Hello.', 1], [1, 1]], [[streamed(reply), metric(rig, 'citron_requests_requeued_total{cause="gpu_failure"}')], engines.map { |e| e.requests.size }]
+    end
+  end
+
   # What a client has read cannot be taken back, so the request ends there.
   def test_a_stream_that_has_begun_never_runs_again
     open(gpus: 1) do |rig, engine|
@@ -283,7 +300,33 @@ class ReliabilityTest < Minitest::Test
       engines.each { |engine| engine.fault = ->(seed) { lost if seed == 13 } }
       assert_equal [500]*5, Array.new(5) { rig.chat('poison', seed: 13).code }
       assert_equal %w[ready ready], states(rig)
-      assert_equal 200, rig.chat.code
+      # Nor do several such prompts, with no other request in between.
+      assert_equal [500]*8, Array.new(8) { |i| rig.chat("poison #{i}", seed: 13).code }
+      assert_equal %w[ready ready], states(rig)
+      assert_equal 26, [1, 2].sum { |gpu| metric(rig, %(citron_gpu_failures_total{gpu="#{gpu}"})) }
+    end
+  end
+
+  # The engine's own checks fail the same way on any GPU. Only the request
+  # that met one ends; those beside it run again, and the other GPU keeps all
+  # it holds.
+  def test_a_mistake_of_the_engine_stays_on_its_gpu
+    open(parallel: 4, context_size: 32_768) do |rig, *engines|
+      engines.each do |engine|
+        engine.reply = rig.tokens('one two three four five six seven eight nine ten '*3)
+        engine.token_delay = 0.01
+        engine.fault = ->(seed) { RuntimeError.new('nonconsecutive draft features') if seed == 13 }
+      end
+      innocent = Array.new(4) { |i| Thread.new { rig.chat("Hi #{i}", seed: 100+i, max_tokens: 30) } }
+      rig.wait_until { engines.sum { |engine| engine.requests.size } == 4 }
+      assert_equal 500, rig.chat('poison', seed: 13).code
+      assert_equal [200]*4, innocent.map { |t| t.value.code }
+      assert_equal [0, 1], engines.map(&:resets).sort
+      assert_equal [500]*5, Array.new(5) { |i| rig.chat("poison #{i}", seed: 13).code }
+      assert_equal %w[ready ready], states(rig)
+      assert_equal [0, 0, 0], ['citron_gpu_failures_total{gpu="1"}', 'citron_gpu_failures_total{gpu="2"}',
+                               'citron_requests_requeued_total{cause="gpu_failure"}'].map { |m| metric(rig, m) }
+      assert_equal 2, metric(rig, 'citron_requests_requeued_total{cause="gpu_reset"}')
     end
   end
 
@@ -292,7 +335,7 @@ class ReliabilityTest < Minitest::Test
     open(gpus: 1) do |rig, engine|
       engine.fail(ArgumentError.new('missing checkpoint'))
       assert_equal 500, rig.chat.code
-      engine.fail_prepare = RuntimeError.new('GPU memory is full')
+      engine.fail_prepare = Citron::GpuError.new('GPU memory is full')
       assert_equal 500, rig.chat.code
       assert_equal [1, 2], [engine.requests.size, engine.prepared]
       assert_equal 0, metric(rig, 'citron_requests_requeued_total{cause="gpu_failure"}')

@@ -10,7 +10,7 @@ class AuthTest < Minitest::Test
              /v1/cache/release /props /slots /metrics /stats /stats/requests /stats/misses/text /dashboard /tools /tokenize /detokenize
              /apply-template /api/hello /admin /admin/gpus /admin/gpus/1/drain /admin/../props / /index.html /v1/nothing /health/ /health/../props //props /healthy].freeze
 
-  def basic(password, user = 'arun') = {'Authorization' => "Basic #{["#{user}:#{password}"].pack('m0')}"}
+  def basic(password, user = 'me') = {'Authorization' => "Basic #{["#{user}:#{password}"].pack('m0')}"}
 
   def test_every_path_needs_the_key
     ServerRig.open(api_key: 's3cret:k') do |rig|

@@ -10,11 +10,13 @@ module Citron
 
     attr_reader :bounds
 
-    # bounds: ascending upper bounds, each part of its bucket.
-    def initialize(bounds)
+    # bounds: ascending upper bounds, each part of its bucket. labelled: its
+    # values come with labels.
+    def initialize(bounds, labelled: false)
       raise ArgumentError, 'bounds must ascend' unless !bounds.empty? && bounds.each_cons(2).all? { |a, b| a < b }
       @bounds = bounds
       @series = {}
+      @labelled = labelled
     end
 
     def add(value, labels = {})
@@ -24,9 +26,10 @@ module Citron
     end
 
     # [[suffix, labels, value], ...] of the text exposition. One without
-    # labels reports zeros before its first value.
+    # labels reports zeros before its first value; of one with labels, that
+    # would be a series that ends once there is a value.
     def samples
-      all = @series.empty? ? {{} => Series.new(Array.new(@bounds.size+1, 0), 0.0)} : @series
+      all = @series.empty? && !@labelled ? {{} => Series.new(Array.new(@bounds.size+1, 0), 0.0)} : @series
       all.flat_map do |labels, series|
         total = 0
         buckets = [*@bounds, '+Inf'].zip(series.counts).map { |bound, n| ['_bucket', labels.merge(le: bound), total += n] }

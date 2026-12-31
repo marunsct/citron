@@ -84,6 +84,7 @@ module Citron
         header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
       end
       @images, @kept = [], []
+      start = nil
       turns = @messages.each_with_index.map do |msg, index|
         raise RequestError, 'invalid chat message' unless msg.is_a?(Hash) && %w[system developer user assistant tool].include?(msg['role'])
         role = msg['role'] == 'developer' ? 'system' : msg['role']
@@ -97,6 +98,9 @@ module Citron
           end.join
         end
         content = '' if content.nil? && role == 'assistant'
+        # A symbol as well (see Server::Messages.to_chat): the reply goes on
+        # from here.
+        next start = plain(checked(content).strip) if msg[:start]
         unless msg['content'].is_a?(Array)
           checked(content)
           content = plain(role == 'assistant' ? content.strip : content)
@@ -115,7 +119,8 @@ module Citron
         end
         "<|im_start|>#{role}\n#{content}<|im_end|>\n"
       end
-      sampling.format_prompt(header + "<|im_end|>\n" + turns.join)
+      turns.pop if start
+      sampling.format_prompt(header + "<|im_end|>\n" + turns.join) + start.to_s
     end
 
     # The tokens of a prompt rendered by #prompt. As llama.cpp does, the text of
@@ -179,6 +184,18 @@ module Citron
         Vocab.tokens(vocab, text.byteslice(piece[0], piece[1] - piece[0]).force_encoding(Encoding::UTF_8), false, false)
       end + tail
     end
+
+    # The JSON types that a parameter's schema names, in type or in the
+    # branches of anyOf or oneOf. A branch that names none (a $ref, an enum)
+    # may be a string as well as anything else. Empty where nothing is said.
+    def self.types(schema)
+      return [] unless schema.is_a?(Hash)
+      return Array(schema['type']) if schema['type'] || !union?(schema)
+      union(schema).flat_map { |branch| types(branch).then { |named| named.empty? ? ['string'] : named } }.uniq
+    end
+
+    def self.union(schema) = schema['anyOf'] || schema['oneOf']
+    def self.union?(schema) = schema.is_a?(Hash) && !schema['type'] && union(schema).is_a?(Array) && !union(schema).empty?
 
     # How a call is read when it is not as the template has it:
     #   off      not at all; it stays text
@@ -265,17 +282,8 @@ module Citron
       nil
     end
 
-    # The JSON types that a parameter's schema names, in type or in the
-    # branches of anyOf or oneOf. A branch that names none (a $ref, an enum)
-    # may be a string as well as anything else. Empty where nothing is said.
-    def types(schema)
-      return [] unless schema.is_a?(Hash)
-      return Array(schema['type']) if schema['type'] || !union?(schema)
-      union(schema).flat_map { |branch| types(branch).then { |named| named.empty? ? ['string'] : named } }.uniq
-    end
-
-    def union(schema) = schema['anyOf'] || schema['oneOf']
-    def union?(schema) = schema.is_a?(Hash) && !schema['type'] && union(schema).is_a?(Array) && !union(schema).empty?
+    def types(schema) = Chat.types(schema)
+    def union?(schema) = Chat.union?(schema)
 
     # val as the JSON value it spells, or val itself when it spells none or
     # one that cannot be written back (1e999 reads as Infinity).

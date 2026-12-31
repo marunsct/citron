@@ -12,6 +12,20 @@ class RefusalsTest < Minitest::Test
 
   def count(rig, reason) = rig.get('/metrics').body[/^citron_refusals_total\{reason="#{reason}"\} (\d+)$/, 1]&.to_i
 
+  # Also under a key whose last effort is there to compare with.
+  def test_an_effort_that_does_not_exist
+    ServerRig.open(reasoning: 'high') do |rig|
+      rig.engine.reply = rig.tokens('</think>Hello.')
+      2.times do
+        [{}, {reasoning_budget_tokens: 10}].each do |budget|
+          response = rig.chat(prompt_cache_key: 'k', reasoning_effort: 'huge', **budget)
+          assert_equal [400, 'invalid_request', 'unknown reasoning effort'], [response.code, *response.error.values_at('code', 'message')]
+        end
+        assert_equal 200, rig.chat(prompt_cache_key: 'k').code
+      end
+    end
+  end
+
   def test_every_refusal_is_counted_and_recorded
     ServerRig.open(queue_depth: 0, context_size: 100) do |rig|
       app = rig.app
@@ -70,7 +84,7 @@ class RefusalsTest < Minitest::Test
       assert_equal [503, 'loop_busy', '1'], rig.chat(loop_passes: 3).then { |r| [r.code, r.error['code'], r['retry-after']] }
       rig.engine.release
       running.join
-      rig.engine.fail_prepare = RuntimeError.new('Vulkan returned -4')
+      rig.engine.fail_prepare = Citron::GpuError.new('Vulkan returned -4')
       3.times { rig.chat }
       # Not loop_busy: no GPU loops anything.
       assert_equal ['unavailable']*2, [rig.chat, rig.chat(loop_passes: 3)].map { |r| r.error['code'] }

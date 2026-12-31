@@ -157,6 +157,15 @@ class SetupTest < Minitest::Test
     with_setup(line, gpu(1), gpu(2, free: 16, heap: 16)) { |s| assert_match(/on GPU 2/, s.refusal) }
   end
 
+  # The extension is there, but the driver leaves the number out.
+  def test_a_budget_of_zero_is_no_budget
+    line = '--listen --gpu 1,2 --slots 4x170000'
+    silent = ->(index, heap) { gpu(index, heap: heap).merge(budget: 0) }
+    with_setup(line, silent.(1, 24), silent.(2, 24)) { |s| assert_equal [nil, true], [s.refusal, s.fits?] }
+    with_setup(line, silent.(1, 12), silent.(2, 12)) { |s| assert_match(/which has 12\.00 GiB for them/, s.refusal) }
+    assert_equal [24*GIB, nil], [Citron::Devices.available(silent.(1, 24)), Citron::Devices.used(silent.(1, 24))]
+  end
+
   def test_the_server_starts_where_there_is_no_plan
     with_setup('--listen', gpu(1), model: Struct.new(:metadata).new({'general.architecture' => 'other'})) do |s|
       assert_nil s.refusal

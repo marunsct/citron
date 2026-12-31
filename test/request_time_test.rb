@@ -70,7 +70,7 @@ class RequestTimeTest < Minitest::Test
   end
 
   # Plain, streamed, with a tool call, cut off by the limit, given up by the
-  # client, turned away, and two that lose their GPU.
+  # client, turned away, and some that lose their GPU.
   def test_the_time_of_a_hundred_mixed_requests_adds_up
     setup = lambda do |engine|
       engine.prefill_delay, engine.prefill_chunk, engine.token_delay = 0.002, 10, 0.0005
@@ -81,7 +81,8 @@ class RequestTimeTest < Minitest::Test
       replies = [rig.tokens('One two three four five six.'), rig.tokens("<tool_call>\n<function=f>\n</function>\n</tool_call>"), rig.tokens('more '*60)]
       tools = [{type: 'function', function: {name: 'f', parameters: {type: 'object', properties: {}}}}]
       rig.engines.each { |engine| engine.reply = ->(request) { replies[{1 => 1, 4 => 2, 6 => 1}.fetch(request.key.to_i % 10, 0)] } }
-      rig.engines.each { |engine| engine.fail(RuntimeError.new('Vulkan returned -4'), on: 9, after: 2) }
+      # Several, as one may hit a stream that has begun or a client that left.
+      rig.engines.each { |engine| [9, 19, 29].each { |n| engine.fail(Citron::GpuError.new('Vulkan returned -4'), on: n, after: 2) } }
       numbers, walls = Queue.new.tap { |queue| 100.times { |i| queue << i }; queue.close }, {}
       Array.new(11) do
         Thread.new do

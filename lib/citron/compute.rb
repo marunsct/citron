@@ -1,3 +1,4 @@
+require_relative 'errors'
 require_relative 'native'
 
 module Citron
@@ -84,11 +85,15 @@ module Citron
     # VK_ERROR_OUT_OF_DEVICE_MEMORY: the arenas exceed the VRAM budget.
     OUT_OF_DEVICE_MEMORY = -2
 
+    # VK_ERROR_INITIALIZATION_FAILED: what src/compute.c returns for arguments
+    # it cannot work with. No submission or wait ever does.
+    REFUSED = -3
+
     def self.check(status)
       if status == OUT_OF_DEVICE_MEMORY
-        raise 'GPU memory is full: lower --context-size, --slots or the tokens of --loop-on-request, or leave out --draft (--print-config shows what each takes)'
+        raise GpuError, 'GPU memory is full: lower --context-size, --slots or the tokens of --loop-on-request, or leave out --draft (--print-config shows what each takes)'
       end
-      raise "Vulkan returned #{status}" unless status.zero?
+      raise status == REFUSED ? RuntimeError : GpuError, "Vulkan returned #{status}" unless status.zero?
     end
 
     def self.open(bytes, shader, parent: nil, gpu_index: nil, profile_decode: false, host_table_bytes: 0, shared_buffers: 0, workspace_bytes: 0, lifetime: nil)

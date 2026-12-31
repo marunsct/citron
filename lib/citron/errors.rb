@@ -17,4 +17,10 @@ module Citron
 
   # The engine or a GPU failed; the request itself was fine.
   class EngineError < StandardError; end
+
+  # The device or its driver reported an error: it is lost or full, or a
+  # submission failed. Compute.check and the native code raise it. A broken
+  # assumption of the engine's own is a RuntimeError instead: the same request
+  # breaks it on any GPU, so it says nothing about this one.
+  class GpuError < EngineError; end
 end

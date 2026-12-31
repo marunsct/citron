@@ -1,18 +1,29 @@
 module Citron
-  # Finds reasoning that repeats itself: the same GRAM tokens, TIMES times
-  # among the last WINDOW. Looked for every EVERY tokens once the reasoning is
-  # FROM tokens long, where a loop costs more than it could still give.
+  # Finds reasoning that repeats itself: among the last WINDOW tokens, COVER
+  # or more lie in runs of GRAM tokens that occur TIMES times without
+  # overlapping. A rule of a table, a row of zeros or one long path named again
+  # and again covers less. Looked for every EVERY tokens once the reasoning
+  # is FROM tokens long, where a loop costs more than it could still give.
   module ThinkingLoop
     FROM = 3000
     EVERY = 256
     WINDOW = 1024
     GRAM = 20
     TIMES = 4
+    COVER = 256
 
     def self.due?(count) = count >= FROM && (count % EVERY).zero?
 
     def self.in?(tokens)
-      tokens.each_cons(GRAM).tally.any? { |_, times| times >= TIMES }
+      covered = Array.new(tokens.size)
+      tokens.each_cons(GRAM).with_index.group_by(&:first).each_value do |found|
+        next if found.size < TIMES
+        starts = found.map(&:last)
+        free = times = 0
+        starts.each { |at| free, times = at+GRAM, times+1 if at >= free }
+        starts.each { |at| covered.fill(true, at, GRAM) } if times >= TIMES
+      end
+      covered.count(true) >= COVER
     end
 
     # The reasoning so far as an immutable list, for a Sampling state: drafted

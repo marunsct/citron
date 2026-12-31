@@ -35,7 +35,8 @@ class CacheSharingTest < Minitest::Test
     fake_caches(pins: 8) do |(cache), _, store|
       40.times do |i|
         tokens = opening+text(24_000)
-        store.add(Citron::PromptCache::Parked.new("other#{i}", tokens, tokens.dup, 0, nil, {8192=>[8192,nil], 16_384=>[16_384,nil]}, 1, false,
+        points = [8192, 16_384].to_h { |n| [n, [[[FakeGpu.stamp(tokens.first(n))], nil], nil]] }
+        store.add(Citron::PromptCache::Parked.new("other#{i}", tokens, tokens.dup, 0, nil, points, 1, false,
                                                   cache.send(:layout)))
       end
       mine = opening+text(80_000)
@@ -117,6 +118,74 @@ class CacheSharingTest < Minitest::Test
       o = warm(cache, opening+text(3000), 'stage')
       assert_equal ['parked', 'diverged', 24_000, 16_384], o.to_a.first(4)
       refute(parked(store).any? { |key, _| key == 'stage' })
+    end
+  end
+
+  # The reply that decoding leaves behind the prompt in the live slot.
+  def answer(gpu, ids, reply)
+    gpu.instance_variable_get(:@regions)[0].each { |rows| rows.replace(ids+reply) }
+  end
+
+  # An agent whose reasoning is long and not sent back: its next turn shares
+  # all of the last prompt and none of the reply. That history is its own, and
+  # no copy of it stays behind.
+  def test_a_long_reply_that_is_not_sent_back_leaves_no_stale_history
+    # Shares less than half of the history, or more.
+    [[6000, 9000], [40_000, 12_000]].each do |size, reply|
+      [nil, 2048].each do |grid|
+        [:parked, :slot, :disk].each do |held|
+          Dir.mktmpdir('citron-disk') do |dir|
+            fake_caches(slots: 2, stable: grid) do |(cache), (gpu), store|
+              ids = text(size)
+              4.times do
+                warm(cache, ids, 'agent')
+                answer(gpu, ids, text(reply))
+                crowd_out(cache) unless held == :slot
+                if held == :disk
+                  store.disk ||= Citron::DiskTier.new(dir, max_mib: 64, ttl_hours: 1, fingerprint: 'm')
+                  mine = store.entries.find { |entry| entry.key == 'agent' }
+                  store.disk.save(mine)
+                  store.entries.delete(mine)
+                end
+                ids += text(1500)
+                before = gpu.prefilled
+                o = warm(cache, ids, 'agent')
+                assert_equal({parked: 'parked', slot: 'live', disk: 'disk'}[held], o.path)
+                # What is new, and what no checkpoint covers.
+                assert_operator gpu.prefilled-before, :<=, 1500+(grid || 0)
+              end
+              histories = store.entries.count { |entry| entry.key == 'agent' }+cache.residents.count { |r| r.key == 'agent' }
+              assert_equal [1, 0], [histories, store.disk ? store.disk.size : 0]
+              assert_equal 0, store.stats.to_h[:branches]
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # A harness that cuts the end off a conversation, or sums up its old turns,
+  # goes on with it: what it shares holds replies, which no other agent's does.
+  def test_a_shortened_conversation_leaves_no_stale_history
+    mark = -9
+    turn = -> { [mark, *text(4000)] }
+    parts = ->(turns) { Citron::CacheMiss::Parts.new(mark, Array.new(turns) { |i| {'role'=>i.even? ? 'user' : 'assistant'} }) { '' } }
+    [[12, 4], [4, 10]].each do |keep, more|
+      fake_caches(slots: 1, sessions: 8) do |(cache), _, store|
+        # Message 0 is the template's.
+        turns = Array.new(16) { turn.call }
+        4.times do |i|
+          warm(cache, turns.flatten, 'agent', parts: parts.(turns.size-1))
+          warm(cache, text(3000), "other#{i}")
+          turns = turns.first(keep)+Array.new(more) { turn.call }
+          assert_equal 'parked', warm(cache, turns.flatten, 'agent', parts: parts.(turns.size-1)).path
+        end
+        assert_empty(store.entries.select { |entry| entry.key == 'agent' })
+        # Another agent with the same instructions shares no reply.
+        warm(cache, text(3000), 'last')
+        warm(cache, turns.first(2).flatten+turn.call, 'agent', parts: parts.(2))
+        assert_equal([turns.sum(&:size)-1], store.entries.select { |entry| entry.key == 'agent' }.map { |entry| entry.tokens.size })
+      end
     end
   end
 
@@ -256,6 +325,47 @@ class CacheSharingTest < Minitest::Test
     end
   end
 
+  # The stage that starts the agents is itself in a slot, or parked, and
+  # gives its key with the pin.
+  def test_pinning_an_opening_cuts_no_conversation
+    opening = text(20_480)
+    stage = opening+text(10_000)
+    ['K', nil].each do |key|
+      [nil, 512].each do |grid|
+        [{slots: 1}, {slots: 4}].each do |slots|
+          [8, 0].product([false, true]) do |pins, crowd|
+            fake_caches(pins: pins, stable: grid, **slots) do |(cache), (gpu), store|
+              warm(cache, stage, key)
+              slots[:slots].times { |i| warm(cache, text(1000), "crowd#{i}") } if crowd
+              before = gpu.prefilled
+              o = warm(cache, opening+[1, 2, 3], key, pin: 20_480)
+              assert_equal pins.zero? ? 0 : 20_480, o.pinned
+              # It read the opening once more at most, if no checkpoint was there.
+              assert_operator gpu.prefilled-before, :<=, 20_482
+              before = gpu.prefilled
+              o = warm(cache, stage+text(50), key)
+              # The tokens past the last grid point are always read again.
+              assert_operator gpu.prefilled-before, :<=, 50+(grid || 0), [key, grid, slots, pins, crowd].inspect
+              assert_equal 0, o.lost
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # Nor does one that is to read everything again.
+  def test_pinning_without_reuse_cuts_no_conversation_either
+    stage = text(9000)
+    fake_caches(slots: 1, pins: 2) do |(cache), (gpu), _|
+      warm(cache, stage)
+      cache.generate(stage.first(4000), 0, sampling: Citron::Sampling.new, seed: 1, reuse: false, pin: 3000)
+      before = gpu.prefilled
+      assert_equal 'hit', warm(cache, stage+[1]).reason
+      assert_equal 1, gpu.prefilled-before
+    end
+  end
+
   # A conversation already holds the opening, in its slot or parked.
   def test_a_cached_opening_is_pinned_without_reading_it_again
     opening = text(24_576)
@@ -290,6 +400,22 @@ class CacheSharingTest < Minitest::Test
     fake_caches(pins: 2, state: 60*1024**2, store: fake_store(ram_mib: 200)) do |(cache), _, store|
       assert_equal 0, warm(cache, ids, 'K', pin: 4000).pinned # Over a quarter of the cache.
       assert_empty store.pins
+    end
+  end
+
+  # Another GPU makes room (--cache-park-thin) at the very moment a sibling's
+  # history comes from disk.
+  def test_an_opening_from_disk_survives_the_thinning_of_its_entry
+    opening = text(24_000)
+    Dir.mktmpdir('citron-disk') do |dir|
+      fake_caches(slots: 1) do |(cache), _, store|
+        store.disk = Citron::DiskTier.new(dir, max_mib: 64, ttl_hours: 1, fingerprint: 'm')
+        warm(cache, opening+text(36_000), 'stage')
+        cache.persist_residents(store.disk, Float::INFINITY)
+        store.define_singleton_method(:add) { |entry| super(entry).tap { entry.checkpoints = {} } }
+        cache.send(:empty_slot, 0)
+        assert_equal ['disk', 16_384], warm(cache, opening+text(3000), 'stage').then { |o| [o.path, cache.cached_tokens] }
+      end
     end
   end
 

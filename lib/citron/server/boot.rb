@@ -173,13 +173,15 @@ module Citron
         @pieces, @reply_stats = Guided::Pieces.new(@vocab), ReplyStats.new
         @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
         multi = gpus.size > 1
+        # Whether somebody wants so much used.
+        sized = cache_ram || cache_limit
         cache_ram ||= multi ? DEFAULT_MULTI_GPU_CACHE_MIB : DEFAULT_CACHE_MIB
         cache_limit ||= multi ? [DEFAULT_MULTI_GPU_CACHE_LIMIT_MIB, cache_ram].max : cache_ram
         raise ArgumentError, 'cache-size-max must be at least cache-size' if cache_limit < cache_ram
         # Background copies make moves cheap for the GPU a conversation leaves.
         cache_sync = multi if cache_sync.nil?
         @store = SessionStore.new(ram_mib: cache_ram, max_mib: cache_limit, storage: cache_storage, park_thin: cache_park_thin)
-        sessions = parked_sessions(cache_sessions, gpus.size, cache_limit)
+        sessions = parked_sessions(cache_sessions, gpus.size, cache_limit, warn_below: sized ? cache_limit/2 : 0)
         @store.watch
         @store.stats.texts = CacheMiss::Texts.new if cache_explain_text
         if cache_disk
@@ -216,12 +218,13 @@ module Citron
       end
 
       # The conversations the store may hold, whose limit is mib. sessions
-      # counts per GPU, but the GPUs share the store.
-      def parked_sessions(sessions, gpus, mib)
+      # counts per GPU, but the GPUs share the store. warn_below: say so if
+      # typical ones would fill fewer MiB than this.
+      def parked_sessions(sessions, gpus, mib, warn_below: 0)
         # Even the shortest conversation with its recurrent states takes
         # about MIN_SESSION_MIB: the bytes bind first.
         return mib / MIN_SESSION_MIB + 1 if sessions == :auto
-        if sessions*gpus*TYPICAL_SESSION_MIB < mib/2
+        if sessions*gpus*TYPICAL_SESSION_MIB < warn_below
           warn format('citron: --cache-sessions %d keeps at most %d conversations, about %.0f of the %.0f GiB of --cache-size-max; ' \
                       'raise it, or set it to auto', sessions, sessions*gpus, sessions*gpus*TYPICAL_SESSION_MIB/1024.0, mib/1024.0)
         end

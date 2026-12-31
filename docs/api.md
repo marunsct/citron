@@ -69,7 +69,7 @@ It may also label requests, such as with the run or the stage they belong to: wi
 | `shutdown` | The server stopped first |
 | `refused` | It never ran: `refusal` is the error's code and `http` its status |
 
-`requeued` says that the request lost its GPU before any output and ran again: `gpu_failure` for its own GPU's failure, `gpu_reset` for another request's. Its `queue_ms` covers the lost run, whose time `lost_ms` gives by itself; every other number is that of the run that answered.
+`requeued` says that the request lost its GPU before any output and ran again: `gpu_failure` for its own GPU's failure, `gpu_reset` for another request's. Its `queue_ms` covers the lost run, whose time `lost_ms` gives by itself; every other number is that of the run that answered. A stream with `return_progress` hears nothing of the second run until that is past what the first one read.
 
 [observability.md](observability.md) describes every field of a record.
 
@@ -93,7 +93,7 @@ It may also label requests, such as with the run or the stage they belong to: wi
 | Status | `code` | Meaning |
 | --- | --- | --- |
 | 401 | `unauthorized` | The `--admin-token` is missing or wrong; without one, the `--api-key` |
-| 403 | `unauthorized` | Without `--admin-token`, only the machine itself may ask |
+| 403 | `unauthorized` | Without `--admin-token`, only the machine itself may ask, and with `--allow-host` nobody |
 | 404 | `not_found` | The server has no such GPU |
 | 409 | `last_gpu` | No other GPU is ready; `?force=1` drains it all the same |
 | 409 | `gpu_stopped` | The GPU's thread has ended; only a restart of the server brings it back |
@@ -124,7 +124,7 @@ Agents that start at the same time with the same opening each prefill it. To pre
 {"messages": [...], "tools": [...], "n_predict": 0, "citron": {"cache_pin": true}}
 ```
 
-`max_tokens: 0` works too, only together with `cache_pin`. The server reads the prompt up to the reply's turn, pins it, and answers without generating. Then start the agents: with any key, on any GPU, each begins at the pin.
+`max_tokens: 0` works too, only together with `cache_pin`. The server reads the prompt up to the reply's turn, pins it, and answers without generating. Then start the agents: with any key, on any GPU, each begins at the pin. A `prompt_cache_key` on the request itself changes nothing: the pin belongs to no key, and a conversation of that key which already holds the opening stays as it is.
 
 * `timings.cache_pinned_tokens` says how many tokens the pin holds. 0 means there is none: the server has no room for pins (`--pin-prefixes`, 0 by default), the opening is shorter than 1024 tokens or holds an image, or its pin would take more than a quarter of the cache.
 * Under `--stable-prefill` the pin ends at the last grid point, and each agent prefills the rest.
@@ -160,4 +160,4 @@ Agents that start at the same time with the same opening each prefill it. To pre
 
 The request log also has `history_tokens` (how long the history was), `discarded_tokens` (how much of it lies past the divergence), `openings` (hashes of the first 2K, 4K, 8K and 16K tokens) and `tokenize_ms`.
 
-`GET /stats/misses/text` returns the last 50 misses, newest first, with 24 tokens of text `before` the divergence and the `old` and `new` text after it. It needs `--cache-explain-text`, and since it quotes prompts it answers only on the server's machine and not through a proxy (403 otherwise).
+`GET /stats/misses/text` returns the last 50 misses, newest first, with 24 tokens of text `before` the divergence and the `old` and `new` text after it. It needs `--cache-explain-text`, and since it quotes prompts it answers only on the server's machine, not through a proxy and not with `--allow-host` (403 otherwise).

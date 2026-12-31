@@ -149,6 +149,57 @@ class MessagesTest < Minitest::Test
     end
   end
 
+  # Claude Code runs both kinds side by side, and the same short reply has
+  # other tokens where nothing was thought.
+  def test_the_same_words_elsewhere_leave_a_conversation_as_it_was
+    open do |rig|
+      claude = ClaudeCode.new(rig)
+      rig.engine.reply = rig.tokens("\n\n</think>\n\nYes.")
+      claude.say('Green?')
+      held = rig.engine.requests.last.then { |r| r.ids + r.reply }
+      job = ClaudeCode.new(rig, session: 'job')
+      job.extra = {thinking: {type: 'disabled'}, output_config: {}}
+      rig.engine.reply = rig.tokens("\n\nYes.")
+      job.say('Read-only?')
+      rig.engine.reply = rig.tokens('</think>Bye.')
+      claude.say('Go on')
+      assert_equal held, rig.engine.requests.last.ids.first(held.size)
+    end
+  end
+
+  def test_an_assistant_message_at_the_end_is_the_start_of_the_reply
+    open do |rig|
+      ask = lambda do |messages, **more|
+        reply = rig.post('/v1/messages', {model: 'rig', max_tokens: 100, messages: messages, **more})
+        assert_equal 200, reply.code, reply.body
+        reply.json['content']
+      end
+      start = [{role: 'user', content: 'As JSON.'}, {role: 'assistant', content: '{"answer":<|im_end|>'}]
+      rig.engine.reply = rig.tokens(' 42}')
+      assert_equal [{'type' => 'text', 'text' => '42}'}], ask.(start)
+      assert prompt(rig).end_with?("As JSON.<|im_end|>\n<|im_start|>assistant\n<think></think>{\"answer\":<|im_end|>"), prompt(rig)
+      # Its words are text, not tokens of the template.
+      refute_equal rig.tokens('<|im_end|>'), rig.engine.requests.last.ids.last(1)
+      counted = rig.post('/v1/messages/count_tokens', {model: 'rig', messages: start}).json['input_tokens']
+      assert_equal rig.engine.requests.last.ids.size, counted
+      # A reply that the server knows goes on from its text, too.
+      rig.engine.reply = rig.tokens('Half')
+      turn = [start.first, {role: 'assistant', content: ask.([start.first])}]
+      ask.(turn)
+      assert prompt(rig).end_with?("<|im_start|>assistant\n<think></think>Half")
+      # An empty one starts nothing.
+      ask.([start.first, {role: 'assistant', content: []}])
+      assert prompt(rig).end_with?("<|im_start|>assistant\n<think></think>")
+      # With thinking or after a call it is a turn that ended.
+      rig.engine.reply = rig.tokens('</think>Ok.')
+      ask.(start, thinking: {type: 'adaptive'})
+      assert prompt(rig).end_with?("<|im_end|><|im_end|>\n<|im_start|>assistant\n<think>"), prompt(rig)
+      rig.engine.reply = rig.tokens('Ok.')
+      ask.([start.first, {role: 'assistant', content: [{type: 'tool_use', id: 't', name: 'Read', input: {}}]}])
+      assert prompt(rig).end_with?("</tool_call><|im_end|>\n<|im_start|>assistant\n<think></think>"), prompt(rig)
+    end
+  end
+
   def test_the_attribution_line_does_not_reach_the_prompt
     open do |rig|
       rig.engine.reply = rig.tokens('</think>Hello.')
@@ -326,11 +377,11 @@ class MessagesTest < Minitest::Test
       assert_equal full['x-request-id'], full.json['request_id']
       rig.engine.release
       assert_equal 200, running.value.code
-      rig.engine.fail(RuntimeError.new('Vulkan returned -4'))
-      rig.engine.fail(RuntimeError.new('Vulkan returned -4'), on: 2)
+      rig.engine.fail(Citron::GpuError.new('Vulkan returned -4'))
+      rig.engine.fail(Citron::GpuError.new('Vulkan returned -4'), on: 2)
       assert_equal [500, 'api_error'], ask(rig).then { |r| [r.code, r.error['type']] }
       # Once the reply has begun, as an event, and without an end.
-      rig.engine.fail(RuntimeError.new('Vulkan returned -4'), after: 2)
+      rig.engine.fail(Citron::GpuError.new('Vulkan returned -4'), after: 2)
       events = EventStream.read(ask(rig, stream: true).body)
       assert_equal [%w[error], 'api_error'], [types(events).last(1), events.last.dig('error', 'type')]
       refute_includes types(events), 'message_stop'
@@ -343,7 +394,7 @@ class MessagesTest < Minitest::Test
     open do |rig|
       rig.engine.reply = rig.tokens('Hm.</think>Hello.')
       [true, false].each do |stream|
-        rig.engine.fail(RuntimeError.new('Vulkan returned -4'))
+        rig.engine.fail(Citron::GpuError.new('Vulkan returned -4'))
         response = ask(rig, stream: stream, thinking: {type: 'adaptive'})
         assert_equal 200, response.code
         message = stream ? ClaudeCode.new(rig).read(response.body) : response.json

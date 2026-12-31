@@ -82,7 +82,7 @@ module Citron
 
     def list_devices
       Compute.devices
-    rescue RuntimeError => e
+    rescue GpuError => e
       warn "citron: cannot list the GPUs: #{e.message}"
       []
     end

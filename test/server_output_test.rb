@@ -9,7 +9,7 @@ class ServerOutputTest < Minitest::Test
   BLOCK = "\n<function=lookup>\n<parameter=q>\nabc\n</parameter>\n</function>".freeze
 
   def reply(rig, text, **body)
-    rig.engine.reply = rig.tokens(text)
+    rig.engine.reply = text.is_a?(Array) ? text : rig.tokens(text)
     response = rig.chat('Hi', **body)
     assert_equal 200, response.code, response.body
     choice = response.json['choices'][0]
@@ -53,6 +53,28 @@ class ServerOutputTest < Minitest::Test
       size = rig.tokens(WITHOUT_END).size
       assert_equal ['length', nil], reply(rig, WITHOUT_END, tools: [LOOKUP], max_tokens: size-2).values_at(0, 2)
       assert_equal 1, metric(rig, 'citron_tool_calls_total{result="unparsed"}'), 'a call that the limit cut is no broken one'
+    end
+  end
+
+  # A value that holds the end of a call itself, such as a file about them:
+  # cut there, the call looks whole.
+  def test_a_call_that_the_limit_cut_is_never_recovered
+    inside = "<tool_call>\n<function=lookup>\n<parameter=q>\ncat <<EOF\n<parameter=q>\nx\n</parameter>\n</function>"
+    rest = "\nEOF\n</parameter>\n</function></tool_call>"
+    [nil, 'safe', 'lenient'].each do |mode|
+      [{}, {reasoning: 'high'}].each do |options|
+        ServerRig.open(**options, **(mode ? {tool_call_recovery: mode} : {})) do |rig|
+          opening = options.empty? ? '' : 'So.</think>'
+          cut = rig.tokens(opening+inside)
+          assert_equal ['tool_calls', nil, [{'q' => "cat <<EOF\n<parameter=q>\nx\n</parameter>\n</function>\nEOF"}]], reply(rig, cut+rig.tokens(rest), tools: [LOOKUP])
+          assert_equal ['length', inside, nil], reply(rig, cut+rig.tokens(rest), tools: [LOOKUP], max_tokens: cut.size)
+          assert_equal 0, metric(rig, 'citron_tool_calls_total{result="recovered"}')
+          # One token more would have told whether it was whole.
+          size = rig.tokens(opening+WITHOUT_END).size
+          assert_equal ['length', WITHOUT_END, nil], reply(rig, opening+WITHOUT_END, tools: [LOOKUP], max_tokens: size)
+          assert_equal 'tool_calls', reply(rig, opening+WITHOUT_END, tools: [LOOKUP], max_tokens: size+1)[0]
+        end
+      end
     end
   end
 
@@ -252,7 +274,7 @@ class ServerOutputTest < Minitest::Test
       once = rig.chat('Hi', response_format: FORMAT, temperature: 0).json
       assert_equal({'ok' => true}, JSON.parse(once.dig('choices', 0, 'message', 'content')))
       assert_operator once.dig('citron', 'guided', 'forced'), :>, 2
-      rig.engines.first.fail(RuntimeError.new('Vulkan returned -4'), after: 3)
+      rig.engines.first.fail(Citron::GpuError.new('Vulkan returned -4'), after: 3)
       again = rig.chat('Hi', response_format: FORMAT, temperature: 0).json
       assert_equal 1, rig.engines.last.requests.size
       assert_equal once['citron'], again['citron']
@@ -292,7 +314,7 @@ class ServerOutputTest < Minitest::Test
       first, second = rig.engines
       first.hold
       second.hold
-      first.fail(RuntimeError.new('Vulkan returned -4'))
+      first.fail(Citron::GpuError.new('Vulkan returned -4'))
       client = Thread.new { rig.chat }
       rig.wait_until { first.requests.size == 1 }
       id = rig.app.live_requests.first[:id]

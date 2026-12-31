@@ -388,13 +388,13 @@ module Citron
              more: 'This stops a web page that makes its own name resolve to this machine. Ours are localhost, 127.0.0.1, [::1], the address that a request came to, the --listen host and those of --allow-host. Without it such requests are served, logged once per name and counted in citron_foreign_host_requests_total.'
       option 'allow-host', String, arg: 'NAME[,NAME...]', to: :server, list: :names, parse: method(:parse_names), shown: 'none',
              help: 'Host names that are ours too',
-             more: 'Such as the name that a reverse proxy passes on: --allow-host citron.home.arpa. May be given again to add more.'
+             more: 'Such as the name that a reverse proxy passes on: --allow-host citron.home.arpa. May be given again to add more. /admin then needs --admin-token, because a request that a proxy passes on can look like one from this machine.'
       option 'sse-keepalive', Float, arg: 'SECONDS', to: :server, check: NONNEGATIVE, shown: '15 for newer APIs',
              help: 'Keep-alive on streams silent for so long',
              more: '15 for /v1/messages and /v1/responses, 0 (never) for the others. It is there so that a client or a proxy does not give up on a request that waits or prefills.'
       option 'admin-token', String, arg: 'TOKEN', to: :server, secret: true, shown: 'this machine only', check: ->(v) { 'needs a token without spaces' unless v.match?(/\A\S+\z/) },
              help: 'Let whoever sends it use /admin',
-             more: 'From anywhere, as Authorization: Bearer TOKEN; without this option /admin answers only on this machine. /admin takes GPUs out of service and back. Other users of the machine can read a command line, so prefer a config file. See docs/operations.md.'
+             more: 'From anywhere, as Authorization: Bearer TOKEN; without this option /admin answers only on this machine, and not with --allow-host. Set it behind a reverse proxy. /admin takes GPUs out of service and back. Other users of the machine can read a command line, so prefer a config file. See docs/operations.md.'
     end
 
     group 'Logging' do
@@ -484,11 +484,18 @@ module Citron
       given
     end
 
+    # Beginnings that were enough for these options, as OptionParser allows,
+    # until others came to share them. Neither help nor the docs list them.
+    SHORT = {'listen' => %w[lis list], 'context-size' => %w[con], 'slot-quantum' => %w[slo slot slot-], 'model-id' => %w[model-],
+             'presence-penalty' => %w[pres prese], 'reasoning-temperature' => %w[reasoning-]}.freeze
+
     def self.define(opts, option, given)
       types = option.valued? && option.type != String ? [option.type] : []
-      opts.on(*option.spellings, *types) do |value|
+      short = SHORT.fetch(option.name, []).map { |name| "--#{name}" }
+      opts.on(*option.spellings, *short, *types) do |value|
         given[option.name] = if value.nil?
-                               BARE
+                               # Said again, --listen keeps the endpoint it has.
+                               option.name == 'listen' ? given.fetch('listen', BARE) : BARE
                              else
                                value = option.parse.call(value) if option.parse
                                problem = option.check&.call(value)

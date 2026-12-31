@@ -91,7 +91,7 @@ class ReplicaTest < Minitest::Test
   end
 
   def test_failed_load_marks_the_replica_failed
-    r = Citron::Replica.new(1, LoadingCache.new(RuntimeError.new('Vulkan returned -2')), Citron::SlotScheduler.new(1), gpu_index: 1, state: :loading)
+    r = Citron::Replica.new(1, LoadingCache.new(Citron::GpuError.new('Vulkan returned -2')), Citron::SlotScheduler.new(1), gpu_index: 1, state: :loading)
     refute r.load
     assert r.failed?
     assert_match(/Vulkan returned -2/, r.error.message)
@@ -105,7 +105,7 @@ class ReplicaTest < Minitest::Test
     def configuration(*) = :shared
     def prepare(*) = @fail_prepare && raise(@fail_prepare)
     def load = nil
-    def move_out(*) = raise(RuntimeError, 'Vulkan returned -4')
+    def move_out(*) = raise(Citron::GpuError, 'Vulkan returned -4')
     def close = nil
   end
 
@@ -127,7 +127,7 @@ class ReplicaTest < Minitest::Test
 
   def test_failures_in_a_row_take_a_gpu_out_of_service
     scripted do |r|
-      lost = -> { RuntimeError.new('Vulkan returned -4') }
+      lost = -> { Citron::GpuError.new('Vulkan returned -4') }
       2.times { |i| ask(r, [i], lost.call) }
       assert r.ready? && r.suspect?
       assert_equal :fine, ask(r, [9], :fine)
@@ -150,7 +150,7 @@ class ReplicaTest < Minitest::Test
   def test_what_is_not_the_gpus_fault_does_not_count
     scripted(fail_after: 1) do |r|
       errors = [ArgumentError, KeyError, IOError, Citron::RequestError, Citron::PromptCache::Stale, Citron::PromptCache::Cancelled,
-                Citron::Scheduler::Cancelled, Citron::PromptCache::LoopBusy, Errno::ENOSPC].map(&:new)
+                Citron::Scheduler::Cancelled, Citron::PromptCache::LoopBusy, Errno::ENOSPC, RuntimeError].map(&:new)
       errors.each_with_index { |e, i| assert_same e, ask(r, [i], e) }
       # Nor is what the client's side raises.
       assert_raises(RuntimeError) { r.run(nil, [1], ->(_, out) { out.call(1) }) { |_| raise 'the socket broke' } }
@@ -161,7 +161,7 @@ class ReplicaTest < Minitest::Test
       assert r.failed?
     end
     scripted(fail_after: 0) do |r|
-      5.times { |i| ask(r, [i], RuntimeError.new('lost')) }
+      5.times { |i| ask(r, [i], Citron::GpuError.new('lost')) }
       assert_equal [true, 5], [r.ready?, r.failures]
     end
   end
@@ -169,10 +169,10 @@ class ReplicaTest < Minitest::Test
   # A reply that kept no format was computed all the same.
   def test_a_reply_refused_at_its_end_is_a_working_gpu
     scripted do |r|
-      2.times { |i| ask(r, [i], RuntimeError.new('Vulkan returned -4')) }
+      2.times { |i| ask(r, [i], Citron::GpuError.new('Vulkan returned -4')) }
       ask(r, [5], Citron::RequestError.new('no such JSON', code: 'guided_output_failed', status: 500))
       refute r.suspect?
-      2.times { |i| ask(r, [i], RuntimeError.new('Vulkan returned -4')) }
+      2.times { |i| ask(r, [i], Citron::GpuError.new('Vulkan returned -4')) }
       assert r.ready?
     end
   end
@@ -180,10 +180,10 @@ class ReplicaTest < Minitest::Test
   # One bad step fails every request in it with the same error.
   def test_one_failed_step_is_one_failure
     scripted(fail_after: 2) do |r|
-      e = RuntimeError.new('Vulkan returned -4')
+      e = Citron::GpuError.new('Vulkan returned -4')
       4.times { |i| ask(r, [i], e) }
       assert_equal [true, 1], [r.ready?, r.failures]
-      ask(r, [5], RuntimeError.new('Vulkan returned -4'))
+      ask(r, [5], Citron::GpuError.new('Vulkan returned -4'))
       assert r.failed?
     end
   end
@@ -191,12 +191,52 @@ class ReplicaTest < Minitest::Test
   # Or one prompt that no GPU survives would take them all out.
   def test_one_request_sent_again_and_again_counts_once
     scripted do |r|
-      6.times { ask(r, [1, 2], RuntimeError.new('ring timeout')) }
+      6.times { ask(r, [1, 2], Citron::GpuError.new('ring timeout')) }
       assert_equal [true, 6], [r.ready?, r.failures]
-      r.cache.fail_prepare = RuntimeError.new('GPU memory is full')
+      r.cache.fail_prepare = Citron::GpuError.new('GPU memory is full')
       2.times { ask(r, [1, 2], :fine) }
       assert r.failed?
     end
+  end
+
+  # Its first failure counted against the GPU until the second one, elsewhere,
+  # showed whose fault it was.
+  def test_a_prompt_that_fails_on_two_gpus_counts_for_neither
+    lost = -> { Citron::GpuError.new('Vulkan returned -4') }
+    again = ->(r, ids, on, error) { r.run(nil, ids, ->(_, _) { raise error }, failed_on: on) rescue $! }
+    scripted do |a|
+      scripted do |b|
+        10.times do |i|
+          ask(a, [i], lost.call)
+          assert a.suspect?
+          again.call(b, [i], a, lost.call)
+        end
+        assert_equal [true, true, false, false], [a.ready?, b.ready?, a.suspect?, b.suspect?]
+        assert_equal 10, b.failures
+        # Sent once more, it counts no more on either.
+        5.times { |i| [a, b].each { |r| ask(r, [i], lost.call) } }
+        refute a.suspect? || b.suspect?
+        # A failure on the same GPU, or of another kind, absolves nobody.
+        again.call(b, [50], b, lost.call)
+        assert b.suspect?
+        b.cache.fail_prepare = Citron::GpuError.new('GPU memory is full')
+        2.times { again.call(b, [0], a, lost.call) }
+        assert b.failed?
+      end
+    end
+  end
+
+  # Nobody waits for it, so no request would tell.
+  def test_a_failure_of_background_work_counts
+    failures = [Citron::GpuError.new('Vulkan returned -4'), RuntimeError.new('no such row'), IOError.new('disk')]
+    scheduler = Citron::SlotScheduler.new(1, idle: -> { (e = failures.shift) ? raise(e) : false })
+    r = Citron::Replica.new(0, ScriptedCache.new, scheduler)
+    3.times { |i| ask(r, [i], :fine) }
+    Thread.pass until failures.empty?
+    assert_equal :fine, ask(r, [4], :fine)
+    assert_operator r.failures, :<=, 1
+  ensure
+    r&.close
   end
 
   # Resumed while #unload waits for the GPU thread.
@@ -223,6 +263,36 @@ class ReplicaTest < Minitest::Test
     end
   end
 
+  # The retry thread begins to load a GPU just before somebody drains it.
+  def test_a_load_that_a_drain_overtakes_does_nothing
+    cache = LoadingCache.new
+    cache.define_singleton_method(:unload) { [0, 0] }
+    r = Citron::Replica.new(0, cache, Citron::SlotScheduler.new(2), gpu_index: 0, state: :failed)
+    passed, drained = Queue.new, Queue.new
+    cache.define_singleton_method(:configuration) do |*|
+      if Thread.current.name == 'retry'
+        passed << true
+        drained.pop
+      end
+      :shared
+    end
+    loading = Thread.new do
+      Thread.current.name = 'retry'
+      r.load
+    end
+    passed.pop
+    assert r.drain
+    assert r.unload
+    drained << true
+    refute loading.value
+    assert_equal [:drained, nil], [r.state, cache.loaded_on]
+    assert r.resume
+    assert r.load
+    refute_nil cache.loaded_on
+  ensure
+    r&.close
+  end
+
   def test_a_dead_gpu_thread_fails_its_replica_for_good
     scripted do |r|
       step = Object.new
@@ -246,7 +316,7 @@ class ReplicaTest < Minitest::Test
       b = replica(1)
       router = Citron::Router.new([a, b])
       assert_equal 0, router.choose([[0, 1], [1, 1]])
-      ask(a, [1], RuntimeError.new('lost'))
+      ask(a, [1], Citron::GpuError.new('lost'))
       assert_equal 1, router.choose([[0, 1], [1, 1]])
       assert_equal 0, router.choose([[0, 0], [1, 1]])
     ensure

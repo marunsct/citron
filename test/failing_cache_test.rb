@@ -19,13 +19,13 @@ class FailingCacheTest < Minitest::Test
 
     %i[prefill transfer_kv append_kv swap_slot snapshot rewind].each do |name|
       define_method(name) do |*args, **options, &block|
-        raise 'Vulkan returned -4' if Target.fail.call
+        raise Citron::GpuError, 'Vulkan returned -4' if Target.fail.call
         super(*args, **options, &block)
       end
     end
 
     def step(id)
-      raise 'Vulkan returned -4' if Target.fail.call
+      raise Citron::GpuError, 'Vulkan returned -4' if Target.fail.call
       self.script = [0]
       super
       sum = tokens.last(40).each_with_index.sum { |t, i| t*(i+7) } + tokens.size*31
@@ -108,7 +108,11 @@ class FailingCacheTest < Minitest::Test
           sleep rng.rand*0.05
           gone.close
         end
-        reply = reply(rig.post('/v1/chat/completions', body), body[:stream]) or next
+        response = rig.post('/v1/chat/completions', body)
+        reply = reply(response, body[:stream]) or next
+        # With the larger slots out of service, a smaller one ends it early.
+        record = rig.app.request_log.records(type: 'request').find { |r| r['id'] == response['x-request-id'] }
+        next if record['finish_reason'] == 'length' && record['generated_tokens'] < 60
         first = @lock.synchronize { @replies[talk.inspect] ||= reply }
         assert_equal first, reply
         talk += [{role: 'assistant', content: reply}, {role: 'user', content: "next #{rng.rand(1000)}"}] unless rng.rand < 0.25

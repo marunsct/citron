@@ -20,6 +20,8 @@ module Citron
   class Replica
     # Failures in a row that take a GPU out of service.
     FAIL_AFTER = 3
+    # Prompts remembered that failed on two GPUs (#absolve).
+    ABSOLVED = 64
 
     # The graphs could not be recorded (or the weights loaded) for a request.
     class PrepareFailed < EngineError; end
@@ -40,8 +42,9 @@ module Citron
       # Guards the state and the counts below: every request thread and the
       # GPU thread report here. Nothing is called while it is held.
       @lock = Mutex.new
-      @failures, @incidents, @streak, @suspect = 0, [], {}, false
+      @failures, @incidents, @streak, @suspect, @absolved = 0, [], {}, false, {}
       @slot_scheduler.on_death = method(:thread_died) if @slot_scheduler.respond_to?(:on_death=)
+      @slot_scheduler.on_idle_error = ->(e) { failure(e) if Replica.fault?(e) } if @slot_scheduler.respond_to?(:on_idle_error=)
     end
 
     def state = @state
@@ -59,15 +62,16 @@ module Citron
     def label = @gpu_index ? "GPU #{@gpu_index}" : 'GPU'
 
     # Whether e is a failure of a GPU, which another one, or this one with
-    # its graphs recorded again, may not repeat. Compute.check and the native
-    # code raise a bare RuntimeError. An ArgumentError and the like is a
-    # mistake in the engine that the same request meets anywhere, and an
-    # IOError the client's or the disk's.
-    def self.fault?(e) = e.instance_of?(RuntimeError) || e.is_a?(EngineError)
+    # its graphs recorded again, may not repeat: a GpuError, graphs that could
+    # not be recorded, or a GPU thread that ended. Anything else that comes out
+    # of the engine, a RuntimeError or an ArgumentError, is a mistake in it that
+    # the same request meets anywhere, and an IOError the client's or the disk's.
+    def self.fault?(e) = e.is_a?(EngineError)
 
     # Run a request on this replica's GPU thread (see SlotScheduler#run).
-    # meter: its Timings.
-    def run(sampling, ids, work, cancelled: nil, meter: nil, &deliver)
+    # meter: its Timings. failed_on: the replica on which this request met a
+    # GpuError before, if it did.
+    def run(sampling, ids, work, cancelled: nil, meter: nil, failed_on: nil, &deliver)
       # What the caller's block raises says nothing about the GPU.
       talking = false
       tell = lambda do |*args|
@@ -84,8 +88,24 @@ module Citron
       worked
       raise
     rescue StandardError => e
-      failure(e, ids.hash) if !talking && Replica.fault?(e)
+      if !talking && Replica.fault?(e)
+        prompt = ids.hash
+        # Two GPUs failed on it: more likely its fault than theirs.
+        [self, failed_on].each { |replica| replica.absolve(prompt) } if e.is_a?(GpuError) && failed_on && !failed_on.equal?(self)
+        failure(e, prompt)
+      end
       raise
+    end
+
+    # Failures on this prompt, past or to come, say nothing about this GPU.
+    def absolve(prompt)
+      @lock.synchronize do
+        @absolved.delete(prompt)
+        @absolved[prompt] = true
+        @absolved.shift if @absolved.size > ABSOLVED
+        @streak.delete(prompt)
+        @suspect = false if @streak.empty?
+      end
     end
 
     # Load the weights and record the graphs now, on the GPU thread, rather
@@ -95,7 +115,8 @@ module Citron
     def load
       return false if draining? || drained?
       started = Profile.clock
-      @slot_scheduler.run(@cache.configuration(nil, nil), ->(_pause, _out) { nil }, prepare: -> { @cache.load }, slotless: true)
+      # A drain may come before the GPU thread gets to this (see #unload).
+      @slot_scheduler.run(@cache.configuration(nil, nil), ->(_pause, _out) { nil }, prepare: -> { @cache.load unless draining? || drained? }, slotless: true)
       @lock.synchronize do
         @streak.clear
         @suspect = false
@@ -236,11 +257,13 @@ module Citron
         next if @incidents.any? { |seen| seen.equal?(error) }
         @incidents = [*@incidents, error].last(8)
         @failures += 1
+        # The graphs are recorded without regard to the prompt.
+        prompt = nil if error.is_a?(PrepareFailed)
+        next if @absolved.key?(prompt)
         @suspect = true
         # A request that fails wherever it runs, and is sent again and again,
-        # counts once, or it would take one GPU after the other out. Recording
-        # the graphs has nothing to do with the request.
-        @streak[error.is_a?(PrepareFailed) || prompt.nil? ? error.object_id : prompt] = true
+        # counts once, or it would take one GPU after the other out.
+        @streak[prompt || error.object_id] = true
         next unless @state == :ready && @fail_after.positive? && @streak.size >= @fail_after
         @state, @error = :failed, error
         @streak.size

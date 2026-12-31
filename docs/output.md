@@ -21,7 +21,7 @@ A model may stop inside its thinking block. The client then gets `finish_reason:
 
 With `--thinking-guard`, the probability of an end token goes to `</think>` while the model is thinking, so that it goes on to answer. The reasoning also gets a budget: the reply's limit less `--answer-reserve`, or half of a limit too small for that. A smaller budget in the request holds. A tool call that the model writes inside its reasoning may still end the reply.
 
-Reasoning that repeats itself is looked for from 3,000 tokens on: the same 20 tokens, four times within the last 1,024. `log` counts it (`citron_thinking_loops_total`, and `thinking_loop_at` in the log record). `act` also closes the thinking block, as an exhausted budget does.
+Reasoning that repeats itself is looked for from 3,000 tokens on: at least a quarter of the last 1,024 tokens has to lie in pieces of 20 tokens that occur at least four times. A table's rule or a path that is named often is not enough. `log` counts it (`citron_thinking_loops_total`, and `thinking_loop_at` in the log record). `act` also closes the thinking block, as an exhausted budget does.
 
 ### Ending the reasoning of a running request
 
@@ -44,7 +44,7 @@ POST /v1/chat/completions/control
 
 The model writes every parameter as text. A value becomes a number, boolean, list, object or null where the parameter's `type` says so, or the types of its `anyOf` or `oneOf`: `5` for an integer or null gives `5`, not `"5"`. Where such a union allows a string, or has a branch without a `type` (a `$ref`), the value stays a string, except that `null` is null if that is allowed. Strict tools under `--guided-output` read values by the whole schema.
 
-`citron_tool_calls_total{result}` counts each call once: `parsed`, `recovered`, `schema_invalid` (it parsed, but the tool is unknown, a required parameter is missing or a value has another type; it is passed on unless the tool is unknown) or `unparsed`. A call that the reply's limit cut off is not counted.
+`citron_tool_calls_total{result}` counts each call once: `parsed`, `recovered`, `schema_invalid` (it parsed, but the tool is unknown, a required parameter is missing or a value has another type; it is passed on unless the tool is unknown) or `unparsed`. A call that the reply's limit cut off is not counted, and never recovered: what looks like its end may stand inside a value, such as a file about tool calls.
 
 ## Guided output
 

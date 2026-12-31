@@ -157,8 +157,8 @@ module Citron
           return unless @memory && reply.tokens
           transcript = Transcript.new
           JSON.parse(JSON.generate(@items)).each { |item| Server::Responses.item(transcript, item) }
-          message = transcript.messages.last or return
-          @memory.keep(message, reply.tokens, answer: !@job.options[:thinking])
+          return unless transcript.messages.size == 1
+          @memory.keep(@job.conversation.messages + transcript.messages, reply.tokens, answer: !@job.options[:thinking])
         end
       end
     end

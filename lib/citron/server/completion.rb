@@ -198,13 +198,14 @@ module Citron
         router.start_loop(place) if place
         # Prefill progress is written by the requesting thread, like tokens.
         report = timings.on_progress
-        failure = lost = nil
+        failure = lost = failed_on = nil
         begin
-          run = Attempt.new(job, timings, ticket, place, entry, lost, false)
+          run = Attempt.new(job, timings, ticket, place, entry, lost, false, nil, failed_on)
           run_once(run, encoder, report, gone, on_position)
         rescue StandardError => e
           raise unless lost.nil? && (cause = rerun_cause(e, run))
           lost = run.replica
+          failed_on = lost if e.is_a?(GpuError)
           warn "citron: #{job.id} runs again: #{cause == 'gpu_reset' ? e.message : e.full_message}"
           ticket = @scheduler.requeue(ticket)
           count_requeue(cause)
@@ -227,7 +228,8 @@ module Citron
       # One run of a request on a GPU. avoid: the replica that an earlier run
       # was lost on; replica: the one this run got; delivered: whether the
       # client may have got a part of the reply, or its connection failed.
-      Attempt = Struct.new(:job, :timings, :ticket, :place, :entry, :avoid, :delivered, :replica)
+      # failed_on: avoid, if this request itself met the GPU's error there.
+      Attempt = Struct.new(:job, :timings, :ticket, :place, :entry, :avoid, :delivered, :replica, :failed_on)
 
       # Why a request that failed with error may run again, or nil.
       def rerun_cause(error, run)
@@ -300,7 +302,7 @@ module Citron
             end
             generate_on(replica, job, run.timings, run.ticket, entry, pause, out)
           end
-          replica.run(job.sampling, job.ids, work, cancelled: gone, meter: run.timings, &deliver)
+          replica.run(job.sampling, job.ids, work, cancelled: gone, meter: run.timings, failed_on: run.failed_on, &deliver)
         ensure
           # Before the slot is free, and those that wait for either look.
           router.leave_loop(place) if place
@@ -455,7 +457,7 @@ module Citron
         if prior && prior != 'off' && effort
           if off
             kept = prior
-          elsif effort != prior && Sampling::EFFORTS.index(prior) > Sampling::EFFORTS.index(effort) && reasoning_budget(data)
+          elsif effort != prior && (rank = Sampling::EFFORTS.index(effort)) && Sampling::EFFORTS.index(prior) > rank && reasoning_budget(data)
             kept = prior
           end
         end
@@ -553,7 +555,13 @@ module Citron
           encoder.start(job)
           # With return_progress, report prefill progress as llama-server does.
           progress = job.options[:return_progress]
-          timings.on_progress = ->(fields) { encoder.progress(prompt_progress: fields) } if progress
+          # A request that lost its GPU starts over: its client hears of it again
+          # once it is past what the first run read.
+          shown = 0
+          timings.on_progress = lambda do |fields|
+            encoder.progress(prompt_progress: fields) if fields[:processed] >= shown
+            shown = [shown, fields[:processed]].max
+          end if progress
           # Report the place in line while queued. With return_progress this is
           # an event that clients can show; otherwise a comment, which also
           # detects a closed connection early.

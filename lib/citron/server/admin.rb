@@ -48,12 +48,14 @@ module Citron
 
       # Whether the request may use /admin; answers it if not. With
       # --admin-token its bearer may, from anywhere, and nobody else. Without
-      # one, this machine may, and --api-key was asked for before (Auth#admit).
+      # one, this machine may (#local?), and --api-key was asked for before
+      # (Auth#admit).
       def admin?(req, res)
         unless @admin_token
           return true if local?(req)
           count_refusal('unauthorized')
-          error(res, 403, 'Only for this machine; start the server with --admin-token to allow others', 'unauthorized')
+          who = Array(@allow_host).empty? ? 'Only for this machine; start the server' : 'A server with --allow-host may be behind a proxy; start it'
+          error(res, 403, "#{who} with --admin-token to allow others", 'unauthorized')
           return false
         end
         given = req['authorization'].to_s[/\ABearer +(\S+) *\z/i, 1]
@@ -127,7 +129,7 @@ module Citron
       def gpu_reports(list)
         devices = begin
           Compute.devices
-        rescue RuntimeError
+        rescue GpuError
           []
         end
         list.map do |r|
