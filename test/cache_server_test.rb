@@ -209,6 +209,25 @@ class CacheServerTest < Minitest::Test
     end
   end
 
+  # Agents that start at once, with nothing pinned for them (--hold-openings).
+  def test_a_fan_out_reads_its_opening_once
+    shared = [msg('system', words('rule', 2000)), msg('user', words('context', 400))]
+    serve(cache: {pins: 2, stable: 2048, hold: 30}, parallel: 4) do |rig, targets,|
+      # A GPU takes its time.
+      read(rig, [msg('user', 'Hi')], key: 'first')
+      targets.first.define_singleton_method(:prefill) { |ids, &block| sleep(0.05).then { super(ids, &block) } }
+      before = targets.first.prefilled
+      timings = Array.new(4) { |i| Thread.new { read(rig, shared+[msg('user', "Part #{i}.")], key: "agent#{i}") } }.map(&:value)
+      waited, reading = timings.partition { |t| t['cache_held_ms'] }
+      assert_equal [3, ['pin'], 0], [waited.size, waited.map { |t| t['cache_path'] }.uniq, reading.first['cache_n']]
+      pinned = waited.first['cache_n']
+      assert_operator pinned, :>=, 6144
+      assert_operator targets.first.prefilled-before, :<, pinned+4*2100
+      assert_includes rig.get('/metrics').body, "citron_prompt_cache_opening_holds_total 3\n"
+      assert_equal 3, rig.app.request_log.records.count { |record| record['cache_held_ms'].to_i.positive? }
+    end
+  end
+
   # A request that loses its GPU runs again on the other one: there it reads
   # and pins the same opening, and its one record is that of the second run.
   def test_a_pin_and_a_miss_survive_a_failing_gpu

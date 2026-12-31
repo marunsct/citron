@@ -45,6 +45,13 @@ Which pins take the N places:
 
 So N should cover the long openings in use at one time, such as the number of runs times the number of tool lists.
 
+Conversations that start together would each read the opening they share. A client can pin it first. Or let the server see to it with `--hold-openings SECONDS` (0 by default, which is never; it needs `--pin-prefixes`): a new conversation then waits, for at most so long, while a request in another slot of its GPU is still reading an opening that both share and the cache does not hold (2,048 tokens or more). That request pins the opening when it gets to its end, and the new one starts there.
+
+* The waiting request keeps its slot, which reads nothing meanwhile. It would have read the same tokens there, by turns with the other request, so both are done sooner.
+* If the request that reads is cancelled or fails, one of those that wait reads the opening and the others wait for that one. A request that has waited for SECONDS in all reads its prompt itself. 30 is enough for an opening of 40,000 tokens.
+* It covers one GPU: a fan-out over two reads its opening twice. To read it once, [pin it](api.md#pin-an-opening-before-a-fan-out).
+* A conversation that the slot held is parked before the wait.
+
 ## The same reply for the same prompt
 
 The last bits of the model's arithmetic depend on how a prompt is split into GPU runs, and that depends on what the cache had. So even at `--temperature 0` a prompt can get another reply on a busy server.

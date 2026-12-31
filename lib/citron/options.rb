@@ -298,6 +298,9 @@ module Citron
       option 'pin-prefixes', Integer, arg: 'N', to: :server, default: 0, check: NONNEGATIVE,
              help: 'Keep up to N openings that conversations share',
              more: 'Prompt openings that several conversations share (such as a long system prompt), every 8192 tokens, and up to 3N shorter ones (2048, 4096 or 6144 tokens), for any conversation on any GPU to start from.'
+      option 'hold-openings', Float, arg: 'SECONDS', to: :server, default: 0, check: NONNEGATIVE,
+             help: 'Wait while another request reads the same opening',
+             more: 'For at most so long, a new conversation waits for a request in another slot of its GPU to read the opening they share (2048 tokens or more), then starts from there. Needs --pin-prefixes; 0 for never.'
       option 'share-prefixes', :switch, to: :server, default: true,
              help: "Start from another key's conversation that opens alike",
              more: 'A new conversation starts from another key\'s parked conversation that opens the same way. With --pin-prefixes, the opening where two such conversations part is pinned.'

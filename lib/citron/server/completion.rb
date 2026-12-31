@@ -668,7 +668,7 @@ module Citron
                   decode_ms: account[:decode_ms].round, decode_per_second: stats[:predicted_per_second].to_f.round(1),
                   cache_path: stats[:cache_path], cache_reason: stats[:cache_reason], cache_diverged_at: stats[:cache_diverged_at],
                   cache_restored_at: stats[:cache_restored_at], cache_part: stats[:cache_part], cache_cause: stats[:cache_cause],
-                  cache_lost_tokens: stats[:cache_lost_tokens], history_tokens: cache&.history, discarded_tokens: cache&.discarded,
+                  cache_lost_tokens: stats[:cache_lost_tokens], cache_held_ms: stats[:cache_held_ms]&.round, history_tokens: cache&.history, discarded_tokens: cache&.discarded,
                   openings: (entry[:openings] unless entry[:openings].to_h.empty?), tokenize_ms: entry[:tokenize_ms], draft_n: stats[:draft_n], draft_accepted: stats[:draft_n_accepted],
                   draft_batched_n: stats[:draft_batched_n], loop_passes: (entry[:loop_passes] if entry[:loop_passes].to_i > 1),
                   **time.except(:duration_ms, :queue_ms, :prefill_ms, :decode_ms), **reply_fields(entry[:timings])}.compact

@@ -227,6 +227,7 @@ The server reads and pins no more than that, counted from the start of the promp
 | `cache_part` | The message it changed in: `index` of `of` messages, `role`, and `tool` for a tool's result or an assistant's calls. Message 0 is the template's own, with the role `header` (the reasoning effort) or `tools` (the tool list); `reply` is the turn the model is to write |
 | `cache_lost_tokens` | Tokens prefilled that the cache would have served had nothing changed |
 | `cache_pinned_tokens` | With `cache_pin`: the tokens pinned |
+| `cache_held_ms` | With `--hold-openings`: how long it waited for another request to read the opening they share. Part of `setup_ms` in the request log |
 
 | `cache_cause` | Meaning | What helps |
 | --- | --- | --- |
