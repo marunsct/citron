@@ -81,7 +81,7 @@ class ServerBootTest < Minitest::Test
       assert_kind_of Array, props.dig('citron', 'features')
       assert_match(/\Acitron: commit #{build['commit'] || 'unknown'}/, rig.log)
       assert_equal [[0, false, 4096], [1, false, 4096]], rig.get('/slots').json.map { |s| s.values_at('id', 'is_processing', 'n_ctx') }
-      assert_equal({'status' => 'ok'}, rig.get('/health').json)
+      assert_equal({'status' => 'ok', 'gpus' => [{'state' => 'ready'}]}, rig.get('/health').json)
       assert_equal 'rig', rig.get('/v1/models').json.dig('data', 0, 'id')
       metrics = rig.get('/metrics')
       assert_match %r{\Atext/plain}, metrics['content-type']

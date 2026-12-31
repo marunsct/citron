@@ -56,6 +56,7 @@ module Citron
         out << %(citron_slots{state="busy"} #{busy}\ncitron_slots{state="idle"} #{[@scheduler.slots - busy, 0].max}\n)
         out << "# HELP citron_queued_requests Requests waiting for a slot.\n# TYPE citron_queued_requests gauge\n"
         out << "citron_queued_requests #{@scheduler.queued}\n"
+        out << service_metrics << refusal_metrics
         if @loop_context
           looping = router.looping
           out << "# HELP citron_loop_slots Requests that may run three passes at once, by state.\n# TYPE citron_loop_slots gauge\n"

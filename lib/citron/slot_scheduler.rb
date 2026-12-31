@@ -1,3 +1,4 @@
+require_relative 'errors'
 require_relative 'prompt_cache'
 require_relative 'profile'
 
@@ -16,9 +17,15 @@ module Citron
   # decode step for all of them). When such a request comes up, the step
   # runs once and every request waiting on it resumes in turn. They keep
   # the GPU for quantum steps in a row; then the other requests get a turn.
+  #
+  # Short maintenance work (moving a conversation out, writing them to disk)
+  # takes no slot and runs at the next turn, however many requests run.
+  #
+  # A request's failure ends that request. If the thread itself fails, every
+  # request here gets an EngineError, now and from then on (#dead?).
   class SlotScheduler
     Cancelled = PromptCache::Cancelled
-    Job = Struct.new(:work, :configuration, :events, :fiber, :cancelled, :prepare, :step)
+    Job = Struct.new(:work, :configuration, :events, :fiber, :cancelled, :prepare, :step, :slotless)
     # Seconds between a waiting request's cancellation checks.
     POLL = 0.25
 
@@ -39,6 +46,8 @@ module Citron
       # Every request between #run and its end, the one on the GPU included.
       @jobs = []
       @closed = false
+      # What ended the GPU thread, once something has.
+      @dead = nil
       @idle = idle
       @idle_done = false
       @thread = Thread.new { serve }
@@ -46,9 +55,14 @@ module Citron
     end
 
     attr_reader :slots
+    # Called on the GPU thread with the error that ended it, before its
+    # requests learn of it.
+    attr_writer :on_death
+
+    def dead? = !!@dead
 
     # The number of requests that hold a slot.
-    def processing = @mutex.synchronize { @active.size }
+    def processing = @mutex.synchronize { holding }
     def queued = @mutex.synchronize { @waiting.size }
 
     # Run work.call(pause, out) on the GPU thread. pause.call gives up the
@@ -63,10 +77,14 @@ module Citron
     # cancelled, when given, is polled on the calling thread: once true (the
     # client went away without any output to fail on), the request is
     # cancelled as above.
-    def run(configuration, work, prepare: nil, cancelled: nil, &deliver)
-      job = Job.new(work, configuration, Queue.new, nil, false, prepare)
+    # slotless: maintenance that needs no slot of its own, and no pause.
+    def run(configuration, work, prepare: nil, cancelled: nil, slotless: false, &deliver)
+      job = Job.new(work, configuration, Queue.new, nil, false, prepare, nil, slotless)
+      sent = false
       @mutex.synchronize do
         raise IOError, 'scheduler closed' if @closed
+        raise stopped if @dead
+        sent = true
         @waiting << job
         @jobs << job
         @ready.signal
@@ -90,7 +108,7 @@ module Citron
         end
       end
     rescue Exception
-      unless finished
+      if sent && !finished
         job.cancelled = true
         @mutex.synchronize { @ready.signal }
         # Wait until the fiber has unwound and released its slot.
@@ -145,7 +163,33 @@ module Citron
         end
         Profile.time('turn') { resume(job) }
       end
+    rescue Exception => e
+      die(e)
+      raise if e.is_a?(SystemExit) || e.is_a?(Interrupt)
     end
+
+    # Nothing will run here any more, and the state of the GPU is unknown.
+    # Every request in #run waits for an event that only this thread sends.
+    def die(error)
+      jobs = @mutex.synchronize do
+        @dead = error
+        @waiting.clear
+        @active.clear
+        @jobs.dup
+      end
+      warn "citron: the GPU thread #{Thread.current.name} stopped: #{error.full_message}"
+      @on_death&.call(error)
+    rescue StandardError => e
+      warn "citron: #{e.full_message}"
+    ensure
+      jobs&.each { |job| job.events << [:error, stopped] }
+    end
+
+    # One for each request: raising an error writes its backtrace.
+    def stopped = EngineError.new("the GPU thread stopped (#{@dead.class}: #{@dead.message})")
+
+    # Requests in @active that hold a slot.
+    def holding = @active.count { |job| !job.slotless }
 
     # Resume a request for one turn, then queue it again (at the front when
     # it waits for a step that shares the GPU) or report how it ended.
@@ -225,11 +269,18 @@ module Citron
       end
       # @active omits the request currently on the GPU, which is never the
       # case here: admit runs only between turns.
-      while (job = @waiting.first) && @active.size < slots
-        break unless @active.all? { |other| other.configuration == job.configuration }
+      maintenance = @waiting.select { |job| job.slotless && fits?(job) }
+      unless maintenance.empty?
+        @waiting -= maintenance
+        @active.unshift(*maintenance)
+      end
+      while (job = @waiting.first) && holding < slots
+        break unless fits?(job)
         @active << @waiting.shift
       end
     end
+
+    def fits?(job) = @active.all? { |other| other.configuration == job.configuration }
 
     def start(job)
       Fiber.new do

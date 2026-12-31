@@ -122,6 +122,12 @@ module Citron
       indexes.size == 1 ? indexes.first : indexes
     end
 
+    def self.parse_retry_after(text)
+      return :auto if text == 'auto'
+      invalid 'must be auto or a positive number of seconds' unless text.match?(/\A[1-9][0-9]*\z/)
+      text.to_i
+    end
+
     # Slots, or a hash of them by GPU index.
     def self.parse_slots(text)
       shape = lambda do |part|
@@ -200,12 +206,21 @@ module Citron
       option 'slot-quantum', Integer, arg: 'N', to: :server, key: :quantum, default: 32, check: POSITIVE,
              help: 'Tokens before a request yields the GPU to another',
              more: 'Decoded tokens before a request yields the GPU to one in another slot.'
+      option 'gpu-fail-after', Integer, arg: 'N', to: :server, default: 3, check: NONNEGATIVE,
+             help: 'Failures in a row that take a GPU out of service',
+             more: 'The other GPUs then serve alone. 0 never takes one out.'
+      option 'gpu-retry', Float, arg: 'SECONDS', to: :server, default: 60, check: NONNEGATIVE,
+             help: 'How often to load a GPU that is out of service',
+             more: 'Skipped while other programs hold the memory that the model needs there, unless --no-vram-check. 0 for never.'
     end
 
     group 'Queue and scheduling' do
       option 'queue-depth', Integer, arg: 'N', to: :server, default: 8, check: NONNEGATIVE,
              help: 'Requests that may wait; more get 503',
              more: 'With a preset, twice the number of slots.'
+      option 'retry-after', String, arg: 'SECONDS|auto', to: :server, parse: method(:parse_retry_after), shown: '1',
+             help: 'Retry-After of a request refused while busy',
+             more: 'In seconds. auto estimates it from the queue, at most 30.'
       option 'shutdown-grace', Float, arg: 'N', to: :server, default: 5, check: NONNEGATIVE,
              help: 'Seconds running requests get to finish at shutdown',
              more: 'Then they are cancelled.'

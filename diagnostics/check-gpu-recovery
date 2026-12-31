@@ -1,0 +1,92 @@
+#!/usr/bin/env ruby
+# Does a server keep serving on one GPU while another has no room for the
+# model, and take the other one in once there is room? A second Citron fills
+# the last GPU of the list first and is stopped later. Requests run all the
+# time, and none may fail. Exits with 1 if one does, or the GPU stays away.
+#
+#   diagnostics/check-gpu-recovery --gpus 1,2 [--context N] MODEL.gguf [-- SERVER OPTIONS]
+require 'json'
+require 'net/http'
+require 'optparse'
+
+split = ARGV.index('--')
+extra = split ? ARGV.slice!(split..).drop(1) : []
+gpus, context, port, citron, seconds = '1,2', 262_144, 8191, File.expand_path('../bin/citron', __dir__), 300
+OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf [-- SERVER OPTIONS]"
+  opts.on('--gpus A,B', 'The GPUs to serve on; the last one is filled (default 1,2)') { |v| gpus = v }
+  opts.on('--context N', Integer, 'Context of both servers (default 262144)') { |v| context = v }
+  opts.on('--port N', Integer, 'First of two free ports (default 8191)') { |v| port = v }
+  opts.on('--citron FILE', 'The server to run (default bin/citron)') { |v| citron = v }
+  opts.on('--timeout SECONDS', Integer, 'Most time to load a model (default 300)') { |v| seconds = v }
+end.parse!
+model = ARGV.first or abort 'a model is required'
+abort 'name at least two GPUs' unless gpus.include?(',')
+filled = gpus.split(',').last
+$stdout.sync = true
+
+servers = []
+start = lambda do |at, *options|
+  servers << spawn(citron, '--listen', at.to_s, '--model', model, '--context-size', context.to_s, *options)
+  servers.last
+end
+stop = lambda do |pid|
+  Process.kill('TERM', pid)
+  Process.wait(pid)
+  servers.delete(pid)
+rescue Errno::ESRCH, Errno::ECHILD
+  servers.delete(pid)
+end
+chat = lambda do |at, text|
+  request = Net::HTTP::Post.new('/v1/chat/completions', 'Content-Type' => 'application/json')
+  request.body = JSON.generate(messages: [{role: 'user', content: text}], max_tokens: 32, reasoning_effort: 'off')
+  Net::HTTP.start('127.0.0.1', at, read_timeout: seconds) { |http| http.request(request) }
+end
+health = -> { JSON.parse(Net::HTTP.get(URI("http://127.0.0.1:#{port}/health"))) }
+wait_for = lambda do |what, &ready|
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+  loop do
+    value = begin
+      ready.call
+    rescue SystemCallError, IOError
+      nil # Not listening yet.
+    end
+    return value if value
+    abort "FAILED: no #{what} after #{seconds} s" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+    sleep 0.5
+  end
+end
+
+begin
+  puts "filling GPU #{filled}"
+  hog = start.(port+1, '--gpu', filled)
+  # Its model loads with its first request.
+  wait_for.('second server') { chat.(port+1, 'Say yes.').code == '200' }
+  puts "serving on GPUs #{gpus}"
+  start.(port, '--gpu', gpus, '--gpu-retry', '5', *extra)
+  wait_for.('degraded server') { health.call['status'] == 'degraded' }
+  bad, answered, done = Queue.new, Queue.new, false
+  clients = Array.new(3) do |c|
+    Thread.new do
+      until done
+        reply = chat.(port, "Count to #{c+3}. #{rand(1000)}")
+        reply.code == '200' ? answered << JSON.parse(reply.body).dig('timings', 'gpu') : bad << "#{reply.code} #{reply.body}"
+      end
+    rescue SystemCallError, IOError, Timeout::Error => e
+      bad << e.message
+    end
+  end
+  wait_for.('reply while degraded') { answered.size >= 6 }
+  alone = Array.new(answered.size) { answered.pop }.uniq
+  abort "FAILED: GPU #{filled} answered while it was full; use a larger --context" if alone.include?(filled.to_i)
+  puts "GPU #{filled} is out, the rest answer; making room"
+  stop.(hog)
+  wait_for.('healthy server') { health.call['status'] == 'ok' }
+  wait_for.("reply from GPU #{filled}") { Array.new(answered.size) { answered.pop }.include?(filled.to_i) }
+  done = true
+  clients.each(&:join)
+  abort "FAILED: #{bad.size} requests failed, such as #{bad.pop}" unless bad.empty?
+  puts "OK: GPU #{filled} came back, and no request failed"
+ensure
+  servers.dup.each(&stop)
+end

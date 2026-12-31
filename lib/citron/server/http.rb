@@ -38,9 +38,11 @@ module Citron
         res['Content-Type'] = 'application/json'
         route = req.path
         method = req.request_method
+        # What is known of a completion request, once it is one.
+        call = nil
         model = {id: @name, object: 'model', created: @created, owned_by: 'citron', loop_passes: loop_passes}
         result = case route
-                 when '/health' then {status: 'ok'}
+                 when '/health' then res.status, body = health; body
                  when '/props' then properties
                  when '/metrics'
                    return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
@@ -64,11 +66,15 @@ module Citron
                  when "/v1/models/#{@name}" then model
                  when '/v1/chat/completions', '/v1/completions'
                    return error(res, 405, 'Use POST') unless method == 'POST'
-                   return error(res, 415, 'Expected application/json') unless req['content-type'].to_s.split(';').first.to_s.strip.downcase == 'application/json'
+                   call = open_call(req, route == '/v1/chat/completions')
+                   res['X-Request-Id'] = call.id
+                   unless req['content-type'].to_s.split(';').first.to_s.strip.downcase == 'application/json'
+                     return decline(res, call, 415, 'Expected application/json', 'invalid_request')
+                   end
                    data = JSON.parse(request_body(req))
                    raise RequestError, 'expected a JSON object' unless data.is_a?(Hash)
-                   return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
-                   return completion(req, res, data, route == '/v1/chat/completions')
+                   return decline(res, call, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
+                   return completion(req, res, data, route == '/v1/chat/completions', call)
                  else return error(res, 404, 'Unknown endpoint')
                  end
         return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
@@ -76,28 +82,36 @@ module Citron
       rescue TooLarge
         # A chunked body is cut off where it passed the limit.
         res.keep_alive = false if req['transfer-encoding'] && res.respond_to?(:keep_alive=)
-        error(res, 413, 'Request body is too large')
+        decline(res, call, 413, 'Request body is too large', 'request_too_large')
       rescue JSON::ParserError
-        error(res, 400, 'Invalid JSON')
+        decline(res, call, 400, 'Invalid JSON', 'invalid_request')
       rescue LoopRefused => e
-        res['Retry-After'] = '1' if e.status == 503
-        error(res, e.status, e.message, e.code)
+        res['Retry-After'] = retry_after(1) if e.status == 503
+        decline(res, call, e.status, e.message, e.code)
       rescue Scheduler::Closed
-        error(res, 503, 'The server is shutting down', 'shutting_down')
+        decline(res, call, 503, 'The server is shutting down', 'shutting_down')
       rescue Scheduler::Unavailable
-        error(res, 503, 'No GPU could load the model', 'unavailable')
+        # A GPU that failed is tried again soon, unless --gpu-retry is 0 or
+        # its thread is gone.
+        res['Retry-After'] = GPU_RETRY_SOON.to_s if @gpu_retry&.positive? && replicas.any?(&:retryable?)
+        decline(res, call, 503, 'No GPU is in service', 'unavailable')
       rescue Scheduler::Full
-        res['Retry-After'] = '1'
-        error(res, 503, 'The server is busy; retry later', 'queue_full')
+        res['Retry-After'] = retry_after
+        decline(res, call, 503, 'The server is busy; retry later', 'queue_full')
       rescue Scheduler::Cancelled, PromptCache::Cancelled
         # Cancelled by a shutdown, or the client is gone and reads nothing.
-        return error(res, 503, 'The server is shutting down', 'shutting_down') if @closing
+        return error(res, 503, 'The server is shutting down', 'shutting_down', request_id: call&.id) if @closing
         error(res, 499, 'Client closed the request')
+      rescue PromptCache::Stale
+        # Not this request's fault, and the GPU is being set up again.
+        res['Retry-After'] = '2'
+        error(res, 503, 'The GPU was reset; retry the request', 'gpu_reset', request_id: call&.id)
       rescue RequestError => e
-        error(res, e.status, e.message, e.code, param: e.param, **e.details)
+        call.prompt_tokens ||= e.details[:prompt_tokens] if call
+        decline(res, call, e.status, e.message, e.code, param: e.param, **e.details)
       rescue StandardError => e
-        warn "citron: #{e.full_message}"
-        error(res, 500, 'Inference failed')
+        warn "citron: #{call ? "#{call.id}: " : ''}#{e.full_message}"
+        error(res, 500, 'Inference failed', request_id: call&.id)
       end
 
       private
@@ -120,6 +134,13 @@ module Citron
         text = read.empty? ? whole.to_s.dup : read
         raise TooLarge if text.bytesize > MAX_BODY
         text.force_encoding(Encoding::UTF_8).scrub
+      end
+
+      # Turn a request away: as #error, and counted if it is a completion.
+      def decline(res, call, status, message, code, **details)
+        refuse(call, status, code)
+        details[:request_id] = call.id if call && status >= 500
+        error(res, status, message, code, **details)
       end
 
       # details: more fields for the error object, left out when nil.
