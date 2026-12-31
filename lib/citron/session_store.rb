@@ -275,6 +275,14 @@ module Citron
       end
     end
 
+    # Make the parked conversations of key the last that #trim evicts.
+    def evict_last(key)
+      @lock.synchronize do
+        wanted, others = @entries.partition { |entry| entry.key == key }
+        @entries = others + wanted unless wanted.empty?
+      end
+    end
+
     # Take the entry of key whose reusable prefix (the block's answer, nil
     # for none) is longest and beats min, out of the store.
     def claim(key, min, layout = nil)
