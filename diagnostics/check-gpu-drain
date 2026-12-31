@@ -47,7 +47,8 @@ admin = lambda do |action|
   reply = send.(Net::HTTP::Post.new("/admin/gpus/#{last}/#{action}"))
   abort "FAILED: #{action} answered #{reply.code}: #{reply.body}" unless reply.code == '202'
 end
-report = -> { JSON.parse(Net::HTTP.get(URI("http://127.0.0.1:#{port}/admin/gpus"))).find { |g| g['gpu'] == last } }
+states = -> { JSON.parse(Net::HTTP.get(URI("http://127.0.0.1:#{port}/admin/gpus"))) }
+report = -> { states.call.find { |g| g['gpu'] == last } }
 wait_for = lambda do |what, &ready|
   deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
   loop do
@@ -78,12 +79,17 @@ begin
       bad << e.message
     end
   end
+  # One conversation more than the other GPUs have slots, all at once: some
+  # must go to the GPU that goes. One at a time might never, since the server
+  # sends each to the GPU with fewer requests, and the clients above can fill
+  # the last one up and leave the others with room.
+  at_once = states.call.sum { |gpu| gpu['gpu'] == last ? 0 : gpu['slots'] } + 1
   rounds.times do |round|
-    # Until it lands on the GPU that goes.
     key = nil
     wait_for.("conversation on GPU #{last}") do
-      key = "drain-#{round}-#{rand(1 << 30)}"
-      timings.(chat.("#{key} #{text}", 1, prompt_cache_key: key))['gpu'] == last
+      keys = Array.new(at_once) { |i| "drain-#{round}-#{i}-#{rand(1 << 30)}" }
+      replies = keys.map { |name| Thread.new { chat.("#{name} #{text}", 1, prompt_cache_key: name) } }.map(&:value)
+      key = keys.zip(replies).find { |_, reply| timings.(reply)['gpu'] == last }&.first
     end
     before = report.call
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)

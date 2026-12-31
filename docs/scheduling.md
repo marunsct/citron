@@ -37,7 +37,7 @@ Requests in the slots of one GPU take turns. A turn is a piece of up to 8,192 pr
 
 `--langfix` requests share steps as well.
 
-While it waits for short GPU runs, the server polls, which keeps a CPU core for each GPU busy during decoding. `CITRON_POLL=0` makes it sleep instead, at some cost in speed.
+While it waits for short GPU runs, the server polls, which keeps a CPU core for each GPU busy during decoding. `CITRON_POLL=0` makes it sleep instead: on a Radeon RX 7900 XTX, one request alone then decoded at 264 instead of 275 tokens per second, and took 0.09 instead of 0.86 CPU cores.
 
 ## Several GPUs
 

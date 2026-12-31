@@ -113,7 +113,7 @@ diagnostics/check-gpu-drain --gpus $GPUS --slots 4x170000,8x85000 --rounds 1 $MO
 ## Copying drafts, the thinking guard and guided output
 
 Minutes: 20
-Pass: it exits 0: greedy replies are the same with `--draft-copy`, guided replies are valid and none ends inside its reasoning. Read the tokens per second too: with copying, the first reply (a file repeated) is faster and the second not slower; and few guided tokens needed a fallback.
+Pass: it exits 0: greedy replies are the same with `--draft-copy`, guided replies are valid and none ends inside its reasoning. If a guided reply failed, the lines below say where. Read the tokens per second too: with copying, the first reply (a file repeated) is faster and the second not slower; and few guided tokens needed a fallback.
 
 ```sh
 diagnostics/check-output-options --rounds 8 $MODEL -- --gpu $GPU --draft $DRAFT --parallel 4 --batch-speculate
@@ -161,11 +161,11 @@ curl -s 'http://127.0.0.1:8095/stats/requests?limit=60' | ruby -rjson -e 'JSON.p
 ## Claude Code and Codex finish a task
 
 Minutes: 15
-Pass: read it. Each client lists the files, reads one and answers, without an error. The metrics then show `citron_refusals_total` at 0 and cached prompt tokens; and in the last requests' records, `cache_reason` is `hit` from the second turn of each conversation on. It needs both clients installed ([clients.md](clients.md) has their settings; the second one reads `~/.codex/config.toml`).
+Pass: read it. Each client lists the files, reads one and answers, without an error. The metrics then show `citron_refusals_total` at 0 and cached prompt tokens; and in the last requests' records, `cache_reason` is `hit` from the second turn of each conversation on. (`tools_changed` in the second turn means that an MCP server of Claude Code's was not ready for the first: not a fault of the server's, see [clients.md](clients.md#claude-code).) It needs both clients installed ([clients.md](clients.md) has their settings; the second one reads `~/.codex/config.toml`).
 
 ```sh
 bin/citron --listen 8095 --gpu $GPU --model $MODEL --draft $DRAFT --slots 2x170000 --model-id citron --model-alias claude-haiku-5-5 & server=$!; until curl -sf http://127.0.0.1:8095/health; do sleep 1; done
-ANTHROPIC_BASE_URL=http://127.0.0.1:8095 ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_MODEL=citron CLAUDE_CODE_MAX_CONTEXT_TOKENS=170000 CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 claude -p 'List the files here, read the README and say in one sentence what this is.'
+ANTHROPIC_BASE_URL=http://127.0.0.1:8095 ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_MODEL=citron CLAUDE_CODE_MAX_CONTEXT_TOKENS=170000 CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 MCP_CONNECTION_NONBLOCKING=0 claude -p 'List the files here, read the README and say in one sentence what this is.'
 codex exec -c model=citron -c model_provider=citron -c model_context_window=170000 -c 'model_providers.citron={name="citron", base_url="http://127.0.0.1:8095/v1", wire_api="responses"}' 'List the files here, read the README and say in one sentence what this is.'
 curl -s http://127.0.0.1:8095/metrics | grep -E 'citron_(refusals_total|tool_calls_total|prompt_cache_.*requests)'; curl -s 'http://127.0.0.1:8095/stats/requests?limit=20' | ruby -rjson -e 'JSON.parse($stdin.read).each { |r| puts r.values_at("id", "status", "prompt_tokens", "cached_tokens", "cache_reason", "cache_cause").join(" ") }'; kill $server
 ```
@@ -173,7 +173,7 @@ curl -s http://127.0.0.1:8095/metrics | grep -E 'citron_(refusals_total|tool_cal
 ## The dashboard shows the cards' sensors
 
 Minutes: 5
-Pass: read it. The files exist and can be read. After a minute of requests, `hw` of each card has its temperature, power and memory, `link_width` is that of its slot (the smaller one for a card in a four-lane slot), and `hardware_by` is `pci`. Then open `/dashboard` in a browser, in light and dark and on a phone: the timeline fills, and nothing overlaps or runs off the side.
+Pass: read it. The files exist and can be read. After a minute of requests, `hw` of each card has its temperature, power and memory, `link_width` is that of its slot (the smaller one for a card in a four-lane slot), and `hardware_by` is `pci`. Then open `/dashboard` in a browser, in light and dark and on a phone: the timeline fills, and nothing overlaps or runs off the side. A browser on a computer may keep a window at 500 pixels or more, whatever size it is asked for, so use a phone or the browser's own view of one, not a cropped picture.
 
 ```sh
 ls -l /sys/class/drm/card*/device/gpu_busy_percent /sys/class/drm/card*/device/mem_info_vram_used /sys/class/drm/card*/device/current_link_width; lspci -t
