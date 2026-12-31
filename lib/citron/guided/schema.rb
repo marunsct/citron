@@ -26,7 +26,7 @@ module Citron
         inside.on((0x20..0xff).to_a, inside).on('"', :end).on('\\', escape)
         escape.on('"\\/bfnrt', inside).on('u', hex[0])
         # A backslash that begins no escape was meant as one, as in \d.
-        escape.lead = [CLOSING, '\\']
+        escape.lead = [CLOSING, '\\', nil]
         hex[0].on(HEX.delete('dD'), hex[1]).on('dD', after_d)
         after_d.on('01234567', hex[2]).on('89abAB', high)
         hex[1].on(HEX, hex[2])
@@ -126,9 +126,9 @@ module Citron
           @properties, @required, @additional = properties, required, additional
           names = properties.keys
           @needed = required.sum { |name| 1 << names.index(name) }
-          @keys = names.each_with_index.map { |name, i| Literal.of(JSON.generate(name), rank(i)) }
+          @keys = names.each_with_index.map { |name, i| Literal.of(JSON.generate(name), rank(i), self) }
           @nodes = properties.values
-          @other = Machine.new.on('"', OtherName.new(names, '"')).tap { |state| state.lead = [NEVER, nil] } if additional
+          @other = Machine.new.on('"', OtherName.new(names, '"')).tap { |state| state.lead = [NEVER, nil, self] } if additional
         end
 
         # Of the property in this place (Terminal#lead).
@@ -170,7 +170,8 @@ module Citron
           @open = names.any? { |name| name.b.start_with?(read) }
         end
 
-        def lead = [NEVER, nil]
+        # Once it is begun, only the model knows how it goes on.
+        def lead = ([NEVER, nil, nil] if @read.empty?)
 
         def step(byte)
           return @names.any? { |name| name.b == @read } || @read.empty? ? nil : :end if byte == @finish.ord

@@ -79,8 +79,8 @@ begin
       bad << e.message
     end
   end
-  # One conversation more than the other GPUs have slots, all at once: some
-  # must go to the GPU that goes. One at a time might never, since the server
+  # One conversation more than the other GPUs have slots, all at once: one
+  # will nearly always go to the GPU that goes. One at a time might never, since the server
   # sends each to the GPU with fewer requests, and the clients above can fill
   # the last one up and leave the others with room.
   at_once = states.call.sum { |gpu| gpu['gpu'] == last ? 0 : gpu['slots'] } + 1

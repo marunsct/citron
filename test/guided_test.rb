@@ -232,6 +232,11 @@ class GuidedTest < Minitest::Test
     assert_equal '}', lead.(open, '{')
     assert_equal '"a"', lead.(open, '{"b": 1, ')
     assert_nil lead.(open, '{"a": 1, ')
+    # Between two objects only the model can choose; not once one is begun.
+    either = {'anyOf' => %w[error result].map { |name| {'type' => 'object', 'additionalProperties' => false, 'required' => [name], 'properties' => {name => {'type' => 'integer'}}} }}
+    assert_nil lead.(either, '{')
+    assert_equal 'ror"', lead.(either, '{"er')
+    assert_nil lead.(open, '{"ab')
     # Calls alike.
     call = request(conversation).plan.call
     assert_nil call.advance('<function=').lead

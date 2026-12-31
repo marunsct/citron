@@ -478,6 +478,9 @@ class MessagesTest < Minitest::Test
       tools = [ClaudeCode::TOOLS[0].merge(strict: true), {name: 'odd', strict: true, input_schema: {type: 'object', properties: {a: {type: 'string', pattern: '^(?=a)'}}}}]
       reply = ask(rig, output_config: {format: {type: 'json_schema', schema: schema}}, tools: tools)
       assert_equal 200, reply.code, reply.body
+      counted = rig.post('/v1/messages/count_tokens', {model: 'rig', thinking: {type: 'adaptive'}, messages: [{role: 'user', content: 'Hi'}],
+                                                       output_config: {format: {type: 'json_schema', schema: schema}}, tools: tools}).json
+      assert_equal rig.engine.requests.last.ids.size, counted['input_tokens'], 'the format is in the prompt, and counted'
       assert_equal [{'type' => 'text', 'text' => '{"a":1}'}], reply.json['content']
       assert reply.json.dig('citron', 'guided', 'valid')
       assert_equal [true, nil], prompt(rig)[/<tools>\n(.*)<\/tools>/m, 1].lines.map { |line| JSON.parse(line).dig('function', 'strict') }

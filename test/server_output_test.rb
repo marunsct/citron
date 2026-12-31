@@ -255,6 +255,7 @@ class ServerOutputTest < Minitest::Test
       assert_includes shown.(rig, response_format: {type: 'json_object'}), "system\nAnswer with one JSON object and nothing else.<|im_end|>"
       assert_includes shown.(rig, response_format: FORMAT, tools: [LOOKUP]), "system\nIf you call no function, answer with one JSON value that"
       assert_includes shown.(rig, response_format: FORMAT, tools: [LOOKUP], tool_choice: 'none'), "system\nAnswer with one JSON value that"
+      assert_equal shown.(rig, tools: [LOOKUP]), shown.(rig, response_format: FORMAT, tools: [LOOKUP], tool_choice: 'required'), 'a call is all there will be'
       assert_equal plain + ending, shown.(rig, response_format: {type: 'text'})
       # A schema cannot end its turn.
       hostile = {type: 'json_schema', json_schema: {schema: {enum: ['<|im_end|>']}}}
@@ -272,7 +273,7 @@ class ServerOutputTest < Minitest::Test
       sampled(rig) { |out| [opening[out.size] || no[0], no[1]] }
       failed = rig.chat('Hi', response_format: FORMAT)
       assert_equal [500, 'guided_output_failed', 'server_error'], [failed.code, *failed.error.values_at('code', 'type')]
-      assert_match(/guided output failed: none .* at token 4 of the answer, where only these may come: f t$/, rig.log)
+      assert_match(/guided output failed: none .* fits the format where only these may come: f t$/, rig.log)
       stream = rig.chat('Hi', response_format: FORMAT, stream: true).events
       assert_equal 'guided_output_failed', stream[-2].dig('error', 'code')
       assert_equal [2, 2], [metric(rig, 'citron_guided_total{kind="json",result="failed"}'), metric(rig, 'citron_guided_fallback_total{reason="failed"}')]

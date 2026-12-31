@@ -272,7 +272,7 @@ module Citron
 
     # The turn that asks for the answer's format.
     def answer_format
-      return '' unless @answer_schema
+      return '' if !@answer_schema || call_required?
       free = @answer_schema == {'type' => 'object'}
       lead = callable? ? 'If you call no function, answer with one JSON' : 'Answer with one JSON'
       text = free ? "#{lead} object and nothing else." : "#{lead} value that follows this JSON Schema, and nothing else:\n#{plain(json(@answer_schema))}"

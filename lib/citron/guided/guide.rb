@@ -101,7 +101,7 @@ module Citron
           @plan.report.relax(@at)
           return pairs
         else
-          @plan.report.failed ||= "none of the likeliest tokens fits the format at token #{@at+1} of the answer, where only these may come: #{@acceptor.next_bytes}"
+          @plan.report.failed ||= "none of the likeliest tokens fits the format where only these may come: #{@acceptor.next_bytes}"
           id = @plan.ends.first
         end
         [[id, 0.0]]

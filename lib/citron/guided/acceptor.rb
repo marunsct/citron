@@ -18,10 +18,12 @@ module Citron
       # Whether it may end here without reading another byte.
       def done? = false
       # How to go on where the model proposes nothing that fits:
-      # [rank, bytes], the lowest rank first. Only what holds the values
+      # [rank, bytes, owner], the lowest rank first. Only what holds the values
       # together has one, such as a property's name or a closing bracket, so
       # that no value is ever made up. bytes nil: a way that exists but is
-      # not taken like that. nil: only the model can say what comes.
+      # not taken like that. owner: the object that the property belongs to,
+      # since the names of two (anyOf) are a choice between them. nil: only the
+      # model can say what comes.
       def lead = nil
       # step(byte): what to expect after byte: another terminal, :end once
       # this one is complete, or nil if it takes no such byte.
@@ -29,12 +31,12 @@ module Citron
 
     # Fixed bytes, one object for each.
     class Literal < Terminal
-      # rank: see Terminal#lead.
-      def self.of(bytes, rank = nil) = bytes.b.bytes.reverse.reduce(nil) { |tail, byte| new(byte, tail, rank) }
-      def initialize(byte, tail, rank) = (@byte, @tail, @rank = byte, tail, rank)
+      # rank, owner: see Terminal#lead.
+      def self.of(bytes, rank = nil, owner = nil) = bytes.b.bytes.reverse.reduce(nil) { |tail, byte| new(byte, tail, rank, owner) }
+      def initialize(byte, tail, rank, owner) = (@byte, @tail, @rank, @owner = byte, tail, rank, owner)
       def step(byte) = byte == @byte ? @tail || :end : nil
       def bytes = @byte.chr + (@tail ? @tail.bytes : '')
-      def lead = @rank && [@rank, (bytes unless @rank == NEVER)]
+      def lead = @rank && [@rank, (bytes unless @rank == NEVER), @owner]
     end
 
     # The ranks of Terminal#lead, the first one taken first: what closes an
@@ -148,7 +150,9 @@ module Citron
       # (Terminal#lead). What may also end here ends: a number is not made longer.
       def lead
         leads = @cells.reject { |cell| cell.node.done? }.map { |cell| cell.node.lead }
-        leads.min_by(&:first)&.last if leads.all?
+        return if leads.empty? || !leads.all?
+        first = leads.min_by(&:first)
+        first[1] if leads.filter_map(&:last).uniq(&:object_id).size <= 1
       end
 
       # The bytes that may come next, for a log: at most count of them.
