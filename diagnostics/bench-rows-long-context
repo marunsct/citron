@@ -2,12 +2,16 @@
 # How a batched decode step's cost grows with rows when every row reads a
 # long context. Starts `bin/citron --listen --parallel SLOTS` with
 # CITRON_PROFILE=1 and, for each count in --rows, sends that many requests
-# at once, each with its own prompt of about --context tokens (distinct from
-# the first tokens on, so nothing is shared through the cache), and lets them
-# write --decode tokens. After each run it prints the GPU thread's profile:
+# at once, each with its own prompt of --context tokens, counted by the
+# server's tokenizer (distinct from the first tokens on, so nothing is shared
+# through the cache), and lets them write --decode tokens. Each slot holds that
+# and ROOM tokens more. It exits with an error if a request is refused or
+# fails, or if a server option leaves the slots too small. After each run it prints the GPU thread's profile:
 # "step/rows N" (plain batched steps) and "speculate NxW" (batch speculation
 # with --draft) give the cost of a step at N rows, and the table gives
 # tokens per second per request and per card while all N decoded.
+#
+# CITRON names another server to start than bin/citron.
 #
 #   diagnostics/bench-rows-long-context [--rows 4,6,8] [--slots 8] [--context 50000] [--decode 512] [--port P] MODEL.gguf [-- server options]
 require 'json'
@@ -24,7 +28,7 @@ parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options] MODEL.gguf [-- server options]"
   opts.on('--rows LIST', Array, "Concurrent requests per run (default #{rows.join(',')})") { |v| rows = v.map { |s| Integer(s) } }
   opts.on('--slots N', Integer, 'Server --parallel (default: the largest --rows)') { |v| slots = v }
-  opts.on('--context N', Integer, "Approximate prompt tokens per request (default #{context})") { |v| context = v }
+  opts.on('--context N', Integer, "Prompt tokens per request (default #{context})") { |v| context = v }
   opts.on('--decode N', Integer, "Tokens per request (default #{decode})") { |v| decode = v }
   opts.on('--port P', Integer, "Server port (default #{port})") { |v| port = v }
 end
@@ -37,13 +41,26 @@ root = File.expand_path('..', __dir__)
 url = URI("http://127.0.0.1:#{port}")
 log = File.join(Dir.tmpdir, "citron-rows-#{Process.pid}.log")
 text = File.read(File.join(root, 'benchmark.md'))
-# Room for the prompt, the reply and a little slack in every slot.
-per_slot = ((context + decode) * 1.15).ceil
+# What a slot holds beside the text of the prompt and the reply: the tokens of
+# the chat template, and the few by which text and its tokens differ.
+ROOM = 256
+per_slot = context + decode + ROOM
 server = ['--listen', "127.0.0.1:#{port}", '--model', model, '--parallel', slots.to_s,
           '--context-size', (per_slot * slots).to_s, *extra]
 puts "server: #{server.join(' ')}"
 
 clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+
+# A request that the server did not answer as asked.
+class Refused < StandardError; end
+
+ask = lambda do |path, body = nil|
+  res = Net::HTTP.start(url.host, url.port, read_timeout: 600) do |http|
+    body ? http.post(path, JSON.generate(body), 'Content-Type' => 'application/json') : http.get(path)
+  end
+  raise Refused, "#{path} answered #{res.code}: #{res.body}" unless res.is_a?(Net::HTTPSuccess)
+  JSON.parse(res.body)
+end
 
 chat = lambda do |content|
   body = {messages: [{role: 'user', content: content}], max_tokens: decode, stream: true, temperature: 0,
@@ -55,12 +72,14 @@ chat = lambda do |content|
   usage = nil
   Net::HTTP.start(url.host, url.port, read_timeout: 7200) do |http|
     http.request(request) do |res|
+      raise Refused, "a request was answered #{res.code}: #{res.read_body}" unless res.is_a?(Net::HTTPSuccess)
       buffer = +''
       res.read_body do |chunk|
         buffer << chunk
         while (line = buffer.slice!(/\A.*\n/))
           next unless line.start_with?('data: {')
           event = JSON.parse(line[6..])
+          raise Refused, "a request failed: #{JSON.generate(event['error'])}" if event['error']
           delta = event.dig('choices', 0, 'delta') || {}
           first ||= clock.call if delta['content'] || delta['reasoning_content']
           usage = event['usage'] if event['usage']
@@ -68,29 +87,45 @@ chat = lambda do |content|
       end
     end
   end
-  {start: start, first: first || clock.call, done: clock.call, usage: usage || {}}
+  raise Refused, 'a reply ended without its token counts' unless first && usage
+  {start: start, first: first, done: clock.call, usage: usage}
 end
 
 # A different long prompt for every request: its own first line, then the
-# benchmark text from its own offset, then the instruction to write.
+# benchmark text from its own offset, then the instruction to write. The text
+# is cut by its tokens, since how many characters one takes depends on the text.
 prompt = lambda do |run, i|
+  head = "Request #{run}.#{i} #{rand(1 << 40).to_s(36)}. Read the notes below, then follow the instruction at the end.\n\n"
+  tail = "\n\nInstruction: write a long, detailed story about a lighthouse keeper and a storm. Do not stop early."
+  tokens = ->(content) { ask.('/tokenize', {content: content, parse_special: false})['tokens'] }
+  length = context - tokens.(head + tail).size
+  abort "--context #{context} is too short for a prompt" unless length.positive?
   offset = (run * 7919 + i * 104_729) % text.size
-  body = (text[offset..] + text) * (context * 4 / text.size + 2)
-  "Request #{run}.#{i} #{rand(1 << 40).to_s(36)}. Read the notes below, then follow the instruction at the end.\n\n" +
-    body[0, context * 4] +
-    "\n\nInstruction: write a long, detailed story about a lighthouse keeper and a storm. Do not stop early."
+  notes, chars = [], length * 4
+  while notes.size < length
+    notes = tokens.(((text[offset..] + text * (chars / text.size + 1)))[0, chars])
+    chars *= 2
+  end
+  head + ask.('/detokenize', {tokens: notes.first(length)})['content'] + tail
 end
 
-pid = Process.spawn({'CITRON_PROFILE' => '1'}, File.join(root, 'bin/citron'), *server, out: log, err: log)
+pid = Process.spawn({'CITRON_PROFILE' => '1'}, ENV.fetch('CITRON', File.join(root, 'bin/citron')), *server, out: log, err: log)
 begin
-  1200.times do
-    raise "server exited, see #{log}" if Process.waitpid(pid, Process::WNOHANG)
+  ready = 1200.times.any? do
+    if Process.waitpid(pid, Process::WNOHANG)
+      pid = nil
+      abort "FAILED: the server exited, see #{log}"
+    end
     begin
-      break if Net::HTTP.get_response(url + '/health').is_a?(Net::HTTPSuccess)
+      next true if Net::HTTP.get_response(url + '/health').is_a?(Net::HTTPSuccess)
     rescue SystemCallError, IOError
     end
     sleep 1
+    false
   end
+  abort "FAILED: the server did not answer within 20 minutes, see #{log}" unless ready
+  smallest = ask.('/slots').map { |slot| slot['n_ctx'] }.min
+  abort "FAILED: a slot holds #{smallest} tokens, the requests need #{per_slot}" if smallest < per_slot
   # Load the model before the first measured run.
   chat.call('Say hello.')
   sleep 1
@@ -100,7 +135,8 @@ begin
   puts '| ---: | ---: | ---: | ---: | ---: | ---: |'
   profiles = []
   rows.each_with_index do |n, run|
-    results = Array.new(n) { |i| Thread.new { chat.call(prompt.call(run, i)) } }.map(&:value)
+    prompts = Array.new(n) { |i| prompt.call(run, i) }
+    results = prompts.map { |content| Thread.new { chat.call(content) }.tap { |t| t.report_on_exception = false } }.map(&:value)
     # The window where every request had its first token and none had finished.
     from = results.map { |r| r[:first] }.max
     to = results.map { |r| r[:done] }.min
@@ -122,9 +158,13 @@ begin
     puts "### profile, #{name}"
     puts '```', lines, '```'
   end
+rescue Refused, SystemCallError, IOError => e
+  abort "FAILED: #{e.message}"
 ensure
-  Process.kill('INT', pid) rescue nil
-  Process.wait(pid) rescue nil
+  if pid
+    Process.kill('INT', pid) rescue nil
+    Process.wait(pid) rescue nil
+  end
   puts
   puts "server log: #{log}"
 end

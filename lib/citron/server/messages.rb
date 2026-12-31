@@ -220,7 +220,7 @@ module Citron
         data = json_body(req, res) or return
         chat = Messages.to_chat(data, req, memory: replies, images: !!@images, guided: true)
         count = begin
-          parse(chat.slice('messages', 'tools', 'tool_choice', 'prompt_cache_key', 'reasoning_effort', 'chat_template_kwargs'), true, req).ids.size
+          parse(chat.slice('messages', 'tools', 'tool_choice', 'prompt_cache_key', 'reasoning_effort', 'chat_template_kwargs', *('response_format' if @guided_output)), true, req).ids.size
         rescue RequestError => e
           e.details[:prompt_tokens] or raise
         end

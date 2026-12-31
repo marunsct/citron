@@ -25,6 +25,8 @@ module Citron
         after_d, high, last, slash, low, low_d = Array.new(6) { Machine.new }
         inside.on((0x20..0xff).to_a, inside).on('"', :end).on('\\', escape)
         escape.on('"\\/bfnrt', inside).on('u', hex[0])
+        # A backslash that begins no escape was meant as one, as in \d.
+        escape.lead = [CLOSING, '\\', nil]
         hex[0].on(HEX.delete('dD'), hex[1]).on('dD', after_d)
         after_d.on('01234567', hex[2]).on('89abAB', high)
         hex[1].on(HEX, hex[2])
@@ -111,23 +113,26 @@ module Citron
             yield Cell.chain([COMMA, BLANK, item, BLANK, self], rest)
           end
         end
-        OPEN, CLOSE, COMMA = %w([ ] ,).map { |s| Literal.of(s) }
+        OPEN, CLOSE, COMMA = Literal.of('['), Literal.of(']', CLOSING), Literal.of(',', Guided::COMMA)
       end
 
       # properties: name => node; required: names among them; additional: the
       # node of other properties, or nil for none.
       class Record
-        OPEN, CLOSE, COMMA, COLON = %w({ } , :).map { |s| Literal.of(s) }
+        OPEN, CLOSE, COMMA, COLON = Literal.of('{'), Literal.of('}', CLOSING), Literal.of(',', Guided::COMMA), Literal.of(':')
         attr_reader :properties, :required, :additional
 
         def initialize(properties, required, additional)
           @properties, @required, @additional = properties, required, additional
           names = properties.keys
           @needed = required.sum { |name| 1 << names.index(name) }
-          @keys = names.map { |name| Literal.of(JSON.generate(name)) }
+          @keys = names.each_with_index.map { |name, i| Literal.of(JSON.generate(name), rank(i), self) }
           @nodes = properties.values
-          @other = Machine.new.on('"', OtherName.new(names, '"')) if additional
+          @other = Machine.new.on('"', OtherName.new(names, '"')).tap { |state| state.lead = [NEVER, nil, self] } if additional
         end
+
+        # Of the property in this place (Terminal#lead).
+        def rank(place) = @needed[place] == 1 ? Guided.required(place) : Guided.optional(place)
 
         def terminal? = false
         def expand(rest) = yield(Cell.chain([OPEN, BLANK, Members.new(self, 0, true)], rest))
@@ -164,6 +169,9 @@ module Citron
           @names, @finish, @read = names, finish, read
           @open = names.any? { |name| name.b.start_with?(read) }
         end
+
+        # Once it is begun, only the model knows how it goes on.
+        def lead = ([NEVER, nil, nil] if @read.empty?)
 
         def step(byte)
           return @names.any? { |name| name.b == @read } || @read.empty? ? nil : :end if byte == @finish.ord

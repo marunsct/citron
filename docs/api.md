@@ -1,6 +1,55 @@
 # The HTTP API
 
-The [README](../README.md) describes the endpoints and Citron's own request fields. This page says what can go wrong with a request, what a client should do about it, and how a client works with the [prompt cache](#prompt-cache). [output.md](output.md) describes `response_format`, strict tools and ending a request's reasoning, and [clients.md](clients.md) the endpoints that Claude Code and Codex use, and access control.
+What the endpoints are, which fields a request may have, what can go wrong and what a client should do about it, and how a client works with the [prompt cache](#prompt-cache). [output.md](output.md) describes `response_format`, strict tools and reasoning, and [clients.md](clients.md) the endpoints that Claude Code and Codex use, and access control.
+
+## Endpoints
+
+| Request | What |
+| --- | --- |
+| `POST /v1/chat/completions` | A chat request, as OpenAI's |
+| `POST /v1/completions` | The same for one text prompt, without a template |
+| `POST /v1/messages`, `/v1/messages/count_tokens` | A chat request, as Anthropic's |
+| `POST /v1/responses` | A chat request, as OpenAI's Responses |
+| `POST /v1/chat/completions/control` | [End the reasoning](output.md#ending-the-reasoning-of-a-running-request) of a running request |
+| `POST /v1/cache/release` | [Say that a conversation is finished](#release-a-finished-conversation) |
+| `POST /tokenize`, `/detokenize`, `/apply-template` | [Tokens and templates](#tokens-and-templates) |
+| `GET /v1/models` | The model, and the aliases of `--model-alias` |
+| `GET /props` | What the server is and offers: slots, passes, sampling defaults, state of the GPUs, and under `citron` its features, settings, memory plan and build |
+| `GET /slots` | Each slot: `is_processing`, `n_ctx`, `gpu`, `n_queued` (requests in line), and the conversation it holds: `n_tokens`, `key`, `request` |
+| `GET /health` | [Whether it serves](#health) |
+| `GET /admin/gpus`, `POST /admin/gpus/INDEX/drain`, `/resume` | [GPUs](#gpus) |
+| `GET /dashboard`, `/stats`, `/stats/...`, `/metrics` | [observability.md](observability.md) |
+
+A feature that a client should look for before it uses it is named in `citron.features` of `GET /props`: `admin_gpus`, `cache_pin`, `cache_release`, `control`, `guided_output`, `messages`, `priority`, `responses`, `tokenize`.
+
+## Fields of a request
+
+For `POST /v1/chat/completions`; `/v1/completions` takes the same with `prompt` instead of the fields on messages, tools and reasoning. A field sent as `null` counts as unset. A body may have 64 MiB.
+
+| Field | |
+| --- | --- |
+| `model` | The ID in `/v1/models` or an alias. May be left out |
+| `messages`, `tools`, `tool_choice` | As OpenAI's. `tool_choice`: `auto`, `none`, `required` or a function. Images need `--mmproj` |
+| `stream`, `stream_options.include_usage` | As OpenAI's |
+| `max_completion_tokens`, `max_tokens`, `n_predict` | The most tokens of the reply, reasoning included; the first one present counts. Without any, `--max-output-tokens`, or what room the slot has |
+| `temperature`, `reasoning_temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `repetition_penalty` (or `repeat_penalty`) | Sampling. `top_k` goes up to 64, which 0 and more than 64 stand for. The server's flags are the defaults |
+| `seed`, `stop` | `stop`: up to four strings, looked for in the answer |
+| `reasoning_effort`, `chat_template_kwargs`, `reasoning_budget_tokens`, `reasoning_budget_message` | [Reasoning](output.md#reasoning) |
+| `response_format` | `text`, and with `--guided-output` also `json_object` and `json_schema` |
+| `loop_passes` | [Passes](looping.md) through the looped layers |
+| `prompt_cache_key` (or the header `x-conversation-id`) | The conversation, for the [prompt cache](cache.md#keys) |
+| `cache_prompt` | `false` computes the whole prompt, whatever the cache holds |
+| `citron.priority` (or the header `X-Citron-Priority`), `service_tier` | Its [place in line](#priority) |
+| `parallel_tool_calls` | `false` ends the reply after [one tool call](#shorter-replies-than-the-model-would-give), with `--honor-parallel-tool-calls`. Otherwise ignored |
+| `user`, `citron.label` | A [label](#request-names) |
+| `citron.cache_pin` | [Pin this opening](#pin-an-opening-before-a-fan-out) |
+| `return_progress`, `timings_per_token` | As llama-server's: progress of a stream's prompt, and `timings` in every chunk |
+
+**Refused**, with `unsupported_parameter` and the field in `param`: `n` other than 1, `logprobs`, `logit_bias`, `echo`, `suffix`, a `frequency_penalty` other than 0, `continue_final_message`, and `add_generation_prompt: false`.
+
+**Ignored**: every other field. `/v1/messages` and `/v1/responses` ignore what they do not know as well, since their clients add new ones often, and refuse little: [clients.md](clients.md) says what each does with thinking, tools, formats and images.
+
+The reply has a `timings` object beside `usage`, in a stream with the last chunk. Its fields are those of llama-server, `gpu`, `loop_passes`, how the [cache](#why-a-prompt-missed-the-cache) served the prompt, and [where the time went](observability.md#where-the-time-of-a-request-goes).
 
 ## Errors
 

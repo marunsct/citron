@@ -4,13 +4,146 @@ A server reports in five places:
 
 | Where | What |
 | --- | --- |
-| `/dashboard` | A page for people |
+| `/dashboard` | [A page for people](#the-dashboard) |
 | `timings` in each reply | Where this request's time went |
 | `GET /stats/requests` and `--request-log DIR` | One [record](#request-records) for each request of the last 24 hours, and a [snapshot](#minute-snapshots) each minute (`type=snapshot`) |
-| `GET /stats` | Now, and sums over a window |
+| `GET /stats/now`, `/stats/window`, `/stats/timeline`, `/stats` | [The numbers of the dashboard](#the-numbers-as-json) |
 | `GET /metrics` | Counters and [histograms](#metrics) for Prometheus |
 
 Two kinds of time must not be mixed. **Request time** is what one request lived through; requests overlap, so eight of them can spend eight seconds in one. **GPU time** is what a card's thread did, and it cannot exceed the clock. A step that four requests share counts whole in each one's request time, and once in GPU time.
+
+## The dashboard
+
+The first line says how the server is. It stays in view.
+
+| Word | Meaning |
+| --- | --- |
+| Healthy | Every GPU serves, and a slot is free or was a moment ago |
+| Full | A request has waited for a slot for over 2 seconds, or requests waited for more than 5 seconds together in the last minute, or every slot was in use for most of it |
+| Loading | A GPU loads the model |
+| Degraded | A GPU failed or was taken out of service; the others serve |
+| Down, Out of service | No GPU serves, and every request is refused |
+| Stopping | The server lets running requests finish and refuses new ones |
+| No answer | The page cannot reach the server, or it said nothing for 5 seconds. The page goes on trying, loses its colours, and says since when it has not been updated |
+
+Then come four questions about the chosen window, each with a figure and a sentence. If something is wrong at this moment, they begin with that. The rest of the page has the numbers behind them:
+
+* **Now**: the slots of each GPU. A row says which conversation holds the slot, what it does, how much of the slot it fills, how fast it decodes and how long others kept it waiting. An idle slot keeps the conversation that it names. A row with `…` is a request that has a slot but has not begun, so it does not know which one yet. Whoever may use [`/admin`](operations.md#who-may-do-this) also gets a button to take a GPU out of service or bring it back.
+* **Timeline**: one lane for each slot. Press a block to see its request.
+* **Speed**: how long requests take, what the time of all of them went to, and what each card did. "Half within" is the median.
+* **Prompt cache**: misses by what changed and in which part of the prompt, with the tokens that were computed again for it. [What each cause means](api.md#why-a-prompt-missed-the-cache).
+* **Requests**: press the time of one to see where its time went, with a sentence on why. The filters look through the whole window. "Slowest tenth" means those that took longer than 90% of the finished ones.
+* **Conversations**: requests by `prompt_cache_key`, or by label if your clients send one.
+* **Hardware and memory**: what the kernel tells about the cards, and what the prompt cache holds.
+* **Advice**: what the numbers suggest to change, most of it from 50 finished requests on. Nothing is changed for you.
+* **Settings**: what the server was started with.
+
+In every picture of time the colour is the phase: orange for waiting, purple for restoring a conversation, blue for prefill, green for decode. What is no phase is grey. Hatched parts are waits, in which the GPU did something for another request.
+
+The page's address holds the window, the filters and the open request, so you can bookmark or share it. Every chart has a table, and the arrow keys read its points. The page asks for the slots once a second and for the rest every ten seconds; in a tab that is not in front, once in 30 seconds. "Pause updates" stops that. Everything comes from the server itself, so the page works through a tunnel and offline.
+
+Large windows are added up anew only once in a while (one of 24 hours every 12 minutes), so that open pages cost the GPUs nothing. Numbers that are older than 15 seconds say `as of` when they are. How full the slots were, the refusals, the memory, the sensors and the advice are always up to date.
+
+If a part of the page cannot be read, a line at the top says which and since when. The page asks for it again after 10 seconds, then less and less often, up to every five minutes.
+
+To work on the page without a GPU, `rake dashboard_demo` serves it over made-up cards and traffic, and prints the scenarios it has. To show the page to somebody without a server, `rake dashboard_preview` records three of them for a minute and writes `build/dashboard-preview.html`: the same page with that minute in it, in one file that asks nobody for anything.
+
+### What the advice looks at
+
+| Rule | When |
+| --- | --- |
+| Requests found no GPU | A request was refused while no GPU served, or none with slots as long as its prompt |
+| The server is too small | A request was refused because the queue was full. Or every slot of a GPU was in use for more than 30% of the time, and one request in 20 waited over 2 s |
+| Slow first tokens wait for others | In the slowest 5% of first tokens, more than 40% of the time was waiting for the GPU |
+| A cause of cache misses | It cost more than 5% of all prompt tokens |
+| Conversations dropped before they return | More than 5% of requests |
+| Replies cut off by their limit | More than 2% of replies; or a reasoning budget ended more than 10% |
+| Few drafted tokens hold | Under 25% |
+| A card decodes slower | By more than 15%, with about as many requests in each step |
+| A card is hot | Within 5 °C of its limit |
+| Slots are larger than any request | In 24 hours none filled half of one |
+| Room to spare | Slots in use under half of the time, nothing waited, and nothing is wrong now |
+
+A preset with more and shorter slots is named only if the log covers the last 24 hours, the server ran for 6 of them, and the largest request of that time, prompt and reply, would have left a fifth of such a slot free. How fast more slots are is an estimate until you measure it with `diagnostics/bench-parallel-slots`.
+
+## The numbers as JSON
+
+All of them are `GET` requests that change nothing. Times are in seconds since 1970 and shares between 0 and 1. A field that is unknown is left out.
+
+### `/stats/now`
+
+Made to be asked for every second.
+
+| Field | Meaning |
+| --- | --- |
+| `health` | As the `status` of [`GET /health`](api.md#health) |
+| `uptime_s`, `model`, `logged` | `logged` counts the records written since the start: when it moves, there are new ones |
+| `admin` | `open` if you may use `/admin`, `token` if you may with the admin token |
+| `queue` | `waiting`, `oldest_ms` (how long the first has waited), `depth` (how many may), and with `--reserve-slots` `reserved` |
+| `loops` | With `--loop-on-request`: `slots`, `busy` and `queued` of requests with several passes |
+| `gpus` | For each: `gpu` (its name in `/admin`), `label`, `state`, `error`, `slots`, `busy`, `n_ctx`, [`hw`](#sensors) and `slot_list`: `slot`, `busy`, `key`, `tokens`, and `request` if one runs there |
+| `live` | [Running requests](#running-requests) |
+| `last_minute` | `busy_share` and `full_share` for each GPU, `all_full_share`, `queue_seconds`, `refused`, `generated_per_second`, over so many `seconds` |
+| `last_hour` | `refused`, over so many `seconds` |
+
+### `/stats/window?minutes=60`
+
+| Field | Meaning |
+| --- | --- |
+| `at`, `now` | When the requests were added up, and when it answered. `saturation`, `refused`, `evictions`, `hardware`, `memory`, `health`, `advice` and `current` are as of `now`, the rest as of `at` |
+| `covered_seconds` | How much of the window the log covers: a server that started ten minutes ago has no hour |
+| `health` | As in `/stats/now` |
+| `summary` | Counts, tokens, speeds and percentiles, as in `/stats` |
+| `time_share` | Each [term](#where-the-time-of-a-request-goes) as a share of all requests' time |
+| `slow_first_tokens` | The slowest 5%: from how many `ttft_ms` on, how many `requests`, and the `share` of each term before the first token |
+| `contexts` | Tokens that requests held at their end: `p50`, `p99`, `max` |
+| `saturation` | `busy_share`, `all_full_share`, `queue_seconds`, `queue_mean`, `queue_peak`, with `--reserve-slots` `reserved`, and for each of `gpus` `busy_share`, `full_share`, `phases` (shares of the time, `busy` being all of them together), `rows`, `rows_mean`, `decode_per_second` (the median) |
+| `misses` | Rows of `cause`, `role` and `tool` of the part, `requests`, `lost_tokens`, `keys` (three of `key_count`). Records of older servers have a `reason` instead of a cause |
+| `keys`, `labels` | `count`, and the 50 `rows` that lost the most tokens |
+| `refused`, `evictions` | Counts by code and by cause |
+| `hardware`, `hardware_by` | The [sensors](#sensors) of each GPU. `order` instead of `pci` if the driver did not say which card is which, so that they were matched by their order |
+| `series` | 60 values for each chart, from `start` in steps of `seconds`. The last step is still going on |
+| `advice` | `items` with `id`, `level` (`warn` or `info`), `title`, `text`, `try` |
+| `current` | The [snapshot](#minute-snapshots) of now |
+
+### `/stats/timeline?seconds=600`
+
+`lanes`, one for each slot, with `blocks` for the requests that held it. `t` has six times in seconds after `from`: it got the slot, had its first turn, began to read its prompt, began its reply, had its last token, ended. `stalls` are `[at, seconds, cause]`. `queue` lists `[at, requests waiting from then on]`. Of more than 200 requests the answer is kept for a few seconds; `to` says of when it is.
+
+### `/stats/requests`
+
+The [records](#request-records), oldest first. `/stats/requests/ID` has one, by its ID or by the client's `X-Request-Id`.
+
+| Parameter | |
+| --- | --- |
+| `hours` or `since` | From when on. All of the log without either |
+| `after` | Only those written after the request with this ID; `404` if the log no longer has it. At most 200 without a `limit` |
+| `limit` | The newest so many |
+| `status`, `gpu`, `cause`, `key`, `min_ms` | Only those with this status or finish reason, on this GPU (its label), with this `cache_cause`, whose key, label or ID holds this text, that took at least so long |
+| `type` | `request` (default), `snapshot` or `all` |
+| `format` | `jsonl` for one record a line |
+
+```sh
+curl 'http://127.0.0.1:8080/stats/requests?hours=1&status=refused'
+```
+
+With `--request-log DIR` the records also go to `DIR/requests-YYYYMMDD-HH.jsonl` (hours in UTC) and the server's log to `DIR/server-YYYYMMDD-HH.log`. Files older than `--request-log-hours` (24) are deleted. A server that starts again reads the records back. At most 60 refusals are recorded each minute; `citron_refusals_total` counts all.
+
+### `/stats?minutes=60&recent=100`
+
+What the page used before it had the others: `current`, `live`, `summary`, `series` and the `recent` requests in one answer.
+
+### Sensors
+
+Read every 5 seconds from the files of the kernel's amdgpu driver, with no work for the GPU.
+
+| Field | Meaning |
+| --- | --- |
+| `vram_used`, `vram_total` | Bytes, whoever holds them |
+| `temp_c`, `temp_crit_c` | By sensor (`edge`, `junction`, `mem`): now, and the limit |
+| `power_w`, `power_cap_w`, `fan_rpm`, `core_mhz`, `mem_mhz` | |
+| `link_width`, `link_width_max`, `link_gts` | Lanes of the narrowest PCIe link between the card and the processor, those the card has, and the speed. An idle link runs slower |
+| `busy_pct` | The driver's activity. It is near 100 long before the slots are full |
 
 ## Where the time of a request goes
 
@@ -91,7 +224,7 @@ A request refused before it had a place in line has `v`, `id`, `client_id`, `lab
 
 ## Running requests
 
-`live` in `GET /stats` has one entry for each request with a place in line:
+`live` in `GET /stats/now` and `GET /stats` has one entry for each request with a place in line. `slot` is there once it has begun, `gpu` with several GPUs, and `/stats` has all that is known of it:
 
 | `phase` | Meaning |
 | --- | --- |
@@ -102,7 +235,7 @@ A request refused before it had a place in line has `v`, `id`, `client_id`, `lab
 | `prefill` | Its prompt is read: `processed` of `prompt_tokens` |
 | `decode` | It generates: `generated` tokens so far |
 
-`phase_ms` is the time in that phase, `age_ms` the time since it arrived, and `blocked_ms` how long others had the GPU while it could have gone on.
+`phase_ms` is the time in that phase, `age_ms` the time since it arrived, and `blocked_ms` how long others had the GPU while it could have gone on. `priority` is there if it is [`high` or `low`](api.md#priority).
 
 ## Minute snapshots
 
@@ -120,10 +253,11 @@ A snapshot is what `current` in `GET /stats` shows. These counters only grow unt
 | `evictions` | Cache entries dropped, by cause |
 | `gpu_phase_seconds` | GPU time: `busy`, and within it `prefill`, `cache`, `decode_batched`, `decode_alone` and `other` |
 | `rows` | Batched steps by the requests that shared one, such as `{"1": 90, "3": 4100}`. A round of batch speculation counts as a step |
+| `uptime_s` | Seconds since the start. Where it falls from one snapshot to the next, the server started again and the counters too |
 
-`slots`, `busy`, `queued`, `gpus`, the `store_*` and memory fields are values of the moment. `cache_requests`, `cached_tokens` and `computed_tokens` are counters too.
+`slots`, `busy`, `queued`, `gpus`, `hw` (the [sensors](#sensors) of each GPU), the `store_*` fields (what the prompt cache holds: `store_kinds` by kind, and `store_entries` conversations), `disk_bytes`, `disk_entries` and the memory fields are values of the moment. `cache_requests`, `cached_tokens` and `computed_tokens` are counters too.
 
-With `--reserve-slots`, requests can wait while the reserved slot is free: `queue_seconds` grows, and `all_full_seconds` only while that slot is in use too.
+With `--reserve-slots` (`reserved_slots`), requests can wait while the reserved slot is free: `queue_seconds` grows, and `all_full_seconds` only while that slot is in use too.
 
 A server is too small if `full_seconds` grows nearly as fast as the clock while `queue_seconds` grows too. A card can be busy all the time and still have room: then `rows` shows few requests in each step.
 
@@ -196,6 +330,10 @@ histogram_quantile(0.95, sum by (le) (rate(citron_time_to_first_token_seconds_bu
 | `citron_gpu_busy_seconds_total` | counter | `thread` | GPU time: the thread had work |
 | `citron_gpu_phase_seconds_total` | counter | `thread`, `phase` | GPU time by phase |
 | `citron_gpu_section_seconds_total`, `citron_gpu_section_calls_total` | counter | `thread`, `section` | The same in the sections of `CITRON_PROFILE=1` |
+| `citron_gpu_temperature_celsius` | gauge | `gpu`, `sensor` | As `temp_c` of the [sensors](#sensors); like the next three, only where the kernel tells |
+| `citron_gpu_power_watts` | gauge | `gpu` | As `power_w` |
+| `citron_gpu_vram_used_bytes` | gauge | `gpu` | As `vram_used` |
+| `citron_gpu_link_width` | gauge | `gpu` | As `link_width` |
 | `citron_build_info` | gauge | `commit`, `glslc` | Always 1 |
 | `citron_config_info` | gauge | `slots` (of all GPUs), `context` (of the largest slot), `gpus`, `shapes` (slots x tokens on each of `gpus`), `preset` | Always 1 |
 

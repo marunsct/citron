@@ -17,6 +17,20 @@ Example: `bin/citron --listen --model MODEL --draft DRAFT --thinking-guard --gui
 
 ## Reasoning
 
+### Effort, and thinking on or off
+
+The effort comes from `reasoning_effort` or `chat_template_kwargs.reasoning_effort`: `off`, `low`, `high` or `xhigh`. `none`, `minimal` and `medium` are read as `off`, `low` and `high`. Without either, the server's `--reasoning` counts.
+
+`chat_template_kwargs.enable_thinking: false`, or `reasoning_effort: "none"`, turns thinking off for one reply and leaves the first line of the prompt as it was. The conversation's cache then still serves the prompt. The reply starts with an empty thinking block and takes the sampling defaults of `off`. `reasoning_effort: "off"` writes `off` into the first line, which costs the cache.
+
+Within one `prompt_cache_key` the first line keeps the effort that the last prompt named, not only the server's, in two cases: when thinking is off, and when a request asks for a lower effort and sets a reasoning budget, which then bounds it. A higher effort, or a lower one without a budget, writes its own line. `--no-stable-header` writes the effort of each request into the line, and leaves the tools out for `tool_choice: "none"`.
+
+### A budget
+
+`reasoning_budget_tokens` (or `thinking_budget_tokens`) is the number of tokens after which the server writes `reasoning_budget_message`, if there is one, and `</think>` for the model, which then answers in the same reply. `-1` is no limit, and `0` closes the block at once. Forced tokens count in `usage.completion_tokens`, and `usage.completion_tokens_details.reasoning_tokens` counts the block. `--reasoning-budget N` sets a budget for requests without one.
+
+### A reply that ends inside its reasoning
+
 A model may stop inside its thinking block. The client then gets `finish_reason: "stop"` and no answer. `citron_replies_total{kind="reasoning_only"}` counts these replies, and their log records carry `ended_in_reasoning`.
 
 With `--thinking-guard`, the probability of an end token goes to `</think>` while the model is thinking, so that it goes on to answer. The reasoning also gets a budget: the reply's limit less `--answer-reserve`, or half of a limit too small for that. A smaller budget in the request holds. A tool call that the model writes inside its reasoning may still end the reply.
@@ -31,6 +45,12 @@ POST /v1/chat/completions/control
 ```
 
 `id` is the one in the reply's chunks and in the `X-Request-Id` header. The answer is `{"ok": true}`, or `404` with code `not_found` if no such request waits or runs. The thinking block is closed at the next token, with the request's `reasoning_budget_message` if it has one, and the model answers. A request that is not thinking goes on as it was. `/props` lists the feature as `control`.
+
+## Forced tool calls
+
+`tool_choice` is `auto`, `none`, `required` or a named function. With `required` the answer begins with `<tool_call>`, after any reasoning, and with a named function also with its `<function=NAME>`. `none` keeps the tool list in the prompt, so that the cache holds, and never samples a call.
+
+Stop strings count in the answer, not in the reasoning. A tool call that the model writes before it closes its reasoning counts if the reply ends on it; if the reasoning goes on, it is reasoning.
 
 ## Tool calls with a missing tag
 
@@ -57,6 +77,8 @@ With `--guided-output` these requests are held to a format while they are sample
 
 Only the answer is guided, never the reasoning. A request with a JSON answer or a required call also gets the thinking guard, since a reply that ends in its reasoning has no answer. Where a tool says `strict`, the calls of the request's other tools are held to the form too, not to their whole schemas. Without the flag, `response_format` is refused as before and `strict` has no effect.
 
+The model is told the format too: the prompt ends with a short system turn that holds the schema, or asks for a JSON object. Without it, a model that is held to names it never saw keeps reaching for others. You need not repeat the schema in your messages. It comes last, so that the conversation before it stays in the cache. The next turn then reads again from the last checkpoint before the format, which is the last reply and at most 2,048 tokens more, and the statistics call it `earlier_text_changed`. Tools are in the prompt anyway; with `tool_choice: "required"` there is no such turn.
+
 The reply says how it went, next to `usage` (in a stream, in the chunk with the `finish_reason`):
 
 ```json
@@ -70,7 +92,8 @@ The reply says how it went, next to `usage` (in a stream, in the chunk with the 
 The GPU returns the 64 likeliest tokens of each step, and Citron picks among those that fit. Where none fits:
 
 1. If only one text can come next, such as the name of the last required property, that text is written. `forced` counts its tokens.
-2. Otherwise the request fails: `500` with code `guided_output_failed`, or an error event with that code in a stream, whose text so far is not a valid answer. It is not run again, and says nothing against the GPU. With `--guided-fallback relax`, the model goes on unguided instead; `fallbacks` is then 1 and `valid` is `false`.
+2. If only the form is open, it goes on by itself: a number ends, an object, list or call closes as soon as it may, and until then the next required property comes, in the schema's order. After a comma of the model's that may be an optional one. These tokens count as `forced` too.
+3. Otherwise, where the model would have to choose a value (one of an `enum`, a number, one of several types), the request fails, since a value is not made up: `500` with code `guided_output_failed`, or an error event with that code in a stream, whose text so far is not a valid answer. It is not run again, and says nothing against the GPU. With `--guided-fallback relax`, the model goes on unguided instead; `fallbacks` is then 1 and `valid` is `false`.
 
 So this is not a proof that every request succeeds, as an engine that sees all tokens could give. Watch `citron_guided_total{kind,result}` and `citron_guided_fallback_total{reason}`.
 

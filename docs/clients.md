@@ -27,6 +27,7 @@ export ANTHROPIC_DEFAULT_HAIKU_MODEL=MODEL_ID      # for titles and other small 
 export CLAUDE_CODE_MAX_CONTEXT_TOKENS=170000       # the tokens of a slot
 export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1    # leaves out what only Anthropic's servers do
 export CLAUDE_CODE_ATTRIBUTION_HEADER=0
+export MCP_CONNECTION_NONBLOCKING=0                # the tools of MCP servers are there from the first turn
 export CLAUDE_CODE_GATEWAY_HINT_HEADERS=1          # says which requests are a subagent's, for --client-priority-hints
 claude
 ```
@@ -36,6 +37,7 @@ Where a client asks for a model by a name of its own that you cannot change, sta
 * **Attribution line.** Claude Code opens its system prompt with a line about its version and the conversation (`x-anthropic-billing-header: ...`). It differs between conversations, so they could share nothing in the prompt cache. The variable above leaves it out. Citron also takes it out itself: the name and the `KEY=VALUE;` pairs after it at the very start of `system`, and nothing else.
 * **Cache key.** The session and the agent that a request comes from (`x-claude-code-session-id`, `x-claude-code-agent-id`), unless the body has a `prompt_cache_key`.
 * **Thinking.** `thinking: {"type": "adaptive"}` or `"enabled"` turns it on and `output_config.effort` sets how much (`low`; `medium` and `high`, which are the same here; `xhigh` and `max`, which are too). `budget_tokens` is the reasoning budget. A request with neither `thinking` nor an effort gets none, as in Anthropic's API. With `display: "omitted"` the text stays out of `thinking`, and travels in the block's `signature` so that it can come back.
+* **MCP servers** connect in the background, and their tools join the list once they have. The tool list stands at the start of the prompt, so a server that is ready only after the first turn makes the second one read everything again (`cache_cause` `tools_changed`). `export MCP_CONNECTION_NONBLOCKING=0` lets Claude Code wait for them when it starts, for up to 5 seconds or `MCP_CONNECT_TIMEOUT_MS`. All their tools are in every prompt, so leave out the servers that you do not need; `--strict-mcp-config` starts without any.
 * **Tools.** Those with an `input_schema`. Anthropic's server tools, such as web search, are left out. Tools with `defer_loading` are all in the prompt from the start.
 * **`output_config.format`** needs `--guided-output`, and is refused otherwise.
 * **Images** need `--mmproj`. Without it, and for images given as a link, a note in the prompt says that an image was there. PDFs become such a note too.

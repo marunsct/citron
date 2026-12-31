@@ -88,7 +88,7 @@ module Citron
 
     def closed? = @closed
 
-    attr_reader :slots, :depth
+    attr_reader :slots, :depth, :reserve
 
     # Slots in each group.
     def groups = @groups.dup

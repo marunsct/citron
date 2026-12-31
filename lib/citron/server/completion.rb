@@ -109,6 +109,7 @@ module Citron
         effort, header_effort = efforts(data, PromptCache.loop_key(key, loops)) if chat
         sampling = Sampling.new(reasoning: effort, header_effort: header_effort, draft: @draft, **@sampling_options.merge(sampling_fields(data)))
         conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), keep_tools: stable_header?) if chat
+        conversation.answer_schema = Guided::Request.schema(data['response_format']) if chat && @guided_output
         text = chat ? conversation.prompt(sampling) : data['prompt']
         raise RequestError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)

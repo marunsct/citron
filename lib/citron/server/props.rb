@@ -31,10 +31,10 @@ module Citron
       def slots
         queued = @scheduler.queued
         id = -1
-        replicas.flat_map do |replica|
-          busy = @scheduler.active(replica.index)
-          Array.new(replica.slots) do |slot|
-            {id: id += 1, is_processing: slot < busy, n_ctx: replica.capacity || @capacity, n_queued: queued, gpu: replica.gpu_index}
+        replicas.zip(slot_lists).flat_map do |replica, list|
+          list.map do |slot|
+            {id: id += 1, is_processing: slot[:busy] || !!slot[:assigned], n_ctx: replica.capacity || @capacity, n_queued: queued, gpu: replica.gpu_index,
+             n_tokens: slot[:tokens].to_i, **slot.slice(:key, :request).compact}
           end
         end
       end

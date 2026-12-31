@@ -34,6 +34,12 @@ module Citron
     # of those that say strict are read by their whole schema.
     attr_writer :guided_tools
 
+    # With guided output: the JSON Schema of the answer (Guided::Request.schema),
+    # or nil. A model that is held to names it never saw reaches for others,
+    # so #prompt ends with the schema. At the end, because that leaves what the
+    # cache holds of the conversation in place.
+    attr_writer :answer_schema
+
     # choice: tool_choice, auto, none, required, or a named function
     # ({"type": "function", "function": {"name": ...}}). keep_tools: with
     # none, keep the tool list in the prompt's first message (so that the
@@ -120,7 +126,7 @@ module Citron
         "<|im_start|>#{role}\n#{content}<|im_end|>\n"
       end
       turns.pop if start
-      sampling.format_prompt(header + "<|im_end|>\n" + turns.join) + start.to_s
+      sampling.format_prompt(header + "<|im_end|>\n" + turns.join + answer_format) + start.to_s
     end
 
     # The tokens of a prompt rendered by #prompt. As llama.cpp does, the text of
@@ -263,6 +269,15 @@ module Citron
     end
 
     private
+
+    # The turn that asks for the answer's format.
+    def answer_format
+      return '' if !@answer_schema || call_required?
+      free = @answer_schema == {'type' => 'object'}
+      lead = callable? ? 'If you call no function, answer with one JSON' : 'Answer with one JSON'
+      text = free ? "#{lead} object and nothing else." : "#{lead} value that follows this JSON Schema, and nothing else:\n#{plain(json(@answer_schema))}"
+      "<|im_start|>system\n#{text}<|im_end|>\n"
+    end
 
     def function_call(name, args)
       {id: "call_#{SecureRandom.hex(10)}", type: 'function', function: {name: name, arguments: JSON.generate(args)}}
