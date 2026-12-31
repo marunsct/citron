@@ -60,6 +60,33 @@ class ServerTest < Minitest::Test
     [res.status,res.body]
   end
 
+  # A request never gets another number of passes than it asked for.
+  def test_loop_passes_the_server_cannot_run_are_refused
+    ask = lambda do |passes, **options|
+      status, body = request({messages: [{role: 'user', content: 'Hi'}], loop_passes: passes, **options}, pieces: ['x'])
+      body = JSON.parse(body)
+      status == 200 ? body.dig('timings', 'loop_passes') : [status, body.dig('error', 'code')]
+    end
+    assert_equal 1, ask.(1)
+    assert_equal 1, ask.(nil)
+    assert_equal [400, 'loop_unsupported'], ask.(3)
+    assert_equal [400, nil], ask.('3')
+    # --looped alone: every request loops.
+    @server.instance_variable_set(:@looped, true)
+    assert_equal 3, ask.(nil)
+    assert_equal 3, ask.(3)
+    assert_equal [400, 'loop_unsupported'], ask.(1)
+    # With --loop-on-request the request chooses, within the looped context.
+    @server.instance_variable_set(:@loop_context, 2)
+    assert_equal 1, ask.(nil)
+    assert_equal [400, 'loop_unsupported'], ask.(2)
+    assert_equal [400, 'loop_context_exceeded'], ask.(3)
+    @server.instance_variable_set(:@loop_context, 10)
+    request({messages: [{role: 'user', content: 'Hi'}], loop_passes: 3, max_tokens: 50}, pieces: ['x']) do |_, _, limit|
+      assert_equal 8, limit
+    end
+  end
+
   def test_request_overrides_server_defaults_for_one_turn
     @server.instance_variable_set(:@reasoning, 'low')
     @server.instance_variable_set(:@sampling_options, {temperature: 0.6, min_p: 0.1})

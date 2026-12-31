@@ -166,11 +166,11 @@ module Citron
     # A conversation reached a checkpoint at prefix (tokens), followed by
     # tokens hashing to next. True once another conversation, followed by
     # something else, did too and no pin holds this prefix yet: the caller
-    # then pins it.
-    def sighted(prefix, next_hash, limit)
+    # then pins it. Openings computed for another layout do not count.
+    def sighted(prefix, next_hash, limit, layout = nil)
       @lock.synchronize do
-        return false if limit.zero? || @pins.any? { |pin| pin.tokens.size == prefix.size && pin.tokens == prefix }
-        seen = (@sightings[[prefix.size, prefix.hash]] ||= [])
+        return false if limit.zero? || @pins.any? { |pin| pin.tokens.size == prefix.size && same_layout?(pin.layout, layout) && pin.tokens == prefix }
+        seen = (@sightings[[prefix.size, prefix.hash, layout]] ||= [])
         seen << next_hash unless seen.include?(next_hash)
         @sightings.shift while @sightings.size > SIGHTINGS
         seen.size >= 2
@@ -180,9 +180,9 @@ module Citron
     # Add a pin if it fits the budget (dropping shadows and older pins).
     def pin(entry, limit, cache)
       @lock.synchronize do
-        @pins.delete_if { |pin| pin.tokens == entry.tokens }
+        @pins.delete_if { |pin| same_layout?(pin.layout, entry.layout) && pin.tokens == entry.tokens }
         @pins << entry
-        @sightings.delete([entry.tokens.size, entry.tokens.hash])
+        @sightings.delete([entry.tokens.size, entry.tokens.hash, entry.layout])
         live = cache.respond_to?(:live_checkpoint_bytes) ? cache.live_checkpoint_bytes : 0
         while @pins.size > limit
           @released += @pins.shift.bytes
@@ -192,6 +192,8 @@ module Citron
         @pins.include?(entry)
       end
     end
+
+    private def same_layout?(a, b) = a.nil? || b.nil? || a == b
 
     # The longest pin that ids start with, from more than min tokens up to
     # max, made for layout; it becomes the most recently used.

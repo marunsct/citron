@@ -53,10 +53,13 @@ module Citron
 
     class Ticket
       attr_reader :enqueued_at
-      attr_accessor :wait_ms, :claimed
+      # passable: later requests may start while this one, though first in
+      # line, can use none of the free slots (it needs one on a given GPU).
+      attr_accessor :wait_ms, :claimed, :passable, :declined
 
-      def initialize(scheduler)
+      def initialize(scheduler, passable = false)
         @scheduler = scheduler
+        @passable = passable
         @enqueued_at = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
         @wait_ms = 0.0
       end
@@ -74,13 +77,13 @@ module Citron
     end
 
     # Reserves a place in line, or raises Full.
-    def enqueue
+    def enqueue(passable: false)
       @lock.synchronize do
         raise Closed, 'the server is shutting down' if @closed
         # A free slot with nobody ahead means the request starts at once.
         raise Unavailable, 'no GPU is available' if @disabled.all?
         raise Full, 'request queue is full' if @waiting.size >= free_slots + @depth
-        ticket = Ticket.new(self)
+        ticket = Ticket.new(self, passable)
         @waiting << ticket
         ticket
       end
@@ -100,7 +103,7 @@ module Citron
     end
 
     # Wake waiting requests to choose again, such as when a replica is ready.
-    def changed = @lock.synchronize { @changed.broadcast }
+    def changed = @lock.synchronize { reconsider }
 
     # Requests ahead of the ticket, or nil once it has left the line.
     def position(ticket) = @lock.synchronize { @waiting.index(ticket) }
@@ -118,7 +121,7 @@ module Citron
       ensure
         @lock.synchronize do
           @free[group] += 1
-          @changed.broadcast
+          reconsider
         end
       end
     end
@@ -126,6 +129,16 @@ module Citron
     private
 
     def free_slots = @free.each_index.sum { |g| @disabled[g] ? 0 : @free[g] }
+
+    # Every request that turned down the free slots looks at them again, in
+    # line order, before those behind it may.
+    def reconsider
+      @waiting.each { |ticket| ticket.declined = false }
+      @changed.broadcast
+    end
+
+    # Whether everyone ahead of the ticket at index lets it pass.
+    def turn?(index) = @waiting.first(index).all? { |ticket| ticket.passable && ticket.declined }
 
     # The group the head of the line takes, or nil while none will do.
     def pick(choose)
@@ -148,12 +161,16 @@ module Citron
           raise Closed, 'the server is shutting down' if @closed
           raise Cancelled, 'request was withdrawn from the queue' unless ahead
           raise Unavailable, 'no GPU is available' if @disabled.all?
-          if ahead.zero? && (group = pick(choose))
-            @waiting.shift
+          if turn?(ahead) && (group = pick(choose))
+            @waiting.delete_at(ahead)
             @free[group] -= 1
             ticket.wait_ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - ticket.enqueued_at
             @changed.broadcast
             return group
+          end
+          if ticket.passable && !ticket.declined && turn?(ahead) && free_slots.positive?
+            ticket.declined = true
+            @changed.broadcast
           end
         end
         # Callbacks run outside the lock: they may write to a slow socket.
@@ -168,7 +185,7 @@ module Citron
         @lock.synchronize do
           # Recheck under the lock so a wakeup between checks is not lost.
           # A head that its chooser turned down waits for the next change.
-          next if @waiting.index(ticket) != ahead || (ahead.zero? && !choose && free_slots.positive?)
+          next if @waiting.index(ticket) != ahead || (turn?(ahead) && !choose && free_slots.positive?)
           @changed.wait(@lock, @poll)
         end
       end

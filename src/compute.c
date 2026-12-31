@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MAX_TIMESTAMPS 8192
 #define EXTRA_COMMANDS 42  /* modes 2..43: wide prompt tails, batched decode widths 2-8 (31-37), cached short tails 8 and 4 (38-39), batch speculation layouts (40-42) and their commit (43) */
@@ -39,6 +40,7 @@ struct Compute {
     VkCommandPool commands;
     VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[EXTRA_COMMANDS];
     VkQueryPool timers;
+    VkFence done; /* the completion of runs that this arena starts */
     float timestamp_ns;
     uint32_t timed_dispatches;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
@@ -48,6 +50,7 @@ void citron_free(Compute *c) {
     if (!c) return;
     if (c->device) {
         vkDeviceWaitIdle(c->device);
+        vkDestroyFence(c->device, c->done, NULL);
         vkDestroyQueryPool(c->device, c->timers, NULL);
         vkDestroyCommandPool(c->device, c->commands, NULL);
         vkDestroyDescriptorPool(c->device, c->descriptors, NULL);
@@ -122,6 +125,17 @@ int citron_add_kernel(Compute *c, const uint32_t *code, size_t length) {
 }
 
 #define CHECK(call) do { rc = (call); if (rc != VK_SUCCESS) goto fail; } while (0)
+// RADV places device-local allocations past the VRAM budget in system
+// memory, where the kernels run several times slower; refuse them instead.
+static VkResult check_budget(Compute *c, uint32_t type, VkDeviceSize size) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mem = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget};
+    vkGetPhysicalDeviceMemoryProperties2(c->gpu, &mem);
+    uint32_t heap = mem.memoryProperties.memoryTypes[type].heapIndex;
+    VkDeviceSize limit = budget.heapBudget[heap] ? budget.heapBudget[heap] : mem.memoryProperties.memoryHeaps[heap].size;
+    return budget.heapUsage[heap] + size > limit ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
+}
+
 // CPU-written arenas and readback spans live in system memory: the arena is
 // copied to device memory by citron_upload, so staging it in VRAM would hold a
 // second copy there while it loads, and the CPU writes cached memory faster.
@@ -333,6 +347,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
             while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
                    !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
             if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+            CHECK(check_budget(c, i, req.size));
             VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = i};
             CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->workspace_memory));
             CHECK(vkBindBufferMemory(c->device, c->workspace, c->workspace_memory, 0));
@@ -343,6 +358,8 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     }
     VkCommandPoolCreateInfo cp = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family};
     CHECK(vkCreateCommandPool(c->device, &cp, NULL, &c->commands));
+    VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    CHECK(vkCreateFence(c->device, &fence, NULL, &c->done));
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     CHECK(vkAllocateCommandBuffers(c->device, &ca, &c->cmd));
@@ -434,6 +451,7 @@ static int allocate_local(Compute *c) {
     while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
            !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
     if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    CHECK(check_budget(c, i, req.size));
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size, .memoryTypeIndex = i};
     CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
@@ -811,9 +829,37 @@ int citron_zero_regions(Compute *c, const uint64_t *pairs, uint32_t count) {
     return rc;
 }
 
+static uint64_t now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+// Wait for a run that signals c->done. A core that waits for the interrupt
+// may enter its deepest idle state, which takes hundreds of microseconds to
+// leave: a good part of a draft and nothing to a prompt batch. Callers have
+// short runs polled; one that takes over POLL_NS after all (a GPU that hangs
+// or that others use) gets the blocking wait. Polling keeps one core per GPU
+// busy while tokens are generated; CITRON_POLL=0 always blocks instead.
+#define POLL_NS 100000000u
+static VkResult wait_run(Compute *c, int poll) {
+    if (poll) {
+        const char *setting = getenv("CITRON_POLL");
+        poll = !(setting && !strcmp(setting, "0"));
+    }
+    for (uint64_t start = poll ? now_ns() : 0; poll && now_ns() - start < POLL_NS;) {
+        VkResult rc = vkGetFenceStatus(c->device, c->done);
+        if (rc != VK_NOT_READY) return rc;
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+    }
+    return vkWaitForFences(c->device, 1, &c->done, VK_TRUE, UINT64_MAX);
+}
+
 // Submit complete device-side schedules in order, with a single host wait for
 // the result. A speculative round can restore, checkpoint and verify here.
-static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n) {
+static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n, int poll) {
     if (!count || !n || n > 3) return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer cmds[n * count];
     uint32_t total = 0;
@@ -829,13 +875,15 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
         }
     }
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
-    VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
-    return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
+    Compute *c = groups[0];
+    VkResult rc = vkResetFences(c->device, 1, &c->done);
+    if (rc == VK_SUCCESS) rc = vkQueueSubmit(c->queue, 1, &submit, c->done);
+    return rc == VK_SUCCESS ? wait_run(c, poll) : rc;
 }
 
-int citron_run_chain(Compute **groups, uint32_t count, int mode) {
+int citron_run_chain(Compute **groups, uint32_t count, int mode, int poll) {
     uint32_t step[] = {count,(uint32_t)mode};
-    return run_sequence(groups,count,step,1);
+    return run_sequence(groups,count,step,1,poll);
 }
 
 // Feature injection writes committed K/V. Queue it immediately before the
@@ -843,7 +891,7 @@ int citron_run_chain(Compute **groups, uint32_t count, int mode) {
 int citron_run_draft(Compute *c, uint32_t inject_mode) {
     if (inject_mode!=2 && inject_mode!=3) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[]={1,inject_mode,1,0};
-    return run_sequence(&c,1,steps,2);
+    return run_sequence(&c,1,steps,2,1);
 }
 
 // Prefix restoration is optional and belongs to the next target read. The
@@ -857,5 +905,6 @@ int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode,
     if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }
     steps[2*n] = head ? count : trunk;
     steps[2*n+1] = mode;
-    return run_sequence(groups,count,steps,n+1);
+    // Prompt batches, without the head, take long enough to wait for asleep.
+    return run_sequence(groups,count,steps,n+1,head);
 }

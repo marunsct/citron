@@ -109,6 +109,42 @@ class ServerReplicasTest < Minitest::Test
     assert_match(/on GPU 1: queued/, $stderr.string)
   end
 
+  # loop_passes: one looped request per GPU at a time; plain ones pass.
+  def test_requests_choose_their_passes_and_each_gpu_loops_one_at_a_time
+    @server.instance_variable_set(:@looped, true)
+    @server.instance_variable_set(:@loop_context, 100)
+    @caches.each { |cache| cache.define_singleton_method(:generate) { |*a, loops: 1, **kw, &b| (@loops ||= []) << loops; super(*a, **kw, &b) } }
+    loop_info = {'passes' => [1, 3], 'slots' => 2, 'busy' => 0, 'n_ctx' => 100, 'prefill_batch' => 128}
+    assert_equal loop_info, get('/props')['loop']
+    assert_equal [1, 3], get('/v1/models')['data'][0]['loop_passes']
+    a = Thread.new { post(prompt_cache_key: 'a', loop_passes: 3) }
+    @caches[0].started.pop
+    b = Thread.new { post(prompt_cache_key: 'b', loop_passes: 3) }
+    @caches[1].started.pop
+    assert_equal 2, get('/props').dig('loop', 'busy')
+    refused = post(prompt_cache_key: 'c', loop_passes: 3)
+    assert_equal ['503', '1', 'loop_busy'], [refused.code, refused['Retry-After'], JSON.parse(refused.body).dig('error', 'code')]
+    assert_includes Net::HTTP.get(URI("http://127.0.0.1:#{@port}/metrics")), %(citron_loop_slots{state="busy"} 2\n)
+    @caches.each(&:release)
+    assert_equal [3, 3], [a, b].map { |t| JSON.parse(t.value.body).dig('timings', 'loop_passes') }
+    c = Thread.new { post(prompt_cache_key: 'a') }
+    @caches[0].started.pop
+    @caches[0].release
+    assert_equal 1, JSON.parse(c.value.body).dig('timings', 'loop_passes')
+    assert_equal [[3, 1], [3]], @caches.map { |cache| cache.instance_variable_get(:@loops) }
+    assert_equal 0, get('/props').dig('loop', 'busy')
+    assert_match(/, 3 passes/, $stderr.string)
+  end
+
+  def test_a_looped_request_that_finds_the_queue_full_gives_its_place_back
+    @server.instance_variable_set(:@looped, true)
+    @server.instance_variable_set(:@loop_context, 100)
+    @scheduler.stub(:enqueue, ->(**) { raise Citron::Scheduler::Full, 'full' }) do
+      3.times { assert_equal 'queue_full', JSON.parse(post(loop_passes: 3).body).dig('error', 'code') }
+    end
+    assert_equal 0, get('/props').dig('loop', 'busy')
+  end
+
   def test_requests_wait_for_a_replica_that_is_still_loading
     @replicas.each { |r| r.instance_variable_set(:@state, :loading) }
     a = Thread.new { post(prompt_cache_key: 'a') }

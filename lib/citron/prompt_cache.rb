@@ -37,8 +37,9 @@ module Citron
     STATE_POOL = 2
     Idle = Struct.new(:key, :checkpoints, :draft)
     # A slot's conversation as other threads see it (#residents): chain holds
-    # one hash per CHAIN_BLOCK tokens of its prefix.
-    Resident = Struct.new(:slot, :key, :size, :chain, :busy)
+    # one hash per CHAIN_BLOCK tokens of its prefix; loops is how many passes
+    # it runs (nil for one).
+    Resident = Struct.new(:slot, :key, :size, :chain, :busy, :loops)
     CHAIN_BLOCK = 64
     # A background copy of a resident conversation's KV rows for tokens
     # (#sync_step). It lives in the store (SessionStore#add_shadow) until it
@@ -63,6 +64,12 @@ module Citron
       h = 0
       (0...tokens.size/CHAIN_BLOCK).map { |i| h = [h, tokens[i*CHAIN_BLOCK, CHAIN_BLOCK]].hash }
     end
+    # Conversations with looping are kept apart from the plain ones of the same
+    # key: nothing either computes serves the other.
+    def self.loop_key(key, loops) = key && loops > 1 ? "#{key}\0loop#{loops}" : key
+    # Tokens a looped request prefills before others may take the GPU: its
+    # dispatches are narrow, and a whole checkpoint interval would take seconds.
+    LOOP_TURN = 512
     # CITRON_SLOT_TRACE=1 logs the cost of every slot switch.
     TRACE = ENV['CITRON_SLOT_TRACE'] == '1'
     attr_reader :cached_tokens, :slots
@@ -90,15 +97,24 @@ module Citron
     # batch_speculate: with a drafter, while 2 to 4 requests decode in
     # batched steps, each drafts a block and one pass verifies all blocks
     # (Qwen4Verifier#verify_segments) instead of stepping one token each.
+    # loop_context: with looped (the adapter), requests run one pass unless
+    # they ask for more (#generate's loops), up to this many tokens; without
+    # it every request loops. The second and third pass have device state for
+    # one conversation (@loop_slot), so one request loops at a time.
+    # loop_draft: whether looped requests speculate when there is a drafter.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil, sync: false,
-                   draft_batch_adapt: false, batch_speculate: false, pins: 0, share: true, stable: nil)
+                   draft_batch_adapt: false, batch_speculate: false, pins: 0, share: true, stable: nil, loop_context: nil, loop_draft: true)
       # The drafter's features only reach back FINE_SPACING rows of a dispatch.
       raise ArgumentError, "stable grid must divide #{FINE_SPACING}" unless !stable || (stable.positive? && (FINE_SPACING % stable).zero?)
       @grid = stable
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'parallel slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
       raise ArgumentError, 'draft-batch-min must be at least 2' unless draft_batch_min.is_a?(Integer) && draft_batch_min >= 2
+      raise ArgumentError, 'looping on request needs an adapter (--looped)' if loop_context && !looped
+      raise ArgumentError, 'looping on request needs --cache-storage ram' if loop_context && storage == :file
+      @loop_context = loop_context && [loop_context, capacity].min
+      @loop_draft = loop_draft
       @slots = slots
       @draft_batch_min = draft_batch_min
       @draft_batch_adapt = draft_batch_adapt
@@ -132,11 +148,13 @@ module Citron
     end
 
     attr_reader :store
+    # The most tokens a looped request may hold; nil unless requests choose.
+    attr_reader :loop_context
 
     # Host bytes held by checkpoints of resident sequences (see SessionStore).
     def checkpoint_bytes
       return 0 unless @target
-      (@checkpoints.size + @idle.sum { |entry| entry ? entry.checkpoints.size : 0 }) * state_bytes
+      @checkpoints.size*state_bytes + idle_checkpoint_bytes
     rescue StandardError
       0
     end
@@ -146,6 +164,7 @@ module Citron
 
     # The entry's recurrent-state strings may fill this cache's next snapshot.
     def recycle_parked(entry)
+      return if @loop_context && entry.layout != layout
       recycle(entry.target.first) if entry.owned && entry.target.is_a?(Array)
     end
 
@@ -163,6 +182,7 @@ module Citron
 
     # Slot s holds a sequence in device region @region[s]; the live one is in region 0.
     private def reset_slots
+      @loop_slot = nil
       @region = (0...@slots).to_a
       @idle = Array.new(@slots)
       @busy = Array.new(@slots, false)
@@ -221,6 +241,32 @@ module Citron
                     Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)-started)
       end
       @live = slot
+      # Their states differ in number and size.
+      @state_pool.clear if @loop_context
+    end
+
+    # Passes that the conversation in slot s runs.
+    private def loops(s) = @loop_slot && s == @loop_slot ? Qwen4Verifier::LOOPS : 1
+
+    # Make the live slot run this many passes. Nothing of a conversation
+    # with another number of passes is of use, so one is parked first.
+    private def set_loops(slot, loops)
+      return if loops == loops(slot)
+      park
+      # A copy that was not used to park belongs to the other kind too.
+      take_shadow(slot)
+      @target.loops = loops
+      @loop_slot = loops > 1 ? slot : nil
+      @state_pool.clear
+      empty_slot(slot)
+    end
+
+    private def empty_slot(slot)
+      @target.rewind(0, nil)
+      @drafter&.rewind(nil)
+      self.checkpoints = {}
+      @key = nil
+      @dirty[slot] = nil
     end
 
     def busy_slots = @busy.count(true)
@@ -233,12 +279,19 @@ module Citron
     # takes the branch it shares most with, or an empty slot when even that
     # branch would lose more than half of itself (#branch?), so the other
     # agent's history stays resident.
-    private def acquire(key, ids, reuse)
+    #
+    # A looped request always takes the slot that holds a looped
+    # conversation, if there is one: only one can keep its state here.
+    private def acquire(key, ids, reuse, loops = 1)
       free = (0...@slots).reject { |s| @busy[s] }
       raise 'no free slot' if free.empty?
       slot = nil
-      if key
-        mine = free.select { |s| slot_key(s) == key }.map { |s| [SessionStore.common_prefix(slot_tokens(s), ids), s] }
+      if loops > 1 && @loop_slot
+        raise LoopBusy, 'another request is looping' unless free.include?(@loop_slot)
+        slot = @loop_slot
+      end
+      if key && !slot
+        mine = free.select { |s| slot_key(s) == key && loops(s) == loops }.map { |s| [SessionStore.common_prefix(slot_tokens(s), ids), s] }
         common, slot = mine.max_by { |n, s| [n, -s] }
         if slot && reuse && branch?(slot_tokens(slot), common)
           empty = free.find { |s| slot_tokens(s).empty? }
@@ -250,7 +303,7 @@ module Citron
       end
       if !slot && reuse && !key
         best = free.filter_map do |s|
-          next unless slot_key(s).nil?
+          next unless slot_key(s).nil? && loops(s) == loops
           tokens = slot_tokens(s)
           n = 0
           n += 1 while n < tokens.size && n < ids.size && tokens[n] == ids[n]
@@ -274,7 +327,7 @@ module Citron
     # Checkpoints held by sequences in idle slots share the host budget.
     def idle_checkpoint_bytes
       return 0 unless @target
-      @idle.sum { |entry| entry ? entry.checkpoints.size : 0 } * state_bytes
+      @idle.each_with_index.sum { |entry,s| entry && !entry.checkpoints.empty? ? entry.checkpoints.size * state_bytes(loops(s)) : 0 }
     end
 
     # Replacing the table returns slots that no checkpoint uses any more.
@@ -329,14 +382,20 @@ module Citron
     # another one: between prefill chunks and every few decoded tokens.
     # header: a fingerprint of what leads the prompt (reasoning effort and
     # tools), only used to explain misses (CacheStats).
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, header: nil, &emit)
+    # loops: passes through the looped layers (see loop_context).
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, header: nil, loops: 1, &emit)
+      raise LoopError, "cannot run #{loops} passes" unless loops == 1 || (@loop_context && loops == Qwen4Verifier::LOOPS)
+      raise LoopError, "a looped prompt may have #{@loop_context} tokens" if loops > 1 && ids.size > @loop_context
+      capacity = loops > 1 ? @loop_context : @capacity
+      key = PromptCache.loop_key(key, loops)
       stats = @store.stats
       busy_key = stats.begin_key(key)
       sampling = sampling.for_generation(@vocab, ids)
       bind(ids.size-1)
       graphs = @lifetime
-      slot = acquire(key,ids,reuse)
+      slot = acquire(key,ids,reuse,loops)
       Profile.time('turn/activate') { activate(slot) }
+      Profile.time('turn/change passes') { set_loops(slot, loops) }
       @target.sampling = sampling
       # A failure of the caller's block says nothing about the device state.
       caller_error = nil
@@ -397,14 +456,17 @@ module Citron
         # what a checkpoint saves does not depend on this prompt's length.
         window = @grid ? 0 : stop - 2048
         @drafter.rewind(nil) if @drafter && pos < window
-        Profile.time('turn/prefill') do
-          @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
-            timings&.advance_prompt(n)
-            next unless @drafter
-            offset = [window-first,0].max
-            retained = [n-2048,0].max
-            (offset...n).step(32) do |i|
-              @drafter.inject(first+i,[32,n-i].min,source_row:i-retained)
+        (pos...stop).step(loops > 1 ? LOOP_TURN : stop-pos) do |from|
+          yield_gpu.call if from > pos
+          Profile.time('turn/prefill') do
+            @target.prefill(ids[from...(loops > 1 ? [from+LOOP_TURN,stop].min : stop)]) do |first,n|
+              timings&.advance_prompt(n)
+              next unless @drafter
+              offset = [window-first,0].max
+              retained = [n-2048,0].max
+              (offset...n).step(32) do |i|
+                @drafter.inject(first+i,[32,n-i].min,source_row:i-retained)
+              end
             end
           end
         end
@@ -431,10 +493,26 @@ module Citron
         emit.call(id)
         yield_gpu.call if ((emitted += 1) % quantum).zero?
       end
-      if @drafter
+      # A looped request decodes in turns with the others, a quantum at a
+      # time: it cannot share their steps, and drafts whoever else decodes.
+      if @drafter && (loops == 1 || @loop_draft)
         @drafter.inject(boundary,1,defer:true)
-        draft_decode(slot,token,limit,sampling,rng,seed,graphs,pause,emit_token,emit,timings)
-      elsif @batched && pause
+        draft_decode(slot,token,limit,sampling,rng,seed,graphs,pause,emit_token,emit,timings,capacity:capacity,batch:loops == 1)
+      elsif @drafter
+        # Without drafting, its features still reach the drafter's window,
+        # which a parked or continued conversation is expected to have.
+        @drafter.inject(boundary,1)
+        limit.times do |i|
+          break if Vocab.eog?(@vocab,token)
+          emit_token.call(token)
+          sampling = sampling.after_token(token)
+          break unless i+1 < limit
+          pos = @target.position
+          row = @target.step(token)
+          @drafter.inject(pos,1)
+          token = sampling.sample(row,rng)
+        end
+      elsif @batched && pause && loops == 1
         # Each step waits at a pause for the decoding requests in other
         # slots; the scheduler then runs all their steps at once (#flush)
         # and keeps turns fair itself, so there is no quantum here.
@@ -454,9 +532,9 @@ module Citron
           token = sampling.sample(@target.step(token),rng) if i+1 < limit
         end
       end
-    rescue Cancelled, Stale
-      # Both happen only at a pause, where the device state is whole (or
-      # already belongs to newer graphs).
+    rescue Cancelled, Stale, LoopError
+      # The first two happen only at a pause, where the device state is whole
+      # (or already belongs to newer graphs), the last before any work.
       raise
     rescue StandardError => e
       # A failed dispatch may already have changed part of the device state.
@@ -492,7 +570,7 @@ module Citron
         unless memo && memo[0] == tokens.size && memo[1] == tokens.last
           memo = @chains[s] = [tokens.size, tokens.last, PromptCache.chain(tokens).freeze]
         end
-        Resident.new(s, slot_key(s), tokens.size, memo[2], @busy[s]).freeze
+        Resident.new(s, slot_key(s), tokens.size, memo[2], @busy[s], loops(s)).freeze
       end.freeze
     rescue StandardError
       @residents = [].freeze
@@ -514,14 +592,12 @@ module Citron
       activate(slot)
       @copied = 0
       return false unless park
-      @target.rewind(0, nil)
-      @drafter&.rewind(nil)
-      self.checkpoints = {}
-      @key = nil
-      @dirty[slot] = nil
+      copied = @copied
+      empty_slot(slot)
+      set_loops(slot, 1)
       @store.stats.count(:moves)
       # For the log: how many tokens' rows were already in the store.
-      @copied
+      copied
     rescue Cancelled, Stale
       raise
     rescue StandardError
@@ -587,6 +663,10 @@ module Citron
 
     # Raised at a pause point when the client has gone away.
     class Cancelled < StandardError; end
+    # A looped request that cannot run here, and one that has to wait for
+    # another to finish. The server checks both before it queues a request.
+    class LoopError < StandardError; end
+    class LoopBusy < LoopError; end
     # Raised at a pause point when another request's failure released the graphs.
     class Stale < StandardError; end
 
@@ -724,12 +804,12 @@ module Citron
     # decode too. The drafter stays current through the batched steps
     # (#call injects every row's features), so speculation resumes with its
     # whole context. Greedy output is the same either way.
-    def draft_decode(slot, token, limit, sampling, rng, seed, graphs, pause, emit_solo, emit, timings = nil)
-      @decoding[slot] = true
+    def draft_decode(slot, token, limit, sampling, rng, seed, graphs, pause, emit_solo, emit, timings = nil, capacity: @capacity, batch: true)
+      @decoding[slot] = batch
       draft_rng = Random.new(seed ^ 0x85ebca6b)
       # Sampled requests may only stop on what precedes each proposal.
       adaptive = @windows[slot] = DFlash2::AdaptiveWindow.new(causal: !sampling.greedy_throughout?)
-      stop = @batched && pause ? -> { crowded? } : nil
+      stop = batch && @batched && pause ? -> { crowded? } : nil
       emitted = 0
       anchor, shown = token, false
       loop do
@@ -740,7 +820,7 @@ module Citron
           @target.sampling = sampling
           @last_batch = nil
           result = Profile.time('draft/speculate') do
-            DFlash2.decode(@target,@drafter,@vocab,anchor,limit-emitted,@capacity,8,sampling,rng,draft_rng,0.35,adaptive,
+            DFlash2.decode(@target,@drafter,@vocab,anchor,limit-emitted,capacity,8,sampling,rng,draft_rng,0.35,adaptive,
                            stop: stop, emitted_anchor: shown) do |id|
               emitted += 1
               emit_solo.call(id)
@@ -806,7 +886,9 @@ module Citron
     # penalty strengths are per-request host settings rather than a rebuild.
     def bind(prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.
-      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
+      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @loop_context ? nil : @looped)
+      # Looping on request needs the memory of the wider prompt schedules.
+      batch = [batch, 2048].min if @loop_context
       key = [batch]
       return if key == @configuration
       # One of the graphs' tail widths comes from the prompt that records them.
@@ -817,7 +899,8 @@ module Citron
       draft = DraftGraph.new(@draft,8,target:@model,slots:@slots) if @draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:Sampling::MAX_TOP_K,penalties:true,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime,prompt_tokens:prompt_tokens,slots:@slots,batched:@batched) do |target|
+                         lifetime:@lifetime,prompt_tokens:prompt_tokens,slots:@slots,batched:@batched,
+                         **(@loop_context ? {loop_context:@loop_context} : {})) do |target|
         @target = target
         target.images = @images if @images
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
@@ -988,6 +1071,7 @@ module Citron
       best = 0
       (0...@slots).each do |s|
         next if slot_key(s) == key && key
+        next unless loops(s) == loops(@live)
         tokens = slot_tokens(s)
         best = [best, SessionStore.common_prefix(tokens, ids)].max unless tokens.empty?
       end
@@ -996,7 +1080,7 @@ module Citron
         chain = PromptCache.chain(ids)
         others.each do |cache|
           cache.residents.each do |resident|
-            next if resident.key == key && key
+            next if (resident.key == key && key) || (resident.loops || 1) != loops(@live)
             n = 0
             n += 1 while n < chain.size && n < resident.chain.size && chain[n] == resident.chain[n]
             best = [best, n*CHAIN_BLOCK].max
@@ -1055,7 +1139,7 @@ module Citron
       # The rest of the prompt tells conversations apart. (One conversation
       # prefilled again at a later turn counts as another: harmless, as
       # its opening is then worth keeping too.)
-      return unless opening || @store.sighted(prefix, ids[position..].hash, @pin_limit)
+      return unless opening || @store.sighted(prefix, ids[position..].hash, @pin_limit, layout)
       bytes = @target.kv_bytes(position) + state_bytes + position*8
       return if bytes > @store.budget/4
       kv = []
@@ -1083,13 +1167,16 @@ module Citron
       discard(entry)
     end
 
-    def state_bytes = @target.state_bytes + (@drafter&.state_bytes || 0)
+    def state_bytes(loops = loops(@live))
+      (@loop_context ? @target.state_bytes(loops) : @target.state_bytes) + (@drafter&.state_bytes || 0)
+    end
     def parked_bytes = @store.parked_bytes
 
     # Sizes a parked entry's bytes depend on; nil for stand-in targets.
     def layout
-      # The grid keeps out entries computed with other dispatches.
-      [state_bytes, @target.kv_bytes(4096), *@grid] if @target.respond_to?(:kv_bytes)
+      # The grid keeps out entries computed with other dispatches; the
+      # sizes and the last word, those of the other number of passes.
+      [state_bytes, @target.kv_bytes(4096), *@grid, *("loop#{loops(@live)}" if @loop_slot == @live)] if @target.respond_to?(:kv_bytes)
     end
 
     def discard(entry) = @store.discard(entry, self)
@@ -1257,6 +1344,22 @@ module Citron
     end
     public :sync_step, :synced?, :persist_residents
 
+    # Which checkpoints to keep when the cache is short of room: the gap
+    # between neighbors may grow with their distance from the tail, to at most
+    # max(SPACING, GROWTH*(tail-newer)), with position 0 as an implicit
+    # checkpoint. Allowances only grow as the tail advances, so a dropped
+    # position is never needed again, and rewinding d tokens re-prefills at
+    # most max(SPACING, GROWTH*d) of them.
+    GROWTH = 0.5
+    def self.thin_checkpoints(positions, tail)
+      kept = [tail]
+      older = positions.select { |n| n < tail }.sort.reverse
+      older.each_with_index do |n,i|
+        kept << n if kept.last - (older[i+1] || 0) > [SPACING, GROWTH*(tail-kept.last)].max
+      end
+      kept.drop(1)
+    end
+
     def checkpoint(position, ids = nil, opening = nil)
       kept = @checkpoints.select { |n,_| n % SPACING == 0 || n >= position - FINE_WINDOW }
       bytes = state_bytes
@@ -1266,7 +1369,12 @@ module Citron
         return
       end
       held = parked_bytes + idle_checkpoint_bytes + @store.checkpoint_bytes(except: self)
-      kept.shift while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + held > budget)
+      full = -> { kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + held > budget }
+      if full.call
+        sparse = PromptCache.thin_checkpoints(kept.keys.select { |n| n % SPACING == 0 }, position)
+        kept = kept.select { |n,_| sparse.include?(n) || n >= position - FINE_WINDOW }
+      end
+      kept.shift while !kept.empty? && full.call
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
       @checkpoints[position] = snapshot

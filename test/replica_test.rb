@@ -48,6 +48,35 @@ class ReplicaTest < Minitest::Test
     replicas&.each { |r| r.slot_scheduler.close }
   end
 
+  # A looped request goes where its conversation is, else where no other
+  # looped conversation has to make way, and never beside a running one.
+  def test_router_gives_each_gpu_one_looped_request
+    replicas = [replica(0), replica(1)]
+    held = [Citron::PromptCache::Resident.new(1, "S\0loop3", 500, [], false, 3)]
+    replicas[0].define_singleton_method(:residents) { held }
+    router = Citron::Router.new(replicas)
+    ask = ->(key, loops) { router.choose([[0, 0], [1, 0]], Citron::Router::Request.new(key, nil, true, loops)) }
+    assert_equal 0, ask.("S\0loop3", 3)
+    assert_equal 1, ask.("T\0loop3", 3)
+    assert_equal 0, ask.('T', 1)
+    a, b = router.admit_loop, router.admit_loop
+    assert a && b
+    assert_nil router.admit_loop
+    router.start_loop(a)
+    router.begin_loop(a, 1)
+    assert_equal 0, ask.("T\0loop3", 3)
+    assert_nil router.choose([[1, 0]], Citron::Router::Request.new("T\0loop3", nil, true, 3))
+    router.end_loop(a)
+    router.end_loop(a)
+    assert_equal 1, router.looping
+    # A place whose request never started is free again after a while.
+    b.at -= Citron::Router::CLAIM_TIMEOUT + 1
+    assert router.admit_loop && router.admit_loop
+    assert_equal 2, router.looping
+  ensure
+    replicas&.each { |r| r.slot_scheduler.close }
+  end
+
   def test_load_records_graphs_on_the_gpu_thread
     cache = LoadingCache.new
     r = Citron::Replica.new(0, cache, Citron::SlotScheduler.new(1, name: 'citron-gpu3'), gpu_index: 3, state: :loading)
