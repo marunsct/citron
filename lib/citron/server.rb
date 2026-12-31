@@ -203,7 +203,7 @@ module Citron
                    cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
                    cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true,
                    share_prefixes: true, stable_prefill: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS,
-                   loop_context: nil, loop_draft: true, **sampling_options)
+                   loop_context: nil, loop_draft: true, pin_prefixes: 0, **sampling_options)
       # A directory, or a RequestLog that Server.listen made.
       @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
       @started_at = Time.now
@@ -234,7 +234,8 @@ module Citron
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
                                storage:cache_storage,images:@images,slots:parallel,batched:batch_decode,
                                draft_batch_min:draft_batch_min,draft_batch_adapt:draft_batch_adapt,share:share_prefixes,
-                               stable:(PromptCache::FINE_SPACING if stable_prefill),loop_context:@loop_context,loop_draft:loop_draft)
+                               stable:(PromptCache::FINE_SPACING if stable_prefill),loop_context:@loop_context,loop_draft:loop_draft,
+                               pins:pin_prefixes)
       if cache_disk
         raise ArgumentError, 'cache-disk needs --cache-storage ram' if cache_storage == :file
         @cache.disk = DiskTier.new(cache_disk, max_mib: cache_disk_mib, ttl_hours: cache_disk_ttl,

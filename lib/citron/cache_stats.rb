@@ -1,8 +1,8 @@
 module Citron
   # Prompt cache counters for a whole server, kept by its PromptCache. They
   # only observe; nothing here changes what the cache keeps or reuses.
-  # (Pins, background copies and moves between GPUs exist only with
-  # several GPUs; their counters stay 0 here.)
+  # (Background copies and moves between GPUs exist only with several GPUs;
+  # their counters stay 0 here.)
   #
   # Each request records how its prompt was served (Outcome): the path the
   # cached tokens came from, and why it was not a full hit.
@@ -76,6 +76,9 @@ module Citron
       return unless key
       @lock.synchronize { @in_flight.delete(key) if (@in_flight[key] -= 1) <= 0 }
     end
+
+    # Whether more than one request with key is running.
+    def several?(key) = @lock.synchronize { @in_flight.fetch(key, 0) > 1 }
 
     # Headers remembered per key: one for each agent that shares it, mostly.
     HEADERS = 4

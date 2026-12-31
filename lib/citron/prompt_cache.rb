@@ -4,6 +4,7 @@ require_relative 'cache_stats'
 require_relative 'profile'
 require_relative 'disk_tier'
 require_relative 'host_memory'
+require_relative 'pins'
 
 module Citron
   # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
@@ -88,15 +89,21 @@ module Citron
     # shares it), so its strings can be reused once the entry goes.
     # layout: sizes that tie the bytes to the graphs that wrote them (for
     # entries the disk tier keeps across restarts).
-    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned, :layout)
+    # origin: why a pin was made (Pins): :parted where two conversations
+    # parted, nil at a place that two of them passed.
+    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned, :layout, :origin)
 
-    # Tokens a and b share from the start.
+    # Tokens a and b share from the start. In blocks first: one by one,
+    # 100K tokens take 3 ms.
     def self.common_prefix(a, b)
       n = 0
       max = [a.size, b.size].min
+      n += PREFIX_BLOCK while n + PREFIX_BLOCK <= max && a[n, PREFIX_BLOCK] == b[n, PREFIX_BLOCK]
       n += 1 while n < max && a[n] == b[n]
       n
     end
+
+    PREFIX_BLOCK = 512
 
     # Whether newer continues old's conversation: it keeps at least half of old.
     def self.same_branch?(old, newer) = !old.empty? && common_prefix(old, newer)*2 >= old.size
@@ -107,6 +114,12 @@ module Citron
     # A new conversation copies another key's opening (#adopt) only if that
     # saves at least SHARE_MIN tokens of prefill over what it has.
     SHARE_MIN = 1024
+    # With pins, prefill stops where two conversations part that share at
+    # least OPENING_MIN tokens, and at the longest of SHORT_OPENINGS that two
+    # have started with (#plan_opening). Longer ones are pinned at multiples
+    # of SPACING, where prefill stops anyway (#maybe_pin).
+    OPENING_MIN = 2048
+    SHORT_OPENINGS = [2048, 4096, 6144].freeze
     # Conversations with looping are kept apart from the plain ones of the same
     # key: nothing either computes serves the other.
     def self.loop_key(key, loops) = key && loops > 1 ? "#{key}\0loop#{loops}" : key
@@ -134,9 +147,10 @@ module Citron
     # it every request loops. The second and third pass have device state for
     # one conversation (@loop_slot), so one request loops at a time.
     # loop_draft: whether looped requests speculate when there is a drafter.
+    # pins: how many shared openings to keep (Pins); 0 keeps none.
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, draft_batch_adapt: false,
-                   share: true, stable: nil, loop_context: nil, loop_draft: true)
+                   share: true, stable: nil, loop_context: nil, loop_draft: true, pins: 0)
       # The drafter's features only reach back FINE_SPACING rows of a dispatch.
       raise ArgumentError, "stable grid must divide #{FINE_SPACING}" unless !stable || (stable.positive? && (FINE_SPACING % stable).zero?)
       # stable: a grid in tokens, or nil. With a grid, prefill stops only on it
@@ -163,6 +177,7 @@ module Citron
       @file_backed = storage == :file
       # share: copy openings across keys (#adopt).
       @share = share && !@file_backed
+      @pins = Pins.new(@file_backed ? 0 : pins)
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
@@ -177,6 +192,7 @@ module Citron
     def close
       # Not evictions: nothing is counted.
       discard(@parked.shift) until @parked.empty?
+      @pins.clear
       release_graph
       @spill&.close
     end
@@ -411,7 +427,10 @@ module Citron
         @target.sampling = sampling
       end
       boundary = ids.size - 1
+      # Before the slot turns to this conversation: it may hold what this one shares.
+      common = shared_opening(key,ids,boundary) if @pins.on? && @share && reuse
       position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse,busy:busy_key,header:header) }
+      opening = plan_opening(ids,boundary,common,position) if common
       Profile.time('turn/rewind') do
         unless position == @target.position
           target_state, draft_state = saved_state(@checkpoints[position])
@@ -436,6 +455,7 @@ module Citron
           stop = [boundary, (pos / SPACING + 1) * SPACING].min
           fine = (pos / FINE_SPACING + 1) * FINE_SPACING
           stop = fine if fine < stop && fine >= boundary - FINE_WINDOW
+          stop = opening if opening && opening > pos && opening < stop
         end
         # Everything before the window falls out of the drafter's sliding
         # window. With a grid the drafter takes every token instead, so that
@@ -456,8 +476,9 @@ module Citron
             end
           end
         end
-        if checkpoint?(stop, boundary, limit)
+        if checkpoint?(stop, boundary, limit, opening)
           Profile.time('turn/checkpoint') { checkpoint(stop) }
+          maybe_pin(stop, ids, opening)
         end
         yield_gpu.call if @target.position < boundary
       end
@@ -764,18 +785,23 @@ module Citron
       best = nil
       from_disk = false
       position = active
+      # What the key's own conversation has to beat to be taken out for this one.
+      floor = active
       if reuse
+        pin = @pins.longest(ids, boundary, layout)
+        pin = nil if pin && pin.tokens.size <= active
+        floor = pin.tokens.size if pin
         @parked.each do |entry|
           next unless entry.key == key && same_layout?(entry)
           c, n = match(entry.tokens,entry.checkpoints,ids,boundary)
           shared[entry] = [entry.tokens.size, c]
           next if key.nil? && n*4 < entry.tokens.size
-          best, position = entry, n if n > position
+          best, position, floor = entry, n, n if n > floor
         end
         if !best && @disk
           # Not in RAM: a session the last run left on disk (--cache-disk).
           found = Profile.time('turn/disk claim') do
-            @disk.claim(key, position, layout) do |meta|
+            @disk.claim(key, floor, layout) do |meta|
               next if meta.tokens.size >= @capacity
               c, n = match(meta.tokens,meta.checkpoints,ids,boundary)
               shared[meta] = [meta.tokens.size, c]
@@ -794,10 +820,10 @@ module Citron
       elsif key && !history
         history = shared.values.max_by(&:last)
       end
-      donor = from = nil
+      donor, from = pin, floor unless best
       if reuse && @share && !best
         # Another key's parked conversation that opens the same way.
-        floor = position + SHARE_MIN - 1
+        floor += SHARE_MIN - 1
         @parked.each do |entry|
           next if entry.key == key || !same_layout?(entry)
           common = [PromptCache.common_prefix(entry.tokens, ids), boundary].min
@@ -805,13 +831,15 @@ module Citron
           donor, from, floor = entry, n, n if n && n > floor
         end
       end
-      path = from_disk ? 'disk' : best ? 'parked' : donor ? 'shared' : position.positive? ? 'live' : 'none'
+      path = from_disk ? 'disk' : best ? 'parked' : donor ? (donor.equal?(pin) ? 'pin' : 'shared') : position.positive? ? 'live' : 'none'
       @outcome = explain(reuse, key, history, donor ? from : position, path, busy, header)
       if best
         @parked.delete_if { |entry| entry.equal?(best) }
         resume(best,position,keep_live:fork)
         @stats.count(:disk_restores) if from_disk
       elsif donor
+        @pins.used(pin) if path == 'pin'
+        @stats.count(:"#{path}_restores")
         return adopt(donor, from, key, keep_live:fork)
       elsif !live.empty? && (key != @key || fork || (reuse && !key && (@grid ? common : active)*2 < live.size))
         park
@@ -848,8 +876,8 @@ module Citron
     end
 
     # Start this request from the first position tokens of another key's
-    # parked conversation, at one of its checkpoints. The entry stays
-    # parked: its rows and states are only read, and a checkpoint's states
+    # parked conversation, or of a pin, at one of its checkpoints. The entry
+    # stays: its rows and states are only read, and a checkpoint's states
     # are never reused for another snapshot (only an owned entry's own end
     # state is, which no checkpoint holds).
     def adopt(entry, position, key, keep_live: false)
@@ -861,9 +889,70 @@ module Citron
         @target.rewind(position, target)
         @drafter&.rewind(draft)
       end
-      @stats.count(:shared_restores)
       self.checkpoints = entry.checkpoints.select { |n,_| n <= position }
       position
+    end
+
+    # The most tokens that ids shares with a conversation of another key,
+    # parked or in a slot. Without a key every other one counts.
+    def shared_opening(key, ids, boundary)
+      histories = @parked.select { |entry| same_layout?(entry) && (key.nil? || entry.key != key) }.map(&:tokens)
+      histories += (0...@slots).select { |s| loops(s) == loops(@live) && (key.nil? || slot_key(s) != key) }.map { |s| slot_tokens(s) }
+      [histories.map { |tokens| PromptCache.common_prefix(tokens, ids) }.max || 0, boundary].min
+    end
+
+    # Where the prompt ids, served up to start, should stop to have its
+    # opening pinned (#maybe_pin), nil for nowhere: where it parts from
+    # another conversation (common tokens are shared), or else at the longest
+    # of SHORT_OPENINGS that another one has started with too.
+    def plan_opening(ids, boundary, common, start)
+      common -= common % @grid if @grid
+      # None with an image is pinned.
+      last = ids.index(&:negative?) || boundary-1
+      return (common if common <= last) if common >= OPENING_MIN && common - start >= SHARE_MIN && common < boundary
+      SHORT_OPENINGS.select do |n|
+        next if n - start < SHARE_MIN || n > last || n >= boundary || (@grid && n % @grid != 0)
+        # Every one that it passes counts.
+        @pins.shared?(ids.first(n), ids.drop(n), layout)
+      end.last
+    end
+
+    # At a checkpoint: pin the opening up to there if it was planned, or, at
+    # the multiples of SPACING, once a second conversation has come by.
+    # Prefill always stops at these places, so a pin holds exactly what
+    # prefilling the opening would.
+    def maybe_pin(position, ids, opening)
+      planned = position == opening
+      return unless @pins.on? && (planned || (position % SPACING).zero?) && @checkpoints.key?(position)
+      tokens = ids.first(position)
+      # Two requests of one key that run at once are two agents.
+      key = @key unless @stats.several?(@key)
+      return unless planned || @pins.shared?(tokens, ids.drop(position), layout, key)
+      pinned = pin_live(tokens, planned ? :parted : nil)
+      @stats.count(:opening_pins) if planned && pinned
+    end
+
+    # Pin tokens, which open the live conversation, from its checkpoint at
+    # their end. Whether they are pinned now.
+    def pin_live(tokens, origin)
+      return true if @pins.holds?(tokens, layout)
+      return false if tokens.any?(&:negative?) # an image
+      size = tokens.size
+      bytes = @target.kv_bytes(size) + state_bytes + size*8
+      return false if bytes > budget/4
+      kv = []
+      Profile.time('turn/pin') { @target.transfer_kv(size, kv) }
+      state = @checkpoints.fetch(size)
+      drop_pins(@pins.add(Parked.new(nil, tokens, kv, *state, {size=>state}, bytes, false, layout, origin)))
+      trim_parked(Float::INFINITY, @checkpoints.size*state_bytes)
+      @pins.holds?(tokens, layout)
+    end
+
+    def drop_pins(gone)
+      gone.each do |pin|
+        @memory.released(pin.bytes)
+        @stats.evicted('pin')
+      end
     end
 
     # keep_live: park the live conversation even if it has entry's key
@@ -944,21 +1033,25 @@ module Citron
       entry.checkpoints.each_value { |target,_| @spill.release(target.first) }
     end
 
+    # Drop the oldest parked conversations until at most count are left and
+    # they fit beside the reserved bytes and the pins. Pins go last.
     def trim_parked(count, reserved_bytes)
-      while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > budget)
+      full = -> { parked_bytes + reserved_bytes + @pins.bytes > budget }
+      while !@parked.empty? && (@parked.size > count || full.call)
         cause = @parked.size > count ? 'count' : 'bytes'
         entry = @parked.shift
         discard(entry)
         @stats.evicted(cause, entry.key)
       end
+      drop_pins([@pins.shift]) while @pins.entries.any? && full.call
     end
 
     attr_reader :memory
 
-    # Host bytes held: parked entries and the checkpoints of every slot.
+    # Host bytes held: parked entries, pins and the checkpoints of every slot.
     # Read from other threads too, so only approximate while a request runs.
     def held_bytes
-      parked = @parked.dup.sum(&:bytes)
+      parked = @parked.dup.sum(&:bytes) + @pins.entries.dup.sum(&:bytes)
       parked + checkpoint_bytes
     rescue StandardError
       parked || 0
@@ -977,7 +1070,7 @@ module Citron
       before = held_bytes
       limit = budget
       return 0 if before <= limit
-      trim_parked(Float::INFINITY, before - parked_bytes)
+      trim_parked(Float::INFINITY, checkpoint_bytes)
       after = held_bytes
       @memory.report(before, after, limit)
       @memory.release(force: after < before)
@@ -987,10 +1080,11 @@ module Citron
 
     # What the cache holds in host memory now, for metrics; read from
     # other threads, so only approximate while a request runs. There are
-    # no background copies or pins on this branch.
+    # no background copies on this branch.
     def occupancy
-      parked = @parked.dup
-      {parked_bytes: parked.sum(&:bytes), parked_entries: parked.size, shadow_bytes: 0, shadow_entries: 0, pin_bytes: 0, pin_entries: 0,
+      parked, pins = @parked.dup, @pins.entries.dup
+      {parked_bytes: parked.sum(&:bytes), parked_entries: parked.size, shadow_bytes: 0, shadow_entries: 0,
+       pin_bytes: pins.sum(&:bytes), pin_entries: pins.size,
        checkpoint_bytes: checkpoint_bytes, budget_bytes: budget, limit_bytes: @memory.limit, **@memory.to_h,
        **(@disk ? @disk.occupancy : {})}
     end
@@ -1040,14 +1134,14 @@ module Citron
     end
 
     # Whether prefill saves a checkpoint where it stopped.
-    def checkpoint?(stop, boundary, limit)
+    def checkpoint?(stop, boundary, limit, opening = nil)
       unless @grid
-        return limit.zero? || stop % FINE_SPACING == 0 || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
+        return limit.zero? || stop % FINE_SPACING == 0 || stop == opening || stop - (@checkpoints.keys.max || 0) >= MIN_TAIL
       end
       # Only grid points are resumed from: the last one before the prompt's
-      # end, those near it and every SPACING tokens.
+      # end, those near it, every SPACING tokens and an opening to pin.
       (stop % @grid).zero? &&
-        (stop % SPACING == 0 || stop + @grid > boundary ||
+        (stop % SPACING == 0 || stop == opening || stop + @grid > boundary ||
          (stop % FINE_SPACING == 0 && stop >= boundary - FINE_WINDOW))
     end
 
@@ -1074,7 +1168,7 @@ module Citron
         self.checkpoints = kept
         return
       end
-      held = parked_bytes + idle_checkpoint_bytes
+      held = parked_bytes + idle_checkpoint_bytes + @pins.bytes
       full = -> { kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + held > budget }
       if full.call
         sparse = PromptCache.thin_checkpoints(kept.keys.select { |n| n % SPACING == 0 }, position)
