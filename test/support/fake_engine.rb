@@ -4,7 +4,7 @@ require_relative '../../lib/citron/prompt_cache'
 # without a GPU or a model. Each request gets the reply its script says.
 class FakeEngine
   Cancelled = Citron::PromptCache::Cancelled
-  Request = Struct.new(:ids, :limit, :sampling, :seed, :reuse, :key, :header, :loops, :reply, keyword_init: true)
+  Request = Struct.new(:ids, :limit, :sampling, :seed, :reuse, :key, :header, :loops, :parts, :pin, :reply, keyword_init: true)
 
   attr_reader :index, :gpu, :capacity, :slots, :requests, :moved, :stats
   # reply: the tokens of a request's reply, or a callable that gives them for
@@ -49,9 +49,9 @@ class FakeEngine
 
   # pause is called where PromptCache would: between chunks of prefill and
   # every quantum tokens.
-  def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, header: nil, loops: 1)
+  def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, header: nil, loops: 1, parts: nil, pin: nil)
     number = @stats[:started] += 1
-    request = Request.new(ids: ids, limit: limit, sampling: sampling, seed: seed, reuse: reuse, key: key, header: header, loops: loops)
+    request = Request.new(ids: ids, limit: limit, sampling: sampling, seed: seed, reuse: reuse, key: key, header: header, loops: loops, parts: parts, pin: pin)
     request.reply = @reply.respond_to?(:call) ? @reply.call(request) : @reply
     @requests << request
     error, after = @failures.delete(number)

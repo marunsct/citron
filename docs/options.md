@@ -53,13 +53,15 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 
 | Option | What it does | Default |
 | --- | --- | --- |
-| `--cache-sessions N` | Cached sessions per GPU, active ones included. With a preset, twice the number of slots, but at least 4. | 4 |
+| `--cache-sessions N\|auto` | Cached sessions per GPU, active ones included. With a preset, twice the number of slots, but at least 4. auto leaves the limit to --cache-size. | 4 |
 | `--cache-size MIB` | Prompt cache in RAM. It takes less while the host is short of memory. All GPUs share it. | 8192, 10240 with more GPUs |
 | `--cache-size-max MIB` | Most it may grow to. While the host keeps a tenth of its memory (at least 4 GiB) available. | --cache-size, 20480 with more GPUs |
 | `--cache-storage MODE` | Where the prompt cache is: file or ram. | ram |
 | `--[no-]cache-sync` | Copy idle conversations to RAM early. In the background, so that parking or moving them is cheap. | on with more GPUs |
 | `--pin-prefixes N` | Keep up to N openings that conversations share. Prompt openings that several conversations share (such as a long system prompt), every 8192 tokens, and up to 3N shorter ones (2048, 4096 or 6144 tokens), for any conversation on any GPU to start from. | 0 |
 | `--[no-]share-prefixes` | Start from another key's conversation that opens alike. A new conversation starts from another key's parked conversation that opens the same way. With --pin-prefixes, the opening where two such conversations part is pinned. | on |
+| `--[no-]protect-siblings` | Copy, not take, what agents of one key share. When agents share one prompt_cache_key, a new one copies the opening it has in common with another's parked conversation and leaves that conversation in the cache, instead of taking it out and dropping the rest. Not with --cache-storage file. | on |
+| `--[no-]cache-park-thin` | When full, drop checkpoints before conversations. Checkpoints in the middle of the oldest parked conversations go first. More conversations stay, and a rewrite far back in one computes more again. | off |
 | `--stable-prefill [GRID]` | Same GPU work for a prompt whatever was cached. So a prompt's logits do not depend on the cache: prefill and resume only every GRID tokens (512, 1024 or 2048; 2048 if left out), computing the rest (earlier replies too) again. | off |
 | `--[no-]stable-prefill-draft-window` | Draft from the last 2048 tokens only. With --stable-prefill and --draft, feed the drafter only the last 2048 tokens of a prompt, as without --stable-prefill, instead of every token. | off |
 | `--[no-]stable-header` | Keep the prompt's first line if thinking goes off. Turning thinking off for one request (enable_thinking false) or tool_choice none keeps the prompt's first line, so the conversation's cache holds. Off writes effort off and drops the tools there. | on |
@@ -97,6 +99,7 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 | --- | --- | --- |
 | `--request-log DIR` | Keep request records and the log in DIR. A record of every request (speeds, cache use) and a copy of the server log, in hourly files, for the dashboard at /dashboard and later analysis. | in memory only |
 | `--request-log-hours N` | Hours of request records and logs to keep. | 24 |
+| `--[no-]cache-explain-text` | Keep the text around the last 50 cache misses. In memory only, old and new, for GET /stats/misses/text on this machine. It quotes prompts, and is never logged. | off |
 
 ## Experimental
 

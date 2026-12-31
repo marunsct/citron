@@ -33,7 +33,7 @@ module Citron
     module Run
       private
 
-      def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil, cache: @cache, header: nil, loops: 1)
+      def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil, cache: @cache, header: nil, loops: 1, cache_options: {})
         field = thinking ? :reasoning_content : :content
         emit = proc { |s| yield field,s }
         # Stop strings end the answer, not the reasoning before it.
@@ -61,7 +61,7 @@ module Citron
             output = Output.new(stops, &emit)
           end
           cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
-                          pause: pause, quantum: @quantum, header: header, **(loops > 1 ? {loops: loops} : {})) do |id|
+                          pause: pause, quantum: @quantum, header: header, **(loops > 1 ? {loops: loops} : {}), **cache_options) do |id|
             timings.record_token
             reasoning_tokens += 1 if thinking && !closed
             if closed

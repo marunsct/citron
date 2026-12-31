@@ -21,6 +21,9 @@ module Citron
 
     DEFAULT_DISK_MIB = 65_536
     DEFAULT_DISK_TTL_HOURS = 24
+    # Host memory of a parked conversation, with its checkpoints.
+    MIN_SESSION_MIB = 256
+    TYPICAL_SESSION_MIB = 1024
     # Seconds a shutdown may spend writing the prompt cache to disk. A
     # process manager must wait longer than SHUTDOWN_GRACE_SECONDS, about as
     # long again for the cancelled requests to stop, and this, before it
@@ -97,7 +100,8 @@ module Citron
                      batch_speculate: false, cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
                      cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true, cache_disk_overflow: 0,
                      share_prefixes: true, stable_prefill: false, stable_draft_window: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS,
-                     loop_context: nil, loop_draft: true, config: nil, plan: nil, engine: nil,
+                     loop_context: nil, loop_draft: true, protect_siblings: true, cache_explain_text: false, cache_park_thin: false,
+                     config: nil, plan: nil, engine: nil,
                      gpu_fail_after: Replica::FAIL_AFTER, gpu_retry: GPU_RETRY_SECONDS, retry_check: nil, retry_after: nil, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
         @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
@@ -138,8 +142,10 @@ module Citron
         raise ArgumentError, 'cache-size-max must be at least cache-size' if cache_limit < cache_ram
         # Background copies make moves cheap for the GPU a conversation leaves.
         cache_sync = multi if cache_sync.nil?
-        @store = SessionStore.new(ram_mib: cache_ram, max_mib: cache_limit, storage: cache_storage)
+        @store = SessionStore.new(ram_mib: cache_ram, max_mib: cache_limit, storage: cache_storage, park_thin: cache_park_thin)
+        sessions = parked_sessions(cache_sessions, gpus.size, cache_limit)
         @store.watch
+        @store.stats.texts = CacheMiss::Texts.new if cache_explain_text
         if cache_disk
           raise ArgumentError, 'cache-disk needs --cache-storage ram' if cache_storage == :file
           @store.disk = DiskTier.new(cache_disk, max_mib: cache_disk_mib, ttl_hours: cache_disk_ttl,
@@ -149,13 +155,12 @@ module Citron
           warn format('citron: prompt cache disk tier at %s, %d entries from earlier runs', cache_disk, @store.disk.size)
         end
         engine ||= lambda do |_index, gpu, capacity, slots|
-          # --cache-sessions counts per GPU: the store is shared.
-          PromptCache.new(@model,@vocab,capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:cache_sessions*gpus.size,
+          PromptCache.new(@model,@vocab,capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu,sessions:sessions,
                           store:@store,images:@images,slots:slots,batched:batch_decode,draft_batch_min:draft_batch_min,
                           draft_batch_adapt:draft_batch_adapt,batch_speculate:batch_speculate,sync:cache_sync,
                           pins:pin_prefixes,share:share_prefixes,draft_window:stable_draft_window,
                           stable:(stable_prefill.is_a?(Integer) ? stable_prefill : (PromptCache::FINE_SPACING if stable_prefill)),
-                          loop_context:@loop_context,loop_draft:loop_draft)
+                          loop_context:@loop_context,loop_draft:loop_draft,protect:protect_siblings)
         end
         @replicas = gpus.each_with_index.map do |gpu, i|
           cache = engine.call(i, gpu, @capacity, parallel)
@@ -172,6 +177,19 @@ module Citron
         @scheduler = Scheduler.new(slots: Array.new(@replicas.size, parallel), depth: queue_depth)
         @created = Time.now.to_i
         @loader = Thread.new { load_replicas } if multi
+      end
+
+      # The conversations the store may hold, whose limit is mib. sessions
+      # counts per GPU, but the GPUs share the store.
+      def parked_sessions(sessions, gpus, mib)
+        # Even the shortest conversation with its recurrent states takes
+        # about MIN_SESSION_MIB: the bytes bind first.
+        return mib / MIN_SESSION_MIB + 1 if sessions == :auto
+        if sessions*gpus*TYPICAL_SESSION_MIB < mib/2
+          warn format('citron: --cache-sessions %d keeps at most %d conversations, about %.0f of the %.0f GiB of --cache-size-max; ' \
+                      'raise it, or set it to auto', sessions, sessions*gpus, sessions*gpus*TYPICAL_SESSION_MIB/1024.0, mib/1024.0)
+        end
+        sessions*gpus
       end
 
       # Older callers (and tests) set @cache and @slot_scheduler for one GPU.

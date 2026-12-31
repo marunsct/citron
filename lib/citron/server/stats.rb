@@ -31,7 +31,7 @@ module Citron
          store_entries: occupancy[:parked_entries], host_available_bytes: occupancy[:host_available_bytes],
          process_anon_bytes: occupancy[:process_anon_bytes],
          cache_requests: totals[:requests], cached_tokens: totals.dig(:prompt_tokens, :cached),
-         computed_tokens: totals.dig(:prompt_tokens, :computed)}
+         computed_tokens: totals.dig(:prompt_tokens, :computed), evictions: totals[:evictions]}
       end
 
       def start_snapshots = request_log.snapshots { snapshot }

@@ -71,6 +71,8 @@ module Citron
   # between GPUs by being parked on one and resumed on the other.
   #
   # Each entry has one owner at a time: #claim removes the entry it returns.
+  # What the store hands out of an entry that stays (#donor, #persist) is a
+  # copy of its struct, since #thin may give the entry fewer checkpoints.
   #
   # Shadows are copies of conversations that are still resident on a GPU
   # (background sync, PromptCache#sync_step). Only the cache that made one
@@ -120,12 +122,15 @@ module Citron
     # CacheStats for every replica sharing this store.
     attr_reader :stats
 
-    def initialize(ram_mib: 8192, max_mib: ram_mib, storage: :ram, meminfo: MEMINFO, status: STATUS)
+    # park_thin: before dropping a conversation for room, drop checkpoints
+    # of the oldest ones (#thin).
+    def initialize(ram_mib: 8192, max_mib: ram_mib, storage: :ram, meminfo: MEMINFO, status: STATUS, park_thin: false)
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       raise ArgumentError, 'cache size limit must not be below the cache size' if max_mib < ram_mib
       @soft, @hard = ram_mib*1024**2, max_mib*1024**2
       @file_backed = storage == :file
       @meminfo, @status = meminfo, status
+      @park_thin = park_thin && !@file_backed
       # Bytes that evictions freed, and those already handed back.
       @released = @returned = 0
       @entries = []
@@ -133,6 +138,7 @@ module Citron
       @shadows = {}.compare_by_identity
       @pins = []
       @sightings = {}
+      @released_keys = {}
       @lock = Monitor.new
       @stats = CacheStats.new
     end
@@ -162,6 +168,7 @@ module Citron
 
     def limit = @hard
     def parked_bytes = @lock.synchronize { @entries.sum(&:bytes) }
+    def pin_bytes = @lock.synchronize { @pins.sum(&:bytes) }
 
     # Host bytes of the checkpoints that other caches (replicas) hold for
     # their resident conversations.
@@ -190,6 +197,9 @@ module Citron
         seen.size >= 2
       end
     end
+
+    # Whether a pin made for layout holds exactly prefix.
+    def pinned?(prefix, layout) = @lock.synchronize { @pins.any? { |pin| same_layout?(pin.layout, layout) && pin.tokens == prefix } }
 
     # Add a pin if it fits the budget (dropping shadows and older pins).
     def pin(entry, limit, cache)
@@ -303,16 +313,47 @@ module Citron
       end
     end
 
+    # Keys remembered as released.
+    RELEASED = 4096
+
+    # The conversations of keys are finished: drop their entries, background
+    # copies and disk entries, and remember the keys (#released?) until a
+    # request uses them again. Returns how many histories went, and the host
+    # bytes they held.
+    def release(keys)
+      @lock.synchronize do
+        keys.each do |key|
+          @released_keys.delete(key)
+          @released_keys[key] = true
+        end
+        @released_keys.shift while @released_keys.size > RELEASED
+        mine = @entries.select { |entry| keys.include?(entry.key) }
+        @entries.reject! { |entry| keys.include?(entry.key) }
+        copies = @shadows.keys.select { |shadow| keys.include?(shadow.key) }
+        copies.each { |shadow| drop_shadow(shadow, nil) }
+        mine.each { |entry| discard(entry, nil) }
+        @stats.count(:releases)
+        {released: mine.size + (@disk ? @disk.release(keys) : 0), bytes: (mine + copies).sum { |held| held.bytes.to_i }}
+      end
+    end
+
+    # Whether key was released and no request used it since.
+    def released?(key) = !key.nil? && @lock.synchronize { @released_keys.key?(key) }
+    def unrelease(key) = @lock.synchronize { @released_keys.delete(key) }
+
     # Histories kept per key in the store: one per agent sharing the key.
     BRANCHES = 4
 
-    # Tokens a and b share from the start.
+    # Tokens a and b share from the start, compared in blocks: 100K tokens
+    # one by one take 3 ms of Ruby, during which no other thread runs.
     def self.common_prefix(a, b)
       n = 0
       max = [a.size, b.size].min
+      n += PREFIX_BLOCK while n + PREFIX_BLOCK <= max && a[n, PREFIX_BLOCK] == b[n, PREFIX_BLOCK]
       n += 1 while n < max && a[n] == b[n]
       n
     end
+    PREFIX_BLOCK = 512
 
     # A newer history replaces an older one only if it loses at most this
     # much of it (and at most half): what a resume would then recompute.
@@ -320,28 +361,28 @@ module Citron
 
     # Whether newer continues old's conversation. Agents that share a key
     # and a long opening are branches of their own.
-    def self.same_branch?(old, newer)
-      return false if old.empty?
-      common = common_prefix(old, newer)
-      common*2 >= old.size && old.size - common <= BRANCH_TAIL
-    end
+    def self.same_branch?(old, newer) = !old.empty? && continued?(old.size, common_prefix(old, newer))
+
+    # The same, of a history of size tokens whose first common are shared.
+    def self.continued?(size, common) = common*2 >= size && size - common <= BRANCH_TAIL
 
     def add(entry) = @lock.synchronize { @entries << entry }
 
-    # The parked conversation of another key (than key) to copy an opening
-    # from (PromptCache#adopt): the block gives the position each entry
-    # could serve from, or nil; the entry with the furthest position past
-    # min wins. Unlike #claim the entry stays, for its own key to resume.
-    def donor(key, min, layout = nil)
+    # The parked conversation of another key (than key), or with siblings
+    # also of the same one, to copy an opening from (PromptCache#adopt): the
+    # block gives the position each entry could serve from, or nil; the
+    # entry with the furthest position past min wins. Unlike #claim the
+    # entry stays, for its own conversation to resume.
+    def donor(key, min, layout = nil, siblings: false)
       @lock.synchronize do
         best = nil
         position = min
         @entries.each do |entry|
-          next if entry.key == key || !(layout.nil? || entry.layout.nil? || entry.layout == layout)
+          next if (entry.key == key && !siblings) || !(layout.nil? || entry.layout.nil? || entry.layout == layout)
           n = yield entry
           best, position = entry, n if n && n > position
         end
-        best && [best, position]
+        best && [best.dup, position]
       end
     end
 
@@ -361,17 +402,36 @@ module Citron
           drop_shadow(@shadows.first.first, cache)
           @stats.evicted('shadow')
         end
+        @entries.each { |entry| held.call > limit ? thin(entry) : break } if @park_thin
         while !@entries.empty? && (@entries.size > count || held.call > limit)
           cause = @entries.size > count ? 'count' : 'bytes'
           entry = @entries.shift
           discard(entry, cache) unless overflow(entry)
-          @stats.evicted(cause, entry.key)
+          @stats.evicted(cause, entry.key, entry.tokens.size)
         end
         while !@pins.empty? && held.call > limit
           @released += @pins.shift.bytes
           @stats.evicted('pin')
         end
       end
+    end
+
+    # Leave entry its end, its two newest checkpoints and those of the coarse
+    # grid that distance alone would keep (PromptCache.thin_checkpoints): a
+    # returning turn still finds its way back near the end. Each one less
+    # frees a recurrent state, the bytes of some 5,000 tokens' rows.
+    private def thin(entry)
+      bytes = entry.layout&.first or return
+      # One at the end is the end state itself, and costs nothing.
+      positions = entry.checkpoints.keys.sort - [entry.tokens.size]
+      keep = positions.last(2) | PromptCache.thin_checkpoints(positions.select { |n| (n % PromptCache::SPACING).zero? }, entry.tokens.size)
+      dropped = positions.size - keep.size
+      return if dropped.zero?
+      # A new table: another thread may be reading the old one (#donor).
+      entry.checkpoints = entry.checkpoints.reject { |n, _| positions.include?(n) && !keep.include?(n) }
+      entry.bytes -= dropped*bytes
+      @released += dropped*bytes
+      @stats.count(:thinned_checkpoints, dropped)
     end
 
     # Hand an evicted keyed conversation to a background thread that writes
@@ -393,7 +453,7 @@ module Citron
           Thread.current.name = 'citron-cache-overflow'
           while (pending = @overflow_queue.pop)
             begin
-              @stats.count(:disk_overflows) if @disk.save(pending, 'parked')
+              @stats.count(:disk_overflows) if !released?(pending.key) && @disk.save(pending, 'parked')
             rescue StandardError => e
               warn "citron: could not write an evicted conversation to disk: #{e.message}"
             ensure
@@ -517,7 +577,7 @@ module Citron
     # the monotonic deadline. Returns how many were written.
     def persist(deadline)
       return 0 unless @disk
-      entries, pins = @lock.synchronize { [@entries.reverse, @pins.dup] }
+      entries, pins = @lock.synchronize { [@entries.reverse.map(&:dup), @pins.dup] }
       written = 0
       (entries.map { |e| [e, 'parked'] } + pins.map { |p| [p, 'pin'] }).each do |entry, kind|
         break if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline

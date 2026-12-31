@@ -122,6 +122,13 @@ module Citron
       indexes.size == 1 ? indexes.first : indexes
     end
 
+    def self.parse_sessions(text)
+      return :auto if text == 'auto'
+      number = Integer(text, exception: false)
+      invalid 'must be positive or auto' unless number&.positive?
+      number
+    end
+
     def self.parse_retry_after(text)
       return :auto if text == 'auto'
       invalid 'must be auto or a positive number of seconds' unless text.match?(/\A[1-9][0-9]*\z/)
@@ -227,9 +234,9 @@ module Citron
     end
 
     group 'Cache' do
-      option 'cache-sessions', Integer, arg: 'N', to: :server, default: 4, check: POSITIVE,
+      option 'cache-sessions', String, arg: 'N|auto', to: :server, default: 4, parse: method(:parse_sessions),
              help: 'Cached sessions per GPU, active ones included',
-             more: 'With a preset, twice the number of slots, but at least 4.'
+             more: 'With a preset, twice the number of slots, but at least 4. auto leaves the limit to --cache-size.'
       option 'cache-size', Integer, arg: 'MIB', to: :server, key: :cache_ram, check: NONNEGATIVE,
              default: ->(config) { config.multi? ? 10_240 : 8192 }, shown: '8192, 10240 with more GPUs',
              help: 'Prompt cache in RAM',
@@ -249,6 +256,12 @@ module Citron
       option 'share-prefixes', :switch, to: :server, default: true,
              help: "Start from another key's conversation that opens alike",
              more: 'A new conversation starts from another key\'s parked conversation that opens the same way. With --pin-prefixes, the opening where two such conversations part is pinned.'
+      option 'protect-siblings', :switch, to: :server, default: true,
+             help: "Copy, not take, what agents of one key share",
+             more: 'When agents share one prompt_cache_key, a new one copies the opening it has in common with another\'s parked conversation and leaves that conversation in the cache, instead of taking it out and dropping the rest. Not with --cache-storage file.'
+      option 'cache-park-thin', :switch, to: :server, default: false,
+             help: 'When full, drop checkpoints before conversations',
+             more: 'Checkpoints in the middle of the oldest parked conversations go first. More conversations stay, and a rewrite far back in one computes more again.'
       option 'stable-prefill', Integer, arg: '[GRID]', to: :server, bare: true, shown: 'off',
              check: ->(v) { 'grid must be 512, 1024 or 2048' unless [512, 1024, 2048].include?(v) },
              help: 'Same GPU work for a prompt whatever was cached',
@@ -311,6 +324,9 @@ module Citron
              more: 'A record of every request (speeds, cache use) and a copy of the server log, in hourly files, for the dashboard at /dashboard and later analysis.'
       option 'request-log-hours', Float, arg: 'N', to: :server, default: 24, check: POSITIVE,
              help: 'Hours of request records and logs to keep'
+      option 'cache-explain-text', :switch, to: :server, default: false,
+             help: 'Keep the text around the last 50 cache misses',
+             more: 'In memory only, old and new, for GET /stats/misses/text on this machine. It quotes prompts, and is never logged.'
     end
 
     group 'Experimental' do
