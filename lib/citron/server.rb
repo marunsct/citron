@@ -135,6 +135,9 @@ module Citron
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
     DEFAULT_QUEUE_DEPTH = 8
+    # What this server can do beyond llama-server's API, for clients to look
+    # up in /props under citron.features.
+    FEATURES = %w[cache_release cache_pin cache_pin_tokens].freeze
     # A loop_passes that this server cannot serve, or not now. Never answered
     # with another number of passes: the caller chose, and compares.
     class LoopRefused < StandardError
@@ -438,11 +441,12 @@ module Citron
                when '/slots' then slots
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{@name}" then model
-               when '/v1/chat/completions', '/v1/completions'
+               when '/v1/chat/completions', '/v1/completions', '/v1/cache/release'
                  return error(res, 405, 'Use POST') unless method == 'POST'
                  return error(res, 415, 'Expected application/json') unless req['content-type'].to_s.split(';').first == 'application/json'
                  data = JSON.parse(req.body.to_s)
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
+                 return res.body = JSON.generate(release_cache(data, req['x-conversation-id'])) if route == '/v1/cache/release'
                  return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
                  return completion(req, res, data, route == '/v1/chat/completions', req['x-conversation-id'])
                else return error(res, 404, 'Unknown endpoint')
@@ -527,7 +531,35 @@ module Citron
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
          presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}},
+       citron: {features: FEATURES},
        **(@cache.respond_to?(:stats) ? {prompt_cache: @cache.stats.to_h(@cache.occupancy)} : {})}
+    end
+
+    # POST /v1/cache/release {"prompt_cache_key": KEY}: the conversations of
+    # KEY are finished. Their parked histories go, and those still in a GPU
+    # slot are the first to make way.
+    def release_cache(data, conversation_id)
+      key = data.fetch('prompt_cache_key', conversation_id)
+      raise ArgumentError, 'prompt_cache_key must be a nonempty string' unless key.is_a?(String) && !key.empty?
+      keys = [key, PromptCache.loop_key(key, Qwen4Verifier::LOOPS)]
+      @slot_scheduler.run(@cache.configuration(nil, nil), ->(_pause, _out) { @cache.release(keys) }, slotless: true)
+    end
+
+    # The tokens of a prompt that citron.cache_pin keeps for every conversation
+    # that opens the same way, nil if it does not ask for that: at most the
+    # number it gives, or with true all but the turn that the model is to
+    # write, which other conversations do not share.
+    def pin_position(data, ids, chat)
+      fields = data.fetch('citron', {})
+      raise ArgumentError, 'citron must be an object' unless fields.is_a?(Hash)
+      pin = fields.fetch('cache_pin', false)
+      return if pin == false
+      unless pin == true || (pin.is_a?(Integer) && pin.positive?)
+        raise ArgumentError, 'citron.cache_pin must be boolean or a positive number of tokens'
+      end
+      turn, = @specials.find { |_, text, _| text == '<|im_start|>' } if chat
+      whole = (ids.rindex(turn) if turn) || ids.size-1
+      pin == true ? whole : [pin, whole].min
     end
 
     def slots
@@ -583,6 +615,9 @@ module Citron
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
       ids = with_images(ids, conversation.images) if chat
+      pin = pin_position(data, ids, chat)
+      # Nothing after a number of tokens is read, pinned or not.
+      ids = ids.first(pin+1) if pin && data['citron']['cache_pin'] != true
       if looping && ids.length >= @loop_context
         raise LoopRefused.new("prompt has #{ids.length} tokens; with loop_passes #{passes} a request may hold #{@loop_context}", 'loop_context_exceeded')
       end
@@ -591,7 +626,8 @@ module Citron
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
       limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', @max_output_tokens || room) } }
       limit = room if limit == -1 && !data.key?('max_completion_tokens')
-      raise ArgumentError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
+      raise ArgumentError, 'citron.cache_pin needs n_predict or max_tokens 0' if pin && limit != 0
+      raise ArgumentError, 'expected a positive integer token limit' unless pre_encode || pin || (limit.is_a?(Integer) && limit.positive?)
       limit = [room, limit].min
       # Without --seed or a seed in the request, each request samples with its own.
       seed = data.fetch('seed') { @seed || SecureRandom.random_number(1 << 31) }
@@ -641,7 +677,7 @@ module Citron
           work = lambda do |pause, out|
             timings.on_progress = report && ->(fields) { out.call(PROGRESS, fields) }
             reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key,
-                                           pause, header: header, loops: loops) { |field,value| out.call(field,value,timings.to_h) }
+                                           pause, header: header, loops: loops, pin: pin) { |field,value| out.call(field,value,timings.to_h) }
             stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
             stats[:loop_passes] = passes
             ended = Server.budget_ended?(budget, usage)
@@ -911,7 +947,7 @@ module Citron
       ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil, header: nil, loops: 1)
+    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil, header: nil, loops: 1, pin: nil)
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
@@ -920,7 +956,7 @@ module Citron
       reasoning_tokens = 0
       reason = catch(:stop) do
         @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
-                        pause: pause, quantum: @quantum, header: header, **(loops > 1 ? {loops: loops} : {})) do |id|
+                        pause: pause, quantum: @quantum, header: header, **(loops > 1 ? {loops: loops} : {}), **{pin: pin}.compact) do |id|
           timings.record_token
           reasoning_tokens += 1 if thinking
           if call_bytes && id == @tool_end

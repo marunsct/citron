@@ -89,8 +89,8 @@ module Citron
     # shares it), so its strings can be reused once the entry goes.
     # layout: sizes that tie the bytes to the graphs that wrote them (for
     # entries the disk tier keeps across restarts).
-    # origin: why a pin was made (Pins): :parted where two conversations
-    # parted, nil at a place that two of them passed.
+    # origin: why a pin was made (Pins): :asked by a client, :parted where two
+    # conversations parted, nil at a place that two of them passed.
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :owned, :layout, :origin)
 
     # Tokens a and b share from the start. In blocks first: one by one,
@@ -123,6 +123,11 @@ module Citron
     # Conversations with looping are kept apart from the plain ones of the same
     # key: nothing either computes serves the other.
     def self.loop_key(key, loops) = key && loops > 1 ? "#{key}\0loop#{loops}" : key
+    # The key of a request that only reads an opening to pin it: it is
+    # nobody's conversation, whoever sends it.
+    PIN_KEY = "\0pin".freeze
+    # Keys remembered as released (#release).
+    RELEASED = 4096
     # Tokens a looped request prefills before others may take the GPU: its
     # dispatches are narrow, and a whole checkpoint interval would take seconds.
     LOOP_TURN = 512
@@ -178,6 +183,7 @@ module Citron
       # share: copy openings across keys (#adopt).
       @share = share && !@file_backed
       @pins = Pins.new(@file_backed ? 0 : pins)
+      @released = {}
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @langfix = langfix
@@ -298,6 +304,8 @@ module Citron
     # branch would lose more than half of itself (#branch?), so the other
     # agent's history stays resident.
     #
+    # A conversation that its client released makes way before the others.
+    #
     # A looped request always takes the slot that holds a looped
     # conversation, if there is one: only one can keep its state here.
     private def acquire(key, ids, reuse, loops = 1)
@@ -330,6 +338,7 @@ module Citron
         slot = best&.last
       end
       slot ||= free.find { |s| slot_tokens(s).empty? }
+      slot ||= free.find { |s| @released.key?(slot_key(s)) }
       slot ||= free.min_by { |s| @used[s] }
       @busy[slot] = true
       @used[slot] = (@clock += 1)
@@ -400,16 +409,24 @@ module Citron
     # header: a fingerprint of what leads the prompt (reasoning effort and
     # tools), only used to explain misses (CacheStats).
     # loops: passes through the looped layers (see loop_context).
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, header: nil, loops: 1, &emit)
+    # pin: with limit 0, read only this many tokens (down to the grid) and
+    # keep them as a pin, for the conversations about to start with them; none
+    # of those here gives up any of its tokens for it. Where that many cannot
+    # be pinned, the prompt is read as usual. The outcome says what the pin holds.
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, pause: nil, quantum: 32, header: nil, loops: 1, pin: nil, &emit)
       raise LoopError, "cannot run #{loops} passes" unless loops == 1 || (@loop_context && loops == Qwen4Verifier::LOOPS)
       raise LoopError, "a looped prompt may have #{@loop_context} tokens" if loops > 1 && ids.size > @loop_context
       capacity = loops > 1 ? @loop_context : @capacity
+      pinned = pinnable(ids, pin) if pin && limit.zero?
+      ids, key = ids.first(pinned+1), PIN_KEY if pinned&.positive?
       key = PromptCache.loop_key(key, loops)
+      @released.delete(key)
       stats = @stats
       busy_key = stats.begin_key(key)
       sampling = sampling.for_generation(@vocab, ids)
       bind(ids.size-1)
       graphs = @lifetime
+      pin_resident(ids, pinned, loops) if pinned&.positive?
       slot = acquire(key,ids,reuse,loops)
       Profile.time('turn/activate') { activate(slot) }
       Profile.time('turn/change passes') { set_loops(slot, loops, key) }
@@ -428,7 +445,7 @@ module Citron
       end
       boundary = ids.size - 1
       # Before the slot turns to this conversation: it may hold what this one shares.
-      common = shared_opening(key,ids,boundary) if @pins.on? && @share && reuse
+      common = shared_opening(key,ids,boundary) if @pins.on? && @share && reuse && !pinned&.positive?
       position = Profile.time('turn/select session') { select_session(key,ids,boundary,reuse,busy:busy_key,header:header) }
       opening = plan_opening(ids,boundary,common,position) if common
       Profile.time('turn/rewind') do
@@ -440,6 +457,7 @@ module Citron
         end
       end
       trim_parked(@session_limit-1, @checkpoints.size*state_bytes)
+      outcome = @outcome
       @key = key
       @cached_tokens = @target.position
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
@@ -478,10 +496,18 @@ module Citron
         end
         if checkpoint?(stop, boundary, limit, opening)
           Profile.time('turn/checkpoint') { checkpoint(stop) }
-          maybe_pin(stop, ids, opening)
+          maybe_pin(stop, ids, opening) unless pinned&.positive?
         end
         yield_gpu.call if @target.position < boundary
       end
+      if pinned&.positive?
+        # Served whole from the cache, it never stopped for a checkpoint.
+        checkpoint(pinned) unless @checkpoints.key?(pinned)
+        pinned = 0 unless pin_live(ids.first(pinned), :asked)
+        # The pin holds all of it.
+        empty_slot if pinned.positive?
+      end
+      outcome.pinned = pinned
       if limit.zero?
         timings&.finish_prompt
         return
@@ -854,6 +880,7 @@ module Citron
 
     # Why the prompt was or was not served whole (CacheStats::REASONS).
     def explain(reuse, key, history, position, path, busy, header)
+      key = history = nil if key&.start_with?(PIN_KEY)
       # The headers this key's recent requests had (one per branch, roughly).
       previous = @stats.swap_header(key, header)
       changed = previous && !previous.include?(header)
@@ -932,17 +959,38 @@ module Citron
       @stats.count(:opening_pins) if planned && pinned
     end
 
+    # How many of the first n tokens of ids to pin for a client; 0 for none.
+    # Fewer than SHARE_MIN are not worth the recurrent state kept with them.
+    def pinnable(ids, n)
+      n = [n, ids.size-1].min
+      n -= n % @grid if @grid
+      @pins.on? && n >= SHARE_MIN && ids.first(n).none?(&:negative?) ? n : 0
+    end
+
+    # Pin the first n tokens of ids for a client from an idle conversation in
+    # a slot, if one starts with them and has a checkpoint there.
+    def pin_resident(ids, n, loops)
+      tokens = ids.first(n)
+      slot = (0...@slots).find do |s|
+        points = s == @live ? @checkpoints : @idle[s]&.checkpoints
+        !@busy[s] && loops(s) == loops && points&.key?(n) && slot_tokens(s).first(n) == tokens
+      end or return
+      activate(slot)
+      pin_live(tokens, :asked)
+    end
+
     # Pin tokens, which open the live conversation, from its checkpoint at
     # their end. Whether they are pinned now.
     def pin_live(tokens, origin)
-      return true if @pins.holds?(tokens, layout)
+      return origin == :asked ? @pins.ask(tokens, layout) : true if @pins.holds?(tokens, layout)
+      return false unless origin == :asked || @pins.place?(tokens.size)
       return false if tokens.any?(&:negative?) # an image
       size = tokens.size
       bytes = @target.kv_bytes(size) + state_bytes + size*8
-      return false if bytes > budget/4
+      state = @checkpoints[size]
+      return false if !state || bytes > budget/4
       kv = []
       Profile.time('turn/pin') { @target.transfer_kv(size, kv) }
-      state = @checkpoints.fetch(size)
       drop_pins(@pins.add(Parked.new(nil, tokens, kv, *state, {size=>state}, bytes, false, layout, origin)))
       trim_parked(Float::INFINITY, @checkpoints.size*state_bytes)
       @pins.holds?(tokens, layout)
@@ -1002,7 +1050,7 @@ module Citron
       if @target
         (0...@slots).sort_by { |s| -@used[s] }.each do |s|
           break if expired.call
-          next if @busy[s] || slot_tokens(s).empty?
+          next if @busy[s] || slot_tokens(s).empty? || @released.key?(slot_key(s))
           activate(s)
           tokens = @target.tokens
           points = @checkpoints.dup
@@ -1078,6 +1126,23 @@ module Citron
     end
     public :held_bytes, :budget, :pressure?, :relieve
 
+    # The conversations of keys are finished: drop what is parked or on disk
+    # of them, and remember the keys until a request uses them again, so that
+    # those in a slot make way first and are not parked. On the GPU thread,
+    # between turns. How many histories went, and the host bytes they held.
+    def release(keys)
+      keys.each do |key|
+        @released.delete(key)
+        @released[key] = true
+      end
+      @released.shift while @released.size > RELEASED
+      mine, @parked = @parked.partition { |entry| keys.include?(entry.key) }
+      mine.each { |entry| discard(entry) }
+      @stats.count(:releases)
+      {released: mine.size + (@disk ? @disk.release(keys) : 0), bytes: mine.sum(&:bytes)}
+    end
+    public :release
+
     # What the cache holds in host memory now, for metrics; read from
     # other threads, so only approximate while a request runs. There are
     # no background copies on this branch.
@@ -1092,7 +1157,7 @@ module Citron
 
     def park(max_entries = @session_limit-1)
       tokens = @target.tokens
-      return if tokens.empty? || max_entries.zero?
+      return if tokens.empty? || max_entries.zero? || @released.key?(@key)
       bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
       return if bytes > budget
       if @key

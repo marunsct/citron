@@ -46,7 +46,17 @@ module Citron
       who = tokens.size >= LONG && key || rest.hash
       seen << who unless seen.include?(who)
       @seen.shift while @seen.size > SIGHTINGS
-      seen.size > 1
+      seen.size > 1 && place?(tokens.size)
+    end
+
+    # Whether a pin of size tokens that no client asked for would stay. Those
+    # that one asked for go last, but leave it a place, unless there is only one.
+    def place?(size) = @limit > 1 || size < LONG || @entries.none? { |pin| pin.origin == :asked && long?(pin) }
+
+    # A client asks for the pin that holds tokens. Whether there is one.
+    def ask(tokens, layout)
+      @entries.each { |pin| pin.origin = :asked if pin.layout == layout && pin.tokens == tokens }
+      holds?(tokens, layout)
     end
 
     # Keep pin. Returns those that made way for it.
@@ -54,12 +64,12 @@ module Citron
       @entries << pin
       @seen.delete([pin.tokens.size, pin.tokens.hash, pin.layout])
       long, short = @entries.partition { |entry| long?(entry) }
-      gone = [[long, @limit], [short, @limit*SHORT_PLACES]].flat_map { |group, most| leaving(group).first([group.size-most, 0].max) }
+      gone = [[long, @limit], [short, @limit*SHORT_PLACES]].flat_map { |group, most| leaving(group, most).first([group.size-most, 0].max) }
       gone.each { |entry| remove(entry) }
     end
 
     # Drop the one that is worth least, for its memory.
-    def shift = remove(leaving(@entries).first)
+    def shift = remove(leaving(@entries, @entries.size).first)
 
     private
 
@@ -70,10 +80,15 @@ module Citron
       pin
     end
 
-    # pins in the order in which they make way: first those inside a longer
-    # one, since who starts with all of the longer one needs none of them,
-    # then the others.
-    def leaving(pins) = pins.partition { |pin| pins.any? { |longer| on_the_way?(pin, longer) } }.flatten(1)
+    # pins in the order in which they make way when most may stay: first those
+    # inside a longer one, since who starts with all of the longer one needs
+    # none of them, then the server's others, then those that clients asked
+    # for. One place is never a client's to keep, unless it is the only one.
+    def leaving(pins, most)
+      kept = pins.select { |pin| pin.origin == :asked }.last([most-1, 1].max)
+      own = pins.reject { |pin| kept.any? { |other| other.equal?(pin) } }
+      own.partition { |pin| pins.any? { |longer| on_the_way?(pin, longer) } }.flatten(1) + kept
+    end
 
     # Whether pin holds an earlier part of longer and was made there only
     # because two conversations passed that place. Where two parted, others will.

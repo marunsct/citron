@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'timeout'
 require_relative '../lib/citron/slot_scheduler'
 
 class SlotsTest < Minitest::Test
@@ -190,6 +191,20 @@ class SlotsTest < Minitest::Test
     assert order.first(first_c).count { |n,_| n == 'a' } == 3 || order.first(first_c).count { |n,_| n == 'b' } == 3
     assert_operator order.index(['b',0]), :<, order.index(['a',2])
   ensure
+    scheduler&.close
+  end
+
+  # Every slot is taken by a request that never ends by itself.
+  def test_maintenance_runs_between_turns_without_a_slot
+    scheduler = Citron::SlotScheduler.new(2)
+    stop = false
+    requests = Array.new(2) { Thread.new { scheduler.run(:same, ->(pause, _) { (sleep 0.001; pause.call) until stop; :done }) } }
+    sleep 0.005 until scheduler.processing == 2 || scheduler.processing == 1
+    assert_equal :kept, Timeout.timeout(5) { scheduler.run(:same, ->(_, _) { :kept }, slotless: true) }
+    stop = true
+    assert_equal %i[done done], requests.map(&:value)
+  ensure
+    stop = true
     scheduler&.close
   end
 

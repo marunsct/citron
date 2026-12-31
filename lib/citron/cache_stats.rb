@@ -37,10 +37,13 @@ module Citron
     # pin:      a pin dropped for room or beyond the pin limit
     EVICTIONS = %w[count bytes replaced shadow pin].freeze
 
-    Outcome = Struct.new(:path, :reason, :diverged_at, :restored_at, :recomputed, :discarded) do
+    # pinned: where the request asked for a pin, the tokens it holds (0:
+    # there is none).
+    Outcome = Struct.new(:path, :reason, :diverged_at, :restored_at, :recomputed, :discarded, :pinned) do
       def to_h
         h = {cache_path: path, cache_reason: reason}
         h.merge!(cache_diverged_at: diverged_at, cache_restored_at: restored_at) if diverged_at
+        h[:cache_pinned_tokens] = pinned if pinned
         h
       end
 
@@ -156,7 +159,7 @@ module Citron
          prompt_tokens: {cached: c[:cached_tokens], computed: c[:computed_tokens]},
          recomputed_tokens: c[:recomputed_tokens],
          paths: @paths.dup, reasons: @reasons.dup,
-         parks: c[:parks], restores: c[:restores], branches: c[:branches], disk_restores: c[:disk_restores], pin_restores: c[:pin_restores], moves: c[:moves],
+         parks: c[:parks], releases: c[:releases], restores: c[:restores], branches: c[:branches], disk_restores: c[:disk_restores], pin_restores: c[:pin_restores], moves: c[:moves],
          evictions: @evictions.dup,
          divergences: c[:divergences], divergence_discarded_tokens: c[:discarded_tokens],
          key_busy: c[:key_busy], shared_restores: c[:shared_restores], opening_pins: c[:opening_pins],
@@ -187,6 +190,7 @@ module Citron
       metric.('prompt_cache_reason_total', 'counter', 'Requests by why the prompt was or was not served whole.',
               h[:reasons].map { |reason, n| [{reason: reason}, n] })
       metric.('prompt_cache_parks_total', 'counter', 'Conversations parked in the store.', [[{}, h[:parks]]])
+      metric.('prompt_cache_releases_total', 'counter', 'Keys whose conversations a client said were finished.', [[{}, h[:releases]]])
       metric.('prompt_cache_restores_total', 'counter', 'Parked conversations restored to a GPU.', [[{}, h[:restores]]])
       metric.('prompt_cache_disk_restores_total', 'counter', 'Conversations loaded from the disk tier.', [[{}, h[:disk_restores]]])
       metric.('prompt_cache_branches_total', 'counter',

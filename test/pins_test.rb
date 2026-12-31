@@ -221,6 +221,129 @@ class PinsTest < Minitest::Test
     end
   end
 
+  # What a client asks for with citron.cache_pin.
+  def ask(cache, ids, n = ids.size, **options) = warm(cache, ids+[1], nil, pin: n, **options).pinned
+
+  def test_a_client_pins_an_opening_before_a_fan_out
+    [[nil, 9000], [2048, 8192]].each do |grid, position|
+      fake_cache(pins: 2, stable: grid) do |cache, gpu|
+        opening = text(9000)
+        assert_equal position, ask(cache, opening)
+        # Nothing past the pin was read, and no conversation is left of it.
+        assert_equal position, gpu.prefilled
+        assert_equal [0]*4, cache.slots.times.map { |s| cache.send(:slot_tokens, s).size }
+        assert_empty parked(cache)
+        4.times { |i| assert_equal ['pin', position, nil], [warm(cache, opening+text(50), "a#{i}").path, cache.cached_tokens, cache.outcome.pinned] }
+        # Again, from the cache.
+        before = gpu.prefilled
+        assert_equal position, ask(cache, opening)
+        assert_equal ['pin', 'no_key', before], [cache.outcome.path, cache.outcome.reason, gpu.prefilled]
+        assert_equal position, cache.outcome.to_h[:cache_pinned_tokens]
+      end
+    end
+  end
+
+  def test_a_pin_from_a_conversation_in_a_slot_reads_nothing
+    fake_cache(pins: 2, stable: 2048) do |cache, gpu|
+      mine = text(9000)
+      warm(cache, mine, 'mine')
+      assert_equal 8192, ask(cache, mine.first(8500))
+      assert_equal 8999, gpu.prefilled
+      assert_equal ['live', 8192], [warm(cache, mine+text(9), 'mine').path, cache.cached_tokens]
+    end
+  end
+
+  # What a conversation without a key holds stays with it.
+  def test_a_pin_takes_nothing_from_a_conversation
+    fake_cache(slots: 1, pins: 2) do |cache, _|
+      mine = text(9000)
+      warm(cache, mine)
+      assert_equal 5000, ask(cache, mine, 5000)
+      assert_equal 8999, warm(cache, mine+text(9)).then { cache.cached_tokens }
+    end
+  end
+
+  def test_what_cannot_be_pinned_is_read_as_usual
+    fake_cache(pins: 0) do |cache, gpu|
+      opening = text(9000)
+      assert_equal [0, 9000], [ask(cache, opening), gpu.prefilled]
+    end
+    fake_cache(pins: 2, kv: 1024, ram_mib: 20) do |cache, _|
+      picture = text(3000).tap { |ids| ids[5] = -3 }
+      assert_equal [0, 0], [ask(cache, text(1000)), ask(cache, picture)]
+      # More than a quarter of the cache.
+      assert_equal 0, ask(cache, text(9000))
+      assert_empty pin_sizes(cache)
+      assert_equal 4000, ask(cache, text(4000))
+    end
+  end
+
+  def test_an_opening_is_pinned_for_looped_conversations
+    fake_cache(pins: 2, looped: 'adapter', loop_context: 60_000) do |cache, _|
+      opening = text(9000)
+      assert_equal 9000, ask(cache, opening, loops: 3)
+      assert_equal ['none', 'pin'], [1, 3].map { |loops| warm(cache, opening+text(20), "l#{loops}", loops: loops).path }
+    end
+  end
+
+  def test_a_cancelled_request_for_a_pin_leaves_none
+    fake_cache(slots: 2, pins: 2) do |cache, _|
+      opening = text(20_000)
+      assert_raises(Citron::PromptCache::Cancelled) { ask(cache, opening, pause: ->(*) { raise Citron::PromptCache::Cancelled }) }
+      assert_equal [0, []], [cache.busy_slots, pin_sizes(cache)]
+      assert_equal 20_000, ask(cache, opening)
+    end
+  end
+
+  # An opening that two conversations pass: the first token of its pin.
+  def guess(cache)
+    opening = text(9000)
+    2.times { |i| warm(cache, opening+text(50), "g#{i}#{opening.first}") }
+    opening.first
+  end
+
+  def firsts(cache) = pins(cache).entries.map { |entry| entry.tokens.first }
+
+  # A client knows what it will ask for; the server only guesses. But one place
+  # is always left for a guess.
+  def test_pins_asked_for_go_after_the_others
+    fake_cache(pins: 3, share: false) do |cache, _|
+      asked = Array.new(3) { text(9000) }
+      ask(cache, asked[0])
+      guesses = Array.new(3) { guess(cache) }
+      assert_equal [asked[0].first, *guesses.last(2)], firsts(cache)
+      ask(cache, asked[1])
+      assert_equal [asked[0].first, guesses[2], asked[1].first], firsts(cache)
+      last = guess(cache)
+      assert_equal [asked[0].first, asked[1].first, last], firsts(cache)
+      # Among themselves the one unused for longest goes.
+      warm(cache, asked[0]+text(50), 'user')
+      ask(cache, asked[2])
+      assert_equal [last, asked[0].first, asked[2].first], firsts(cache)
+    end
+  end
+
+  # With a single place the client keeps it, and nothing is copied for a guess.
+  def test_the_only_place_is_the_client_s
+    fake_cache(pins: 1, share: false) do |cache, gpu|
+      opening = text(9000)
+      ask(cache, opening)
+      gpu.stub(:transfer_kv, ->(_, _, stored = nil) { flunk 'copied a pin that cannot stay' unless stored }) { cache.stub(:park, nil) { guess(cache) } }
+      assert_equal [opening.first], firsts(cache)
+    end
+  end
+
+  # One that was there already is the client's from then on.
+  def test_a_pin_that_a_client_asks_for_later_is_its_own
+    fake_cache(pins: 2, share: false) do |cache, _|
+      opening = text(8192)
+      2.times { |i| warm(cache, opening+text(50), "g#{i}") }
+      assert_equal [nil], pins(cache).entries.map(&:origin)
+      assert_equal 8192, ask(cache, opening)
+      assert_equal [:asked], pins(cache).entries.map(&:origin)
+    end
+  end
+
   def test_the_command_line_and_the_server_pass_the_number_on
     run = ->(*args) { IO.popen([RbConfig.ruby, File.expand_path('../bin/citron', __dir__), '--listen', *args], err: [:child, :out], &:read).lines.first }
     assert_match(/pin-prefixes must be nonnegative/, run.('--pin-prefixes', '-1'))

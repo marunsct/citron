@@ -16,9 +16,12 @@ module Citron
   # decode step for all of them). When such a request comes up, the step
   # runs once and every request waiting on it resumes in turn. They keep
   # the GPU for quantum steps in a row; then the other requests get a turn.
+  #
+  # Short maintenance work takes no slot and runs at the next turn, however
+  # many requests run.
   class SlotScheduler
     Cancelled = PromptCache::Cancelled
-    Job = Struct.new(:work, :configuration, :events, :fiber, :cancelled, :prepare, :step)
+    Job = Struct.new(:work, :configuration, :events, :fiber, :cancelled, :prepare, :step, :slotless)
 
     def initialize(slots, quantum: 32)
       raise ArgumentError, 'slots must be a positive integer' unless slots.is_a?(Integer) && slots.positive?
@@ -40,7 +43,7 @@ module Citron
     attr_reader :slots
 
     # The number of requests that hold a slot.
-    def processing = @mutex.synchronize { @active.size }
+    def processing = @mutex.synchronize { holding }
     def queued = @mutex.synchronize { @waiting.size }
 
     # Run work.call(pause, out) on the GPU thread. pause.call gives up the
@@ -52,8 +55,9 @@ module Citron
     #
     # prepare, when given, runs on the GPU thread before the request's fiber
     # starts: recording graphs needs a deeper stack than a fiber has.
-    def run(configuration, work, prepare: nil, &deliver)
-      job = Job.new(work, configuration, Queue.new, nil, false, prepare)
+    # slotless: maintenance that needs no slot, and never pauses.
+    def run(configuration, work, prepare: nil, slotless: false, &deliver)
+      job = Job.new(work, configuration, Queue.new, nil, false, prepare, nil, slotless)
       @mutex.synchronize do
         raise IOError, 'scheduler closed' if @closed
         @waiting << job
@@ -196,11 +200,16 @@ module Citron
       end
       # @active omits the request currently on the GPU, which is never the
       # case here: admit runs only between turns.
-      while (job = @waiting.first) && @active.size < slots
+      maintenance, @waiting = @waiting.partition(&:slotless)
+      @active.unshift(*maintenance)
+      while (job = @waiting.first) && holding < slots
         break unless @active.all? { |other| other.configuration == job.configuration }
         @active << @waiting.shift
       end
     end
+
+    # Requests in @active that hold a slot.
+    def holding = @active.count { |job| !job.slotless }
 
     def start(job)
       Fiber.new do

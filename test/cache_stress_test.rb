@@ -4,6 +4,7 @@ require_relative 'support/fake_gpu'
 # Many conversations at once over a small cache, in a random order that
 # STRESS_SEED fixes and STRESS_ROUNDS lengthens: some go on, some are
 # rewritten, share an opening or are cancelled, plain ones and looped ones.
+# Clients pin some openings and release some keys.
 # The stand-in GPU raises where rows or states go to the wrong conversation.
 class CacheStressTest < Minitest::Test
   include FakeGpu
@@ -38,9 +39,11 @@ class CacheStressTest < Minitest::Test
       raise Citron::PromptCache::Cancelled if request.cancel && (request.cancel -= 1) <= 0
     end
     limit = random.rand(4).zero? ? 0 : 3
+    pin = random.rand(1..ids.size) if limit.zero? && random.rand(2).zero?
+    cache.release([Citron::PromptCache.loop_key("k#{random.rand(12)}", loops)]) if random.rand(6).zero?
     request.fiber = Fiber.new do
       cache.generate(ids, limit, sampling: Citron::Sampling.new(temperature: 0), seed: 1, reuse: random.rand(20).positive?, key: key,
-                     pause: pause, loops: loops) { |id| request.out << id }
+                     pause: pause, loops: loops, pin: pin) { |id| request.out << id }
       assert_equal answer(ids, limit, loops), request.out
       @finished += 1
     rescue Citron::PromptCache::Cancelled
