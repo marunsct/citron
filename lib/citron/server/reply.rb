@@ -16,6 +16,10 @@ module Citron
       attr_reader :calls, :guided, :kind, :finish
       # The reasoning token at which it was found to repeat itself.
       attr_accessor :thinking_loop_at
+      # The stop string that ended it, if one did.
+      attr_accessor :stopped_by
+      # Every token generated, where somebody set this to a list for them.
+      attr_accessor :tokens
 
       def initialize = @calls = Hash.new(0)
 

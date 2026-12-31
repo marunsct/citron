@@ -71,8 +71,8 @@ Every record has `t` (when it was written, seconds since 1970) and `type` (`requ
 
 | Field | Meaning |
 | --- | --- |
-| `id`, `client_id` | Its name in the reply and the logs, and the client's own `X-Request-Id` |
-| `label` | The client's word for it: the `X-Citron-Label` header, else `citron.label`, else `user` of the request body. Printable characters, 64 at most. It is stored in the request log and never a metric label |
+| `id`, `client_id` | Its name in the reply and the logs, which begins with `chatcmpl-`, `cmpl-`, `msg_` or `resp_`, by the API it came by, and the client's own `X-Request-Id` |
+| `label` | The client's word for it: the `X-Citron-Label` header, else `citron.label`, else `user` of the request body. Not `metadata.user_id` of `/v1/messages`. Printable characters, 64 at most. It is stored in the request log and never a metric label |
 | `arrived` | When it came, seconds since 1970 |
 | `status`, `refusal`, `http`, `requeued` | How it ended ([api.md](api.md#records-of-requests-that-did-not-end-well)) |
 | `finish_reason` | `stop`, `length` or `tool_calls` |
@@ -137,7 +137,8 @@ Names begin with `citron_`. Labels only take values that the server knows; a key
 | --- | --- | --- | --- |
 | `citron_requests_total` | counter | `status`, `finish_reason` (`none` if it had no whole reply) | Requests that ended, the refused ones included |
 | `citron_request_phase_seconds_total` | counter | `phase`: `parse`, `queue`, `lost`, `move`, `gpu_wait`, `setup`, `prefill_own`, `prefill_blocked`, `decode_own`, `decode_blocked`, `tail` | Request time. The phases add up to the durations; `queue` is without `lost` |
-| `citron_refusals_total` | counter | `reason` | Refused requests |
+| `citron_refusals_total` | counter | `reason` | Refused requests. With `unauthorized` and `host_not_allowed`, requests of any kind, which have no record |
+| `citron_foreign_host_requests_total` | counter | | Requests of any kind for a host name that is not the server's ([clients.md](clients.md#a-server-that-others-can-reach)) |
 | `citron_requests_requeued_total` | counter | `cause` | Requests that lost their GPU and ran again |
 | `citron_replies_total`, `citron_tool_calls_total`, `citron_thinking_loops_total` | counter | `kind`, `finish`; `result`; none | What replies held ([output.md](output.md)) |
 | `citron_guided_total`, `citron_guided_forced_total`, `citron_guided_fallback_total` | counter | `kind`, `result`; none; `reason` | Guided replies ([output.md](output.md)) |

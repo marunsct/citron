@@ -46,7 +46,9 @@ bin/citron --listen --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-0000
 
 Use that base URL in your client. Get the model ID from `GET /v1/models` and send messages to `POST /v1/chat/completions`. For browser access, open the [bundled chat UI](http://127.0.0.1:8080/). Without a built UI (`rake chat_ui`), the server warns and serves the API and the dashboard.
 
-To listen on another port, use `--listen 9000`. A port alone binds to loopback. Use `--listen HOST:PORT` to choose an address. The API accepts requests without authentication.
+To listen on another port, use `--listen 9000`. A port alone binds to loopback. Use `--listen HOST:PORT` to choose an address. The API accepts requests without authentication unless you start it with `--api-key-file FILE`; do that before others can reach it ([docs/clients.md](docs/clients.md#a-server-that-others-can-reach)).
+
+Claude Code and Codex can use the server too, through `POST /v1/messages` and `POST /v1/responses`: [docs/clients.md](docs/clients.md) has their settings.
 
 Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` or [docs/options.md](docs/options.md) for all options.
 

@@ -88,7 +88,7 @@ module Citron
         out << "# HELP citron_queued_requests Requests waiting for a slot.\n# TYPE citron_queued_requests gauge\n"
         out << "citron_queued_requests #{@scheduler.queued}\n"
         out << usage_metrics << about_metrics
-        out << service_metrics << refusal_metrics
+        out << service_metrics << refusal_metrics << auth_metrics
         if @loop_context
           queued = router.loops_queued
           looping = router.looping - queued

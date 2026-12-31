@@ -20,14 +20,20 @@ module Citron
       true
     end
 
+    # Completion routes: the prefix of their requests' names, and the method that
+    # serves them.
+    COMPLETIONS = {'/v1/messages' => ['msg', :messages], '/v1/responses' => ['resp', :responses]}.freeze
+
     # The listener: routes, request bodies and how failures are answered.
     module Http
       # ui: the directory of the chat UI, or nil to serve without one.
       def http(host, port, ui)
-        server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
+        server = Listener.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
           DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
             'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
-        %w[/v1 /props /slots /health /tools /metrics /stats /dashboard /admin].each do |prefix|
+        @host_names = own_names(host)
+        server.admit = ->(req, res) { admit(req, res) }
+        %w[/v1 /props /slots /health /tools /metrics /stats /dashboard /admin /tokenize /detokenize /apply-template /api/hello].each do |prefix|
           server.mount_proc(prefix) { |req,res| handle(req,res) }
         end
         server.mount_proc('/') { |req,res| handle(req,res) } unless ui
@@ -35,6 +41,10 @@ module Citron
       end
 
       def handle(req, res)
+        dispatch(req, res).tap { in_its_own_words(req, res) }
+      end
+
+      def dispatch(req, res)
         res['Content-Type'] = 'application/json'
         route = req.path
         method = req.request_method
@@ -63,23 +73,33 @@ module Citron
                    return export_requests(req, res)
                  when '/stats/misses/text' then return miss_texts(req, res)
                  when '/slots' then slots
-                 when %r{\A/admin/} then return admin(req, res)
+                 when Admin.method(:path?) then return admin(req, res)
                  when '/v1/cache/release' then return release_cache(req, res)
-                 when '/v1/models' then {object: 'list', data: [model]}
-                 when "/v1/models/#{@name}" then model
+                 when '/v1/models' then {object: 'list', data: [@name, *@model_alias].map { |id| model.merge(id: id) }}
+                 when '/api/hello' then {}
+                 when '/tokenize' then return tokenize(req, res)
+                 when '/detokenize' then return detokenize(req, res)
+                 when '/apply-template' then return apply_template(req, res)
+                 when '/v1/messages/count_tokens' then return count_message_tokens(req, res)
+                 when '/v1/messages', '/v1/responses'
+                   return error(res, 405, 'Use POST') unless method == 'POST'
+                   prefix, serve = COMPLETIONS.fetch(route)
+                   call = open_call(req, prefix)
+                   # Anthropic's clients look for it under the second name.
+                   res['X-Request-Id'] = res['Request-Id'] = call.id
+                   data = completion_body(req, res, call) or return
+                   return send(serve, req, res, data, call)
                  when '/v1/chat/completions', '/v1/completions'
                    return error(res, 405, 'Use POST') unless method == 'POST'
-                   call = open_call(req, route == '/v1/chat/completions')
+                   call = open_call(req, route == '/v1/chat/completions' ? 'chatcmpl' : 'cmpl')
                    res['X-Request-Id'] = call.id
-                   unless req['content-type'].to_s.split(';').first.to_s.strip.downcase == 'application/json'
-                     return decline(res, call, 415, 'Expected application/json', 'invalid_request')
-                   end
-                   data = JSON.parse(request_body(req))
-                   raise RequestError, 'expected a JSON object' unless data.is_a?(Hash)
-                   return decline(res, call, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
+                   data = completion_body(req, res, call) or return
                    return completion(req, res, data, route == '/v1/chat/completions', call)
                  when '/v1/chat/completions/control' then return control(req, res)
-                 else return error(res, 404, 'Unknown endpoint')
+                 else
+                   name = route.delete_prefix('/v1/models/')
+                   return error(res, 404, 'Unknown endpoint') unless route.start_with?('/v1/models/') && served?(name)
+                   model.merge(id: name)
                  end
         return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
         res.body = JSON.generate(result)
@@ -121,6 +141,34 @@ module Citron
       private
 
       def unavailable_message(e) = e.is_a?(Router::NoRoom) ? e.message : 'No GPU is in service'
+
+      # The fields of a completion request, or nil once it was turned away.
+      def completion_body(req, res, call)
+        unless req['content-type'].to_s.split(';').first.to_s.strip.downcase == 'application/json'
+          decline(res, call, 415, 'Expected application/json', 'invalid_request')
+          return
+        end
+        data = JSON.parse(request_body(req))
+        raise RequestError, 'expected a JSON object' unless data.is_a?(Hash)
+        # Of the client's own fields: the mappers keep only what a reply depends on.
+        call.label = label_of(data, req)
+        return data if data['model'].nil? || served?(data['model'])
+        decline(res, call, 404, 'Unknown model', 'model_not_found')
+        nil
+      end
+
+      # Whether requests may ask for that model. All get the same one.
+      def served?(model) = model == @name || !!@model_alias&.include?(model)
+
+      # An error as clients of the route expect it.
+      def in_its_own_words(req, res)
+        return unless res.status.to_i >= 400 && res.body.is_a?(String) && !res.body.empty?
+        body = case req.path
+               when '/v1/messages', '/v1/messages/count_tokens' then Messages.envelope(res.status, JSON.parse(res.body)['error'])
+               when '/v1/responses' then {error: Responses.envelope(JSON.parse(res.body)['error'])}
+               end
+        res.body = JSON.generate(body) if body
+      end
 
       # The request body as UTF-8, invalid bytes replaced.
       def request_body(req)

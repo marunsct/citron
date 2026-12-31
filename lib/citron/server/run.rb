@@ -6,6 +6,9 @@ module Citron
     # Token pieces can split a UTF-8 character or a requested stop sequence.
     # Hold the unfinished suffix until the next token or end of generation.
     class Output
+      # The stop string that ended the text, once one has.
+      attr_reader :stopped_by
+
       def initialize(stops, &emit)
         @stops, @emit = stops, emit
         @decoder = Encoding::Converter.new('UTF-8', 'UTF-16LE', invalid: :replace, undef: :replace)
@@ -15,6 +18,7 @@ module Citron
       def write(bytes)
         @pending << @decoder.convert(bytes).encode('UTF-8')
         if (at = @stops.filter_map { |s| @pending.index(s) }.min)
+          @stopped_by = @stops.find { |s| @pending.index(s) == at }
           @emit.call(@pending[0,at]) if at.positive?
           return false
         end
@@ -95,6 +99,7 @@ module Citron
           cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
                           pause: pause, quantum: loops > 1 ? @loop_quantum || @quantum : @quantum, header: header, **(loops > 1 ? {loops: loops} : {}), **cache_options) do |id|
             timings.record_token
+            reply.tokens&.push(id)
             if thinking && !closed
               reasoning_tokens += 1
               if recent
@@ -215,6 +220,7 @@ module Citron
             'stop'
           end
         end
+        reply.stopped_by = output.stopped_by
         reply.finished(reason, called: calls.positive?, content: written, thinking: thinking) unless limit.zero?
         # A prompt read ahead has no reply to check.
         if guided && !limit.zero?

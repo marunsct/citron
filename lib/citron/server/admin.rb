@@ -1,4 +1,3 @@
-require 'digest'
 require 'json'
 require 'uri'
 require_relative '../compute'
@@ -19,6 +18,9 @@ module Citron
     # and its memory is free. Both answer at once with the state the GPU is in;
     # what follows happens on a thread of its own (docs/operations.md).
     module Admin
+      # Whether requests for a path end in #admin.
+      def self.path?(path) = path.start_with?('/admin/')
+
       private
 
       def admin(req, res)
@@ -45,16 +47,18 @@ module Citron
       end
 
       # Whether the request may use /admin; answers it if not. With
-      # --admin-token its bearer may, from anywhere, and nobody else.
+      # --admin-token its bearer may, from anywhere, and nobody else. Without
+      # one, this machine may, and --api-key was asked for before (Auth#admit).
       def admin?(req, res)
         unless @admin_token
           return true if local?(req)
+          count_refusal('unauthorized')
           error(res, 403, 'Only for this machine; start the server with --admin-token to allow others', 'unauthorized')
           return false
         end
         given = req['authorization'].to_s[/\ABearer +(\S+) *\z/i, 1]
-        # Hashed, the comparison takes as long whatever was guessed right.
-        return true if given && Digest::SHA256.digest(given) == Digest::SHA256.digest(@admin_token)
+        return true if given && same_key?(given, @admin_token)
+        count_refusal('unauthorized')
         res['WWW-Authenticate'] = 'Bearer'
         error(res, 401, 'Expected the admin token: Authorization: Bearer TOKEN', 'unauthorized')
         false

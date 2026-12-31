@@ -64,14 +64,26 @@ module Citron
 
       # chat: whether data is a /v1/chat/completions request; otherwise it is
       # a /v1/completions one. call: what Http#handle knows of it.
-      def completion(req, res, data, chat, call = open_call(req, chat))
+      def completion(req, res, data, chat, call = open_call(req, chat ? 'chatcmpl' : 'cmpl'))
+        serve(req, res, data, call, (chat ? Encoders::ChatCompletions : Encoders::Completions).new(@name), chat: chat)
+      end
+
+      # Run a request in the form of /v1/chat/completions (or, without chat,
+      # /v1/completions) and answer it with encoder. names: what the API that
+      # the client used calls some of its fields, for the errors.
+      def serve(req, res, data, call, encoder, names = {}, chat: true)
         call.key = data['prompt_cache_key'] if data['prompt_cache_key'].is_a?(String)
-        call.label = label_of(data, req)
         job = parse(data, chat, req)
         job.id, job.call = call.id, call
         call.parse_ms = ((monotonic - call.at) * 1000).round
         call.prompt_tokens, call.key, call.stream = job.ids.size, job.key, job.stream
-        launch(job, (chat ? Encoders::ChatCompletions : Encoders::Completions).new(@name), req, res)
+        # The reply may come back in the next request's history.
+        job.options[:keep_tokens] = true if encoder.remembers?
+        launch(job, encoder, req, res)
+      rescue RequestError => e
+        ours, theirs = names.find { |name, _| e.param.to_s.start_with?(name) }
+        raise unless ours
+        raise RequestError.new(e.message.gsub(ours, theirs), code: e.code, param: e.param.sub(ours, theirs), status: e.status, **e.details)
       end
 
       # Check a request and work out what to generate. headers: anything that
@@ -97,7 +109,7 @@ module Citron
         text = chat ? conversation.prompt(sampling) : data['prompt']
         raise RequestError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
-        ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
+        ids = chat ? Chat.tokens(@vocab, @specials, text, conversation.kept) : Vocab.tokens(@vocab, text)
         tokenize_ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
         ids = with_images(ids, conversation.images) if chat
         extensions = extensions(data)
@@ -155,7 +167,9 @@ module Citron
         end
         timings.enqueued(ticket.enqueued_at)
         socket = req.instance_variable_get(:@socket) if req.instance_variable_defined?(:@socket)
-        gone = -> { Server.disconnected?(socket) }
+        # Polled on this thread while the request waits for anything.
+        silence = @sse_keepalive || encoder.class::KEEPALIVE
+        gone = -> { Server.disconnected?(socket) || (job.stream && !encoder.keep_alive(silence)) }
         run = ->(on_position = nil) { generate(job, encoder, timings, ticket, place, gone, on_position) }
         begin
           job.stream ? stream_response(res, job, encoder, timings, ticket, run) : complete_response(res, job, encoder, run)
@@ -300,6 +314,7 @@ module Citron
       def generate_on(replica, job, timings, ticket, entry, pause, out)
         options = job.options
         reply = timings.reply = Reply.new
+        reply.tokens = [] if options[:keep_tokens]
         options[:guided]&.report&.reset
         reason, usage = run_completion(timings, job.ids, job.limit, options[:seed], job.sampling, options[:stops], job.conversation,
                                        options[:thinking], options[:reuse], job.key, pause, cache: replica.cache, header: job.header,
@@ -319,7 +334,7 @@ module Citron
         entry[:logged] = log_request(entry, reason, usage, stats, ended, account)
         warn request_line(job.id, replicas.size > 1 ? replica.label : nil, ticket.wait_ms, stats, timings, job.key, options[:effort],
                           usage, job.ids, ended)
-        [reason, usage, stats]
+        [reason, usage, stats, reply]
       end
 
       # Which message each token of the prompt belongs to, to explain a cache

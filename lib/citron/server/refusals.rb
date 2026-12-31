@@ -25,10 +25,11 @@ module Citron
 
       private
 
-      def open_call(req, chat)
+      # prefix: what its name starts with, as in the API it came by.
+      def open_call(req, prefix)
         theirs = req['x-request-id']
         theirs = nil unless theirs.is_a?(String) && theirs.match?(/\A[\x20-\x7e]{1,128}\z/)
-        Call.new(id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", client_id: theirs, at: monotonic)
+        Call.new(id: "#{prefix}#{%w[msg resp].include?(prefix) ? '_' : '-'}#{SecureRandom.hex(12)}", client_id: theirs, at: monotonic)
       end
 
       # Count a request that is answered with an error instead of running, and
@@ -82,7 +83,7 @@ module Citron
 
       def refusal_metrics
         refusals, requeues = tally_lock.synchronize { tallies.values_at(:refusals, :requeues).map(&:dup) }
-        out = +"# HELP citron_refusals_total Completion requests answered with an error instead of running, by reason.\n# TYPE citron_refusals_total counter\n"
+        out = +"# HELP citron_refusals_total Completion requests answered with an error instead of running, by reason (unauthorized and host_not_allowed: requests of any kind).\n# TYPE citron_refusals_total counter\n"
         refusals.each { |reason, n| out << %(citron_refusals_total{reason="#{reason}"} #{n}\n) }
         out << "# HELP citron_requests_requeued_total Requests that lost their GPU before any output and ran again, by cause.\n"
         out << "# TYPE citron_requests_requeued_total counter\n"

@@ -23,6 +23,8 @@ module Citron
     # check: a callable that returns what is wrong with a value, or nil.
     # parse: turns the text into the value, or raises InvalidArgument.
     # help: one short sentence. more: the rest of it, for docs/options.md.
+    # list: takes a list in a config file. :names: and may be given again, to
+    #   add to it.
     # path: a file or directory (~ works in a config file; clients of /props
     #   see only its name). secret: never shown. command: makes sense on the
     #   command line only.
@@ -123,6 +125,12 @@ module Citron
       invalid 'GPU indexes must be distinct' unless indexes.uniq.size == indexes.size
       invalid 'expected GPU indexes such as 1 or 1,2, or all' if indexes.empty?
       indexes.size == 1 ? indexes.first : indexes
+    end
+
+    def self.parse_names(text)
+      names = text.split(',', -1).map(&:strip)
+      invalid 'expected names with commas between them' if names.empty? || names.any?(&:empty?)
+      names
     end
 
     def self.parse_sessions(text)
@@ -365,6 +373,25 @@ module Citron
              more: 'Without it, citron answers one prompt from stdin. A port alone binds to loopback.'
       option 'model-id', String, arg: 'NAME', to: :server, shown: 'from the GGUF',
              help: 'Model ID that the API reports'
+      option 'model-alias', String, arg: 'NAME[,NAME...]', to: :server, list: :names, parse: method(:parse_names), shown: 'none',
+             help: 'Other model IDs that requests may use',
+             more: 'For clients that ask for a model by a name of their own. All get the same model, and any other name is refused. May be given again to add more, such as --model-alias claude-haiku-5-5.'
+      option 'api-key', String, arg: 'KEY', to: :server, secret: true, shown: 'off', check: ->(v) { 'needs a key' if v.strip.empty? },
+             help: 'Ask every request for this key',
+             more: 'As a bearer token, as x-api-key, or in a browser as the password (the user name does not matter). GET /health needs none. Other users of this machine can read a command line: prefer --api-key-file, or the config file.'
+      option 'api-key-file', String, arg: 'FILE', path: true, to: :server, shown: 'off',
+             check: ->(v) { 'file not found' unless File.file?(v) },
+             help: 'The same, with the key in a file',
+             more: 'The whole file is the key, without the blanks around it.'
+      option 'check-host', :switch, to: :server, default: false,
+             help: 'Refuse requests for a host name that is not ours',
+             more: 'This stops a web page that makes its own name resolve to this machine. Ours are localhost, 127.0.0.1, [::1], the address that a request came to, the --listen host and those of --allow-host. Without it such requests are served, logged once per name and counted in citron_foreign_host_requests_total.'
+      option 'allow-host', String, arg: 'NAME[,NAME...]', to: :server, list: :names, parse: method(:parse_names), shown: 'none',
+             help: 'Host names that are ours too',
+             more: 'Such as the name that a reverse proxy passes on: --allow-host citron.home.arpa. May be given again to add more.'
+      option 'sse-keepalive', Float, arg: 'SECONDS', to: :server, check: NONNEGATIVE, shown: '15 for newer APIs',
+             help: 'Keep-alive on streams silent for so long',
+             more: '15 for /v1/messages and /v1/responses, 0 (never) for the others. It is there so that a client or a proxy does not give up on a request that waits or prefills.'
       option 'admin-token', String, arg: 'TOKEN', to: :server, secret: true, shown: 'this machine only', check: ->(v) { 'needs a token without spaces' unless v.match?(/\A\S+\z/) },
              help: 'Let whoever sends it use /admin',
              more: 'From anywhere, as Authorization: Bearer TOKEN; without this option /admin answers only on this machine. /admin takes GPUs out of service and back. Other users of the machine can read a command line, so prefer a config file. See docs/operations.md.'
@@ -466,7 +493,8 @@ module Citron
                                value = option.parse.call(value) if option.parse
                                problem = option.check&.call(value)
                                invalid "#{option.name} #{problem}" if problem
-                               value
+                               # A list of names grows with each time it is given.
+                               option.list == :names ? [*given[option.name], *value] : value
                              end
       end
     end

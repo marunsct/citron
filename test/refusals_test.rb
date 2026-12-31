@@ -112,7 +112,7 @@ class RefusalsTest < Minitest::Test
     ServerRig.open do |rig|
       now = 0.0
       rig.app.define_singleton_method(:monotonic) { now }
-      call = rig.app.send(:open_call, {}, true)
+      call = rig.app.send(:open_call, {}, 'chatcmpl')
       200.times { rig.app.send(:refuse, call, 503, 'queue_full') }
       assert_equal [60, 200], [records(rig).size, count(rig, 'queue_full')]
       now = 61.0
@@ -130,7 +130,7 @@ class RefusalsTest < Minitest::Test
       assert_equal stream.events.first['id'], stream['x-request-id']
       assert_match(/\Acmpl-/, stream['x-request-id'])
       assert_equal [[whole['x-request-id'], 'stage 3/7'], [stream['x-request-id'], nil]], records(rig).map { |r| r.values_at('id', 'client_id') }
-      call = rig.app.send(:open_call, {'x-request-id' => "a\nb"}, true)
+      call = rig.app.send(:open_call, {'x-request-id' => "a\nb"}, 'chatcmpl')
       assert_nil call.client_id
       assert_nil rig.get('/props')['x-request-id']
     end

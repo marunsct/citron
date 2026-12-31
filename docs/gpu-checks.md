@@ -136,3 +136,15 @@ Pass: read the profile; put the step times at 4 to 8 rows into `SimCosts::TABLE`
 ```sh
 diagnostics/bench-rows-long-context --rows 4,5,6,7,8 --context 85000 $MODEL -- --gpu $GPU
 ```
+
+## Claude Code and Codex finish a task
+
+Minutes: 15
+Pass: read it. Each client lists the files, reads one and answers, without an error. The metrics then show `citron_refusals_total` at 0 and cached prompt tokens; and in the last requests' records, `cache_reason` is `hit` from the second turn of each conversation on. It needs both clients installed ([clients.md](clients.md) has their settings; the second one reads `~/.codex/config.toml`).
+
+```sh
+bin/citron --listen 8095 --gpu $GPU --model $MODEL --draft $DRAFT --slots 2x170000 --model-id citron --model-alias claude-haiku-5-5 & server=$!; until curl -sf http://127.0.0.1:8095/health; do sleep 1; done
+ANTHROPIC_BASE_URL=http://127.0.0.1:8095 ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_MODEL=citron CLAUDE_CODE_MAX_CONTEXT_TOKENS=170000 CLAUDE_CODE_GATEWAY_HINT_HEADERS=1 claude -p 'List the files here, read the README and say in one sentence what this is.'
+codex exec -c model=citron -c model_provider=citron -c model_context_window=170000 -c 'model_providers.citron={name="citron", base_url="http://127.0.0.1:8095/v1", wire_api="responses"}' 'List the files here, read the README and say in one sentence what this is.'
+curl -s http://127.0.0.1:8095/metrics | grep -E 'citron_(refusals_total|tool_calls_total|prompt_cache_.*requests)'; curl -s 'http://127.0.0.1:8095/stats/requests?limit=20' | ruby -rjson -e 'JSON.parse($stdin.read).each { |r| puts r.values_at("id", "status", "prompt_tokens", "cached_tokens", "cache_reason", "cache_cause").join(" ") }'; kill $server
+```
