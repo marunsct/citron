@@ -467,6 +467,60 @@ class SharedStoreTest < Minitest::Test
     end
   end
 
+  def test_a_short_opening_two_keys_started_with_is_pinned_once_seen_twice
+    with_caches(slots: 1, pins: 2) do |(a, b), (_, tb), store|
+      opening = (1..4100).to_a
+      assert_equal 0, warm(a, opening + [1]*20_000, 'A')
+      warm(a, [7]*20, 'other') # Parks A ...
+      store.entries.clear # ... and loses it: nothing resident or parked opens the same way.
+      assert_empty store.pins
+      assert_equal 0, warm(a, opening + [2]*20_000, 'B')
+      # Seen with two continuations: the longest such opening is pinned.
+      assert_equal [4096], store.pins.map { |pin| pin.tokens.size }
+      assert_equal 4096, warm(b, opening + [3]*20_000, 'C')
+      assert_equal 'pin', b.outcome.path
+      assert_equal opening + [3]*19_999, tb.tokens
+    end
+  end
+
+  def test_short_pins_are_counted_apart_and_kept_three_times_as_many
+    store = Citron::SessionStore.new
+    pin = Struct.new(:tokens, :bytes)
+    long = Array.new(3) { |i| pin.new([i]*8192, 1) }
+    short = Array.new(5) { |i| pin.new([i]*2048, 1) }
+    store.pins.concat(long + short)
+    store.send(:drop_pins, 1)
+    # The most recently used (last) of each kind stay: 1 long, 3 short.
+    assert_equal [long.last, *short.last(3)], store.pins
+  ensure
+    store&.close
+  end
+
+  def test_openings_of_two_layouts_are_sighted_pinned_and_restored_apart
+    store = Citron::SessionStore.new
+    opening = (1..2048).to_a
+    pin = ->(layout) { Citron::PromptCache::Parked.new(nil, opening, [], [], nil, {}, 1, false, layout) }
+    refute store.sighted(opening, 1, 2, [:plain])
+    refute store.sighted(opening, 2, 2, [:looped])
+    assert store.sighted(opening, 3, 2, [:plain])
+    assert store.pin(pin.([:plain]), 2, nil)
+    # The other layout's sighting still counts, and it gets a pin of its own.
+    assert store.sighted(opening, 4, 2, [:looped])
+    assert store.pin(pin.([:looped]), 2, nil)
+    refute store.sighted(opening, 5, 2, [:plain])
+    refute store.sighted(opening, 5, 2, [:looped])
+    [[:plain], [:looped]].each { |layout| assert_equal layout, store.pin_for(opening + [9], 0, 2048, layout).layout }
+    # A pin from disk replaces the one of its own layout only.
+    saved = pin.([:looped])
+    store.disk = Struct.new(:pins) { def take_pins(_) = pins }.new([saved])
+    store.restore_pins([:looped], 2)
+    assert_equal [[:looped], [:plain]], store.pins.map(&:layout).sort
+    assert_same saved, store.pin_for(opening + [9], 0, 2048, [:looped])
+  ensure
+    store&.disk = nil
+    store&.close
+  end
+
   # Two requests take turns on one cache at their prefill pauses, as
   # SlotScheduler runs them: each pin holds its own prompt's rows.
   def test_pins_hold_their_own_rows_when_requests_interleave

@@ -318,6 +318,31 @@ class LoopRequestTest < Minitest::Test
     end
   end
 
+  # Openings shorter than SPACING are pinned on their second sighting, which
+  # only counts conversations with the same number of passes.
+  def test_short_openings_are_pinned_for_each_kind
+    new_cache(1, pins: 2) do |cache, _|
+      opening = Array.new(4100) { |i| i%50 }
+      pinned = -> { cache.store.pins.map { |pin| [pin.tokens.size, pin.layout.last.to_s.start_with?('loop')] } }
+      start = lambda do |key, tag, loops|
+        cached = warm(cache,opening+[tag]*9000,key,loops:loops)
+        # Leave nothing resident or parked that opens the same way.
+        warm(cache,[99]*20,'other')
+        cache.store.entries.clear
+        cached
+      end
+      assert_equal 0, start.('p0',60,1)
+      assert_equal 0, start.('l0',61,3)
+      assert_empty pinned.call
+      assert_equal 0, start.('p1',62,1)
+      assert_equal [[4096, false]], pinned.call
+      assert_equal 0, start.('l1',63,3)
+      assert_equal [[4096, false], [4096, true]], pinned.call
+      assert_equal 4096, start.('p2',64,1)
+      assert_equal 4096, start.('l2',65,3)
+    end
+  end
+
   def test_a_second_looped_request_is_refused_without_harm
     new_cache(3) do |cache, _|
       first = Fiber.new do
