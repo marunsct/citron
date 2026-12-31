@@ -27,27 +27,27 @@ module Citron
     # conversation's cached prefix holds) and only refuse calls (see
     # #callable?); otherwise none leaves the tools out as before.
     def initialize(messages, tools, choice, keep_tools: false)
-      raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
-      raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
+      raise RequestError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
+      raise RequestError, 'tools must be an array' unless tools.is_a?(Array)
       if choice.is_a?(Hash)
         name = choice['function'].is_a?(Hash) ? choice['function']['name'] : choice['name']
-        raise ArgumentError, 'tool_choice must name a function' unless choice['type'] == 'function' && identifier?(name)
+        raise RequestError, 'tool_choice must name a function' unless choice['type'] == 'function' && identifier?(name)
         @forced_function = name
         choice = 'required'
       end
-      raise ArgumentError, 'tool_choice must be auto, none, required or a named function' unless %w[auto none required].include?(choice)
-      raise ArgumentError, "tool_choice #{choice} needs tools" if choice == 'required' && tools.empty?
+      raise RequestError, 'tool_choice must be auto, none, required or a named function' unless %w[auto none required].include?(choice)
+      raise RequestError, "tool_choice #{choice} needs tools" if choice == 'required' && tools.empty?
       @messages = messages
       @choice = choice
       @tools = choice == 'none' && !keep_tools ? [] : tools
       @schemas = @tools.to_h do |tool|
         f = tool['function'] if tool.is_a?(Hash) && tool['type'] == 'function'
-        raise ArgumentError, 'expected a function tool definition' unless f.is_a?(Hash) && identifier?(f['name'])
+        raise RequestError, 'expected a function tool definition' unless f.is_a?(Hash) && identifier?(f['name'])
         params = f.fetch('parameters', {})
-        raise ArgumentError, 'expected function parameters schema' unless params.is_a?(Hash) && params.fetch('properties',{}).is_a?(Hash)
+        raise RequestError, 'expected function parameters schema' unless params.is_a?(Hash) && params.fetch('properties',{}).is_a?(Hash)
         [f['name'],params.fetch('properties',{})]
       end
-      raise ArgumentError, "tool_choice names an unknown function #{@forced_function}" if @forced_function && !@schemas.key?(@forced_function)
+      raise RequestError, "tool_choice names an unknown function #{@forced_function}" if @forced_function && !@schemas.key?(@forced_function)
     end
 
     # Whether the reply may call a tool.
@@ -66,13 +66,13 @@ module Citron
         header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
       end
       @images = []
-      turns = @messages.map do |msg|
-        raise ArgumentError, 'invalid chat message' unless msg.is_a?(Hash) && %w[system developer user assistant tool].include?(msg['role'])
+      turns = @messages.each_with_index.map do |msg, index|
+        raise RequestError, 'invalid chat message' unless msg.is_a?(Hash) && %w[system developer user assistant tool].include?(msg['role'])
         role = msg['role'] == 'developer' ? 'system' : msg['role']
         content = msg['content']
         if content.is_a?(Array)
           content = content.map do |part|
-            raise ArgumentError, 'expected a text or image content part' unless part.is_a?(Hash) && %w[text image_url].include?(part['type'])
+            raise RequestError, 'expected a text or image content part' unless part.is_a?(Hash) && %w[text image_url].include?(part['type'])
             next plain(part['text']) if part['type'] == 'text'
             @images << image_bytes(part['image_url'])
             IMAGE
@@ -86,8 +86,8 @@ module Citron
         if role == 'assistant'
           content = "<think>#{plain(checked(msg['reasoning_content'] || '').strip)}</think>#{content}"
           calls = msg['tool_calls'] || []
-          raise ArgumentError, 'tool_calls must be an array' unless calls.is_a?(Array)
-          calls.each { |call| content << render_call(call) }
+          raise RequestError, 'tool_calls must be an array' unless calls.is_a?(Array)
+          calls.each_with_index { |call, i| content << render_call(call, "messages[#{index}].tool_calls[#{i}]") }
         elsif role == 'tool'
           content += "\n"
         end
@@ -108,7 +108,7 @@ module Citron
       spans = []
       position = 0
       while (open = marked.index(OPEN, position))
-        close = marked.index(CLOSE, open + 1) or raise ArgumentError, 'unterminated message text'
+        close = marked.index(CLOSE, open + 1) or raise RequestError, 'unterminated message text'
         text << marked.byteslice(position, open - position)
         spans << [text.bytesize, text.bytesize + close - open - 1]
         text << marked.byteslice(open + 1, close - open - 1)
@@ -206,13 +206,13 @@ module Citron
     def json(value)
       JSON.generate(value)
     rescue JSON::GeneratorError, JSON::NestingError
-      raise ArgumentError, 'the request holds invalid text or a number out of range'
+      raise RequestError, 'the request holds invalid text or a number out of range'
     end
 
     def identifier?(s) = s.is_a?(String) && !s.empty? && !s.match?(/[<>\r\n]/)
 
     def checked(text)
-      raise ArgumentError, 'expected text message content' unless text.is_a?(String)
+      raise RequestError, 'expected text message content' unless text.is_a?(String)
       text
     end
 
@@ -227,20 +227,25 @@ module Citron
     def image_bytes(image)
       url = image.is_a?(Hash) ? image['url'] : image
       match = %r{\Adata:image/[\w.+-]+;base64,(.*)\z}m.match(url.to_s)
-      raise ArgumentError, 'expected an image as a base64 data URL' unless match
+      raise RequestError, 'expected an image as a base64 data URL' unless match
       Base64.decode64(match[1])
     end
 
-    def render_call(call)
+    # where: the call's place in the request, for the error.
+    def render_call(call, where)
       f = call['function'] if call.is_a?(Hash) && call['type'] == 'function'
-      raise ArgumentError, 'invalid assistant tool call' unless f.is_a?(Hash) && identifier?(f['name'])
+      raise RequestError, 'invalid assistant tool call' unless f.is_a?(Hash) && identifier?(f['name'])
       args = f['arguments']
       args = {} if args.nil? || (args.is_a?(String) && args.strip.empty?)
-      args = JSON.parse(args) if args.is_a?(String)
-      raise ArgumentError, 'function arguments must be a JSON object' unless args.is_a?(Hash)
+      begin
+        args = JSON.parse(args) if args.is_a?(String)
+      rescue JSON::ParserError
+        raise RequestError.new("#{where}.function.arguments is not valid JSON", param: "#{where}.function.arguments")
+      end
+      raise RequestError, 'function arguments must be a JSON object' unless args.is_a?(Hash)
       result = "<tool_call>\n<function=#{plain(f['name'])}>\n"
       args.each do |key,value|
-        raise ArgumentError, 'invalid parameter name' unless identifier?(key)
+        raise RequestError, 'invalid parameter name' unless identifier?(key)
         result << "<parameter=#{plain(key)}>\n#{plain(checked(value.is_a?(String) ? value : json(value)))}\n</parameter>\n"
       end
       result + "</function>\n</tool_call>"

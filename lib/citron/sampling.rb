@@ -1,3 +1,5 @@
+require_relative 'errors'
+
 module Citron
   class Sampling
     EFFORTS = %w[off low high xhigh].freeze
@@ -15,7 +17,7 @@ module Citron
     attr_reader :forcing
 
     def self.for_prompt(text, raw_prompt: false, reasoning: nil, **options)
-      raise ArgumentError, '--raw-prompt and --reasoning cannot be combined' if raw_prompt && reasoning
+      raise RequestError, '--raw-prompt and --reasoning cannot be combined' if raw_prompt && reasoning
       reasoning ||= DEFAULT_EFFORT unless raw_prompt || text.start_with?('<|im_start|>')
       new(reasoning: reasoning, **options)
     end
@@ -27,9 +29,9 @@ module Citron
     # and the generation prompt closes the thinking block.
     def initialize(reasoning: nil, draft: nil, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                    min_p: 0.0, presence_penalty: nil, repetition_penalty: 1.0, header_effort: nil)
-      raise ArgumentError, 'unknown reasoning effort' if reasoning && !EFFORTS.include?(reasoning)
-      raise ArgumentError, 'unknown reasoning effort' if header_effort && !EFFORTS.include?(header_effort)
-      raise ArgumentError, 'header_effort needs a reasoning effort' if header_effort && !reasoning
+      raise RequestError, 'unknown reasoning effort' if reasoning && !EFFORTS.include?(reasoning)
+      raise RequestError, 'unknown reasoning effort' if header_effort && !EFFORTS.include?(header_effort)
+      raise RequestError, 'header_effort needs a reasoning effort' if header_effort && !reasoning
       @reasoning = reasoning
       @header_effort = header_effort || reasoning
       @temperature = Float(temperature || (reasoning == 'off' ? 0.7 : 1.0))
@@ -39,15 +41,15 @@ module Citron
       @min_p = min_p
       @presence_penalty = presence_penalty || (reasoning == 'off' ? 1.5 : 0.0)
       @repetition_penalty = repetition_penalty
-      raise ArgumentError, 'temperature must be finite and nonnegative' unless @temperature.finite? && @temperature >= 0
+      raise RequestError, 'temperature must be finite and nonnegative' unless @temperature.finite? && @temperature >= 0
       if @reasoning_temperature && !(@reasoning_temperature.finite? && @reasoning_temperature >= 0)
-        raise ArgumentError, 'reasoning_temperature must be finite and nonnegative'
+        raise RequestError, 'reasoning_temperature must be finite and nonnegative'
       end
-      raise ArgumentError, "top-k must be between 1 and #{MAX_TOP_K}" unless @top_k.between?(1,MAX_TOP_K)
-      raise ArgumentError, 'top-p must be greater than 0 and at most 1' unless @top_p.positive? && @top_p <= 1
-      raise ArgumentError, 'min-p must be between 0 and 1' unless @min_p.between?(0,1)
-      raise ArgumentError, 'presence penalty must be finite' unless @presence_penalty.finite?
-      raise ArgumentError, 'repetition penalty must be finite and positive' unless @repetition_penalty.finite? && @repetition_penalty.positive?
+      raise RequestError, "top-k must be between 1 and #{MAX_TOP_K}" unless @top_k.between?(1,MAX_TOP_K)
+      raise RequestError, 'top-p must be greater than 0 and at most 1' unless @top_p.positive? && @top_p <= 1
+      raise RequestError, 'min-p must be between 0 and 1' unless @min_p.between?(0,1)
+      raise RequestError, 'presence penalty must be finite' unless @presence_penalty.finite?
+      raise RequestError, 'repetition penalty must be finite and positive' unless @repetition_penalty.finite? && @repetition_penalty.positive?
     end
 
     # Steering for one request, as token ids (see #for_generation):
@@ -184,7 +186,7 @@ module Citron
         previous = /\A<\|im_start\|>system\nReasoning effort is set to (?:off|low|high|xhigh)\.(?=\n\n|<\|im_end\|>)/
         text = text.match?(previous) ? text.sub(previous, header) : header + "<|im_end|>\n" + text
         text = text.sub(/<\|im_start\|>assistant\n(?:<think>\s*(?:<\/think>\s*)?)?\z/, '')
-        raise ArgumentError, 'reasoning expects a complete chat turn or an empty assistant prefix' unless text.rstrip.end_with?('<|im_end|>')
+        raise RequestError, 'reasoning expects a complete chat turn or an empty assistant prefix' unless text.rstrip.end_with?('<|im_end|>')
         text = text.rstrip + "\n"
       else
         text = header + "<|im_end|>\n<|im_start|>user\n" + text + "<|im_end|>\n"

@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require 'tmpdir'
 require 'stringio'
 require_relative '../lib/citron/prompt_cache'

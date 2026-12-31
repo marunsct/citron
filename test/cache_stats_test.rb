@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require_relative '../lib/citron/prompt_cache'
 
 # Prompt cache counters and per-request miss reasons (CacheStats). They

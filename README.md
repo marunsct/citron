@@ -15,14 +15,17 @@ At commit `595609a`, Citron achieved the following throughput (tokens/s) with 65
 
 ## Build
 
-Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The chat UI also requires the Ruby `webrick` gem.
+Install Ruby 3.2 or newer and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The server also requires the Ruby `webrick` gem (`bundle install` installs it, Rake and Minitest). The `glslc` of Ubuntu 24.04 (shaderc 2023.8) is too old for 12 of the shaders; the LunarG Vulkan SDK has a newer one.
 
 From the checkout, build Citron with the following commands:
 
 ```sh
 git submodule update --init
+rake doctor
 rake
 ```
+
+`rake doctor` checks the tools and libraries first and says what is missing. `rake test` runs the tests, which need no GPU and no model, and `rake gpu_checks` lists [those that do](docs/gpu-checks.md). The server's first log line and `citron.build` in `GET /props` name the commit, `glslc` and Ruby it runs with.
 
 We recommend using the GSQ-RCO models from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF). Save them with the names below:
 
@@ -41,7 +44,7 @@ Start the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1`. Pass the fir
 bin/citron --listen --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 ```
 
-Use that base URL in your client. Get the model ID from `GET /v1/models` and send messages to `POST /v1/chat/completions`. For browser access, open the [bundled chat UI](http://127.0.0.1:8080/).
+Use that base URL in your client. Get the model ID from `GET /v1/models` and send messages to `POST /v1/chat/completions`. For browser access, open the [bundled chat UI](http://127.0.0.1:8080/). Without a built UI (`rake chat_ui`), the server warns and serves the API and the dashboard.
 
 To listen on another port, use `--listen 9000`. A port alone binds to loopback. Use `--listen HOST:PORT` to choose an address. The API accepts requests without authentication.
 
@@ -50,6 +53,8 @@ Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it.
 ### Concurrent Requests
 
 The server runs one request on the GPU at a time and queues the rest in arrival order. Up to `--queue-depth` requests (default 8) wait; beyond that the server answers `503` with `Retry-After: 1`. A queued request whose client disconnects leaves the queue without running, and a running one stops at its next turn (closing just the sending side counts as disconnecting). Request bodies over 64 MiB are refused with `413`; fields sent as `null` count as unset. `GET /slots` reports `n_queued`. A streamed request sends `: queued N` comments while it waits (N requests ahead), or, with `return_progress`, chunks carrying `queue_position`. Response timings include `queue_ms`. Requests can change `top_k` (up to 64; 0 or more than 64 reads as 64), temperature and penalties freely: the GPU graph is recorded once and these settings apply per request.
+
+An error is an object with `message`, `type` and `code`. A request the server cannot take gets `400` with type `invalid_request_error` and code `invalid_request`, and `param` where one field is to blame; `unsupported_parameter` means that leaving out `param` would help, and `context_length_exceeded` comes with `prompt_tokens` and `context_size`. A failure of the engine gets `500` with type `server_error`, or an `error` event in a stream, and its cause is in the server's log.
 
 ### DFlash2 Drafter
 

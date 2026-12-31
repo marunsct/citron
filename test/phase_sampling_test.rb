@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require_relative '../lib/citron/dflash2'
 
 class PhaseSamplingTest < Minitest::Test

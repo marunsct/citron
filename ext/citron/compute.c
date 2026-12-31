@@ -396,11 +396,11 @@ static void *swap_without_gvl(void *ptr) {
 static VALUE r_swap_regions(VALUE self, VALUE ctx, VALUE triples, VALUE count, VALUE scratch, VALUE scratch_bytes) {
     uint32_t n = NUM2UINT(count);
     size_t bytes = 3 * sizeof(uint64_t) * n;
-    SwapCall call = {gpu(ctx), malloc(bytes ? bytes : 1), n, NUM2UINT(scratch_bytes), NUM2ULL(scratch), 0};
-    if (!call.triples) rb_raise(rb_eNoMemError, "slot swap ranges");
+    VALUE storage;
+    SwapCall call = {gpu(ctx), RB_ALLOCV(storage, bytes), n, NUM2UINT(scratch_bytes), NUM2ULL(scratch), 0};
     memcpy(call.triples, citron_buffer_input(triples, bytes), bytes);
     rb_thread_call_without_gvl(swap_without_gvl, &call, NULL, NULL);
-    free(call.triples);
+    RB_ALLOCV_END(storage);
     if (call.status) rb_raise(rb_eRuntimeError, "slot swap failed (%d)", call.status);
     return Qnil;
 }
@@ -417,11 +417,11 @@ static void *zero_without_gvl(void *ptr) {
 static VALUE r_zero_regions(VALUE self, VALUE ctx, VALUE pairs, VALUE count) {
     uint32_t n = NUM2UINT(count);
     size_t bytes = 2 * sizeof(uint64_t) * n;
-    ZeroCall call = {gpu(ctx), malloc(bytes ? bytes : 1), n, 0};
-    if (!call.pairs) rb_raise(rb_eNoMemError, "state zero ranges");
+    VALUE storage;
+    ZeroCall call = {gpu(ctx), RB_ALLOCV(storage, bytes), n, 0};
     memcpy(call.pairs, citron_buffer_input(pairs, bytes), bytes);
     rb_thread_call_without_gvl(zero_without_gvl, &call, NULL, NULL);
-    free(call.pairs);
+    RB_ALLOCV_END(storage);
     if (call.status) rb_raise(rb_eRuntimeError, "state reset failed (%d)", call.status);
     return Qnil;
 }

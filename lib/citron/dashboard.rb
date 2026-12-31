@@ -1,4 +1,5 @@
 require 'json'
+require_relative 'errors'
 
 module Citron
   # GET /dashboard (a page that polls GET /stats) and the numbers behind
@@ -17,11 +18,8 @@ module Citron
     def self.stats(server, query = {})
       log = server.request_log
       most = (log.retention / 60).floor
-      minutes = query['minutes'] ? Float(query['minutes']) : DEFAULT_MINUTES
-      raise ArgumentError, 'minutes must be positive' unless minutes.positive?
+      minutes, recent = window(query)
       minutes = [minutes, most].min
-      recent = query['recent'] ? Integer(query['recent']) : RECENT
-      raise ArgumentError, 'recent must be nonnegative' if recent.negative?
       now = Time.now.to_f
       from = now - minutes * 60
       # A request that ended inside the window may have started before it.
@@ -33,8 +31,16 @@ module Citron
        summary: summary(requests, minutes * 60),
        series: series(requests, snapshots, from, now),
        recent: requests.last(recent).reverse}
-    rescue TypeError
-      raise ArgumentError, 'minutes and recent must be numbers'
+    end
+
+    # The minutes and recent of a query.
+    def self.window(query)
+      minutes = query.key?('minutes') ? Float(query['minutes'], exception: false) : DEFAULT_MINUTES
+      recent = Integer(query.fetch('recent', RECENT), exception: false)
+      raise RequestError, 'minutes and recent must be numbers' unless minutes && recent
+      raise RequestError, 'minutes must be positive' unless minutes.positive?
+      raise RequestError, 'recent must be nonnegative' if recent.negative?
+      [minutes, recent]
     end
 
     def self.summary(requests, seconds)

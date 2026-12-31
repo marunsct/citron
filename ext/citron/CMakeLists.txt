@@ -22,6 +22,17 @@ add_library(citron_native MODULE bindings.c compute.c weights.c vocab.c vision.c
 set_target_properties(citron_native PROPERTIES LINKER_LANGUAGE CXX)
 target_include_directories(citron_native PRIVATE "${root}/src" "${llama_src}/ggml/src" "${llama_src}/tools/mtmd"
     "${RUBY_HEADER_DIR}" "${RUBY_ARCH_HEADER_DIR}")
+# Every Ruby method takes self, used or not. CITRON_WERROR is for CI.
+target_compile_options(citron_native PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+option(CITRON_WERROR "Treat warnings in Citron's own C files as errors" OFF)
+if(CITRON_WERROR)
+    target_compile_options(citron_native PRIVATE -Werror)
+endif()
+option(CITRON_SANITIZE "Build Citron's own C files with ASan and UBSan (rake sanitize)" OFF)
+if(CITRON_SANITIZE)
+    target_compile_options(citron_native PRIVATE -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined)
+    target_link_options(citron_native PRIVATE -fsanitize=address,undefined)
+endif()
 target_link_libraries(citron_native PRIVATE mtmd llama ggml Vulkan::Vulkan OpenMP::OpenMP_C)
 set_target_properties(citron_native PROPERTIES PREFIX "" SUFFIX ".${RUBY_DLEXT}"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

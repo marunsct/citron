@@ -36,4 +36,24 @@ class NativeTest < Minitest::Test
       assert_raises(IOError) { view[0, 1] }
     end
   end
+
+  # The sizes come from the model file: a damaged one must not end the process.
+  def test_an_empty_ngram_table_is_refused
+    rows = lambda do |sizes|
+      out = "\0" * 24
+      Citron::Weights.ple_rows([1,2,3].pack('L*'), 3, [0,0].pack('L*'), 2, [1,2,3].pack('Q*'), [0,7].pack('L*'), sizes.pack('L*'), 1, 99, out)
+      out.unpack('L*')
+    end
+    assert_equal 6, rows.([7,9]).size
+    assert_raises(ArgumentError) { rows.([7,0]) }
+  end
+
+  # The message names options that exist.
+  def test_a_full_gpu_names_the_options_that_shrink_it
+    error = assert_raises(RuntimeError) { Citron::Compute.check(Citron::Compute::OUT_OF_DEVICE_MEMORY) }
+    help = File.read(File.expand_path('../bin/citron', __dir__))
+    named = error.message.scan(/--[a-z-]+/)
+    assert_includes named, '--loop-on-request'
+    named.each { |flag| assert_includes help, "'#{flag} " }
+  end
 end
