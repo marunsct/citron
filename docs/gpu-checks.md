@@ -137,6 +137,27 @@ Pass: read the profile; put the step times at 4 to 8 rows into `SimCosts::TABLE`
 diagnostics/bench-rows-long-context --rows 4,5,6,7,8 --context 85000 $MODEL -- --gpu $GPU
 ```
 
+## A shorter prefill turn gives the same logits
+
+Minutes: 5
+Pass: it exits 0; every line says `turns agree`.
+
+```sh
+diagnostics/check-stable-prefill --gpu $GPU --draft $DRAFT --turns 4096 $MODEL
+```
+
+## An urgent request passes agents that wait
+
+Minutes: 10
+Pass: read it. The chat's `queue_ms` is near 0 with a reserved slot, while the agents' are not. Run the harness, or any eight requests at a time, against port 8095 meanwhile.
+
+```sh
+bin/citron --listen 8095 --gpu $GPU --model $MODEL --draft $DRAFT --slots 4x170000 --batch-speculate --stable-prefill --reserve-slots 1 & server=$!; until curl -sf http://127.0.0.1:8095/health; do sleep 1; done
+echo 'Start the agents, then press Enter.'; read -r _
+for i in 1 2 3 4 5; do curl -s http://127.0.0.1:8095/v1/chat/completions -H 'Content-Type: application/json' -H 'X-Citron-Priority: high' -d '{"messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 50}' >/dev/null; sleep 5; done
+curl -s 'http://127.0.0.1:8095/stats/requests?limit=60' | ruby -rjson -e 'JSON.parse($stdin.read).each { |r| puts r.values_at("priority", "status", "queue_ms", "ttft_ms").inspect }'; kill $server
+```
+
 ## Claude Code and Codex finish a task
 
 Minutes: 15

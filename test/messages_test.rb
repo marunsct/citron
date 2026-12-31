@@ -437,7 +437,7 @@ class MessagesTest < Minitest::Test
   end
 
   def test_the_hints_of_the_headers
-    open do |rig|
+    open(client_priority_hints: true) do |rig|
       rig.engine.reply = rig.tokens('</think>Hello.')
       seen = nil
       rig.app.method(:launch).then { |launch| rig.app.define_singleton_method(:launch) { |job, *rest| launch.call(seen = job, *rest) } }
@@ -451,6 +451,8 @@ class MessagesTest < Minitest::Test
       assert_equal ['s:a', 'low'], hint.call(session.merge('x-claude-code-agent-id' => 'a', 'x-claude-code-request-class' => 'subagent'))
       assert_equal ['mine', 'high'], hint.call(session.merge('x-claude-code-request-class' => 'auxiliary'),
                                                {prompt_cache_key: 'mine', citron: {priority: 'high'}})
+      # The conversation waits for it.
+      assert_equal ['s', 'normal'], hint.call(session.merge('x-claude-code-request-class' => 'compaction'))
       assert_equal ['c', nil], hint.call({'x-conversation-id' => 'c', 'x-claude-code-request-class' => 'new'})
     end
   end

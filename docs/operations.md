@@ -46,6 +46,31 @@ On a server with an `--api-key` they need the key, too.
 
 With `--admin-token TOKEN`, whoever sends `Authorization: Bearer TOKEN` may use it from anywhere, and nobody without it, on the machine or not. The API key does not open `/admin` then, nor does the token open anything else. Put the token into the config file (`admin-token: ...`), and make that readable for you only: other users see a command line. The server speaks plain HTTP, so on a network you do not trust, use a tunnel or a proxy with TLS.
 
+## The chat feels slow while agents run
+
+First find out what it waits for: `queue_ms` in its `timings` is the wait for a slot, `gpu_wait_ms` and `blocked_prefill_ms` the wait for others once it has one ([observability.md](observability.md)).
+
+**It waits for a slot.** Then every slot is taken by the agents.
+
+1. Send the chat's requests with [high priority](api.md#priority). A chat goes first when a slot comes free, which costs nobody anything.
+2. If the agents themselves wait longer than 30 seconds, most of them count as urgent too by then, and the chat gains little in its worst cases. Raise `--queue-age-limit`, such as to 120.
+3. If it should not wait at all, keep a slot for it: `--reserve-slots 1`. Only requests of high priority may have that slot, so it does nothing for a client that does not send one, and the agents have one less. The first chat then starts at once. While it runs, the agents may take all the other slots, so a second chat at the same time waits as before; `--reserve-slots 2` is for two. It counts over all GPUs together, so the chat may start on another GPU than its last message; its conversation then moves there. Where GPUs have slots of different sizes, a long chat may still wait for a large one.
+
+A simulation of 12 agent runs on two GPUs with 4 slots each, and a chat message a minute (two runs of two hours; no GPU was involved):
+
+| | Wait for a slot: median, 95th percentile | Agents' requests an hour |
+| --- | --- | --- |
+| No priority | 27 s, 80 s | 538 |
+| High priority | 8 s, 75 s | 543 |
+| High priority, `--queue-age-limit 120` | 4 s, 17 s | 542 |
+| High priority, `--reserve-slots 1` | 0 s, 0 s | 508 |
+
+With 8 runs on the same slots a chat rarely waits: the median is 0 in every case, and the 95th percentile falls from 26 to 16 seconds with high priority, or to 0 with a reserved slot.
+
+**It waits for the GPU.** While a long prompt is read, replies on that GPU stand still, for up to two seconds at a time. With `--stable-prefill` it is half a second at a time (a grid of 2048 tokens). Without it, `--prefill-turn 4096` shortens it: in the same simulation the 95th percentile of the pauses over 250 ms went from 2.2 to 1.6 seconds. There are more of them, and requests an hour and time to the first token stay as they were.
+
+**Everything waits.** Then there is more work than slots, and no order of the line helps: more slots do ([config.md](config.md#presets)).
+
 ## As a systemd service
 
 ```ini

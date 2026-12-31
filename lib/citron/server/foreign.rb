@@ -1,6 +1,7 @@
 require_relative '../errors'
 require_relative '../guided/request'
 require_relative '../sampling'
+require_relative 'priority'
 require_relative 'reply_memory'
 
 module Citron
@@ -9,7 +10,7 @@ module Citron
     module Foreign
       # Fields that mean the same everywhere, and citron's own.
       FIELDS = %w[stream temperature top_p top_k min_p presence_penalty repetition_penalty reasoning_temperature seed loop_passes
-                  prompt_cache_key cache_prompt citron].freeze
+                  prompt_cache_key cache_prompt citron service_tier parallel_tool_calls].freeze
       # Efforts that other APIs have beyond those of Sampling.
       EFFORTS = {'max' => 'xhigh'}.freeze
       STRICT = Guided::Compiled.new
@@ -19,11 +20,12 @@ module Citron
 
       def common(data) = data.slice(*FIELDS)
 
-      # How urgent the client says a request is, unless it says so itself in
-      # citron.priority.
-      def hint(chat, priority)
+      # How urgent a request is by what the client's own headers say of it,
+      # unless the request says so in words that are meant for it. Only with
+      # --client-priority-hints.
+      def hint(chat, priority, headers)
         own = chat.fetch('citron', {})
-        chat['citron'] = {'priority' => priority}.merge(own) if own.is_a?(Hash)
+        chat['citron'] = {**own, 'priority' => priority} if own.is_a?(Hash) && !Priority.asked(chat, headers, hints: true)
       end
 
       # Reason with that effort, or if there is none that is known, with the

@@ -23,13 +23,13 @@ module Citron
       OVERLOADED = %w[queue_full loop_busy unavailable].freeze
 
       # The request as one for /v1/chat/completions, and the Name of each tool
-      # by its name there.
-      def self.to_chat(data, headers, memory: nil, images: false, guided: false)
+      # by its name there. hints: whether headers say how urgent it is.
+      def self.to_chat(data, headers, memory: nil, images: false, guided: false, hints: false)
         data = data.compact
         refuse(data)
         chat = Foreign.common(data)
         chat['prompt_cache_key'] ||= headers['thread-id'] || headers['session-id']
-        Foreign.hint(chat, 'low') if headers['x-openai-subagent']
+        Foreign.hint(chat, 'low', headers) if hints && headers['x-openai-subagent']
         transcript = Transcript.new(memory: memory, images: images)
         transcript.turn('system', data['instructions']) if data['instructions'].is_a?(String) && !data['instructions'].empty?
         input = data['input']
@@ -177,7 +177,7 @@ module Citron
       private
 
       def responses(req, res, data, call)
-        chat, names = Responses.to_chat(data, req, memory: replies, images: !!@images, guided: @guided_output)
+        chat, names = Responses.to_chat(data, req, memory: replies, images: !!@images, guided: @guided_output, hints: @client_priority_hints)
         chat['return_progress'] = true
         serve(req, res, chat, call, Encoders::Responses.new(@name, names, memory: replies), {'response_format' => 'text.format'})
       end

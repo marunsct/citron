@@ -40,8 +40,11 @@ module Citron
     module Run
       private
 
+      # deadline: when to stop, on the monotonic clock: the reply then ends as at
+      # its limit, but not before its first token. single_call: end it after a
+      # tool call.
       def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, pause = nil, cache: @cache, header: nil, loops: 1,
-                         guided: nil, cache_options: {})
+                         guided: nil, deadline: nil, single_call: false, cache_options: {})
         reply = timings.reply ||= Reply.new
         field = thinking ? :reasoning_content : :content
         written = false
@@ -86,6 +89,8 @@ module Citron
           held.clear
           throw :stop, 'stop' unless text.empty? || output.write(text)
         end
+        # Whether the reply was cut off, by its limit or the deadline.
+        cut = -> { reply.deadline || timings.predicted_n == limit }
         reasoning_tokens = 0
         recent = [] unless @thinking_loop_detect == 'off'
         reason = catch(:stop) do
@@ -98,6 +103,8 @@ module Citron
           end
           cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
                           pause: pause, quantum: loops > 1 ? @loop_quantum || @quantum : @quantum, header: header, **(loops > 1 ? {loops: loops} : {}), **cache_options) do |id|
+            # Not part of the reply any more.
+            break reply.deadline = true if deadline && timings.predicted_n.positive? && monotonic >= deadline
             timings.record_token
             reply.tokens&.push(id)
             if thinking && !closed
@@ -167,6 +174,7 @@ module Citron
               call, result = conversation.read_call(body, recovery: recovery)
               if call
                 make.call(call, result)
+                throw :stop, 'tool_calls' if single_call
               else
                 spoil.call(body, result)
                 throw :stop, 'stop' unless output.write("<tool_call>#{body}</tool_call>")
@@ -184,8 +192,8 @@ module Citron
             end
           end
           # The reply ended inside a call, which may be whole all the same. Not
-          # if the limit cut it: what looks like its end may be part of a value.
-          if call_bytes && timings.predicted_n == limit
+          # if it was cut off: what looks like its end may be part of a value.
+          if call_bytes && cut.call
             # No mistake of the model's.
             broken_call = true unless thinking && held.empty?
           elsif call_bytes
@@ -202,9 +210,12 @@ module Citron
             end
           end
           # The reply ended on the calls its reasoning made.
-          if thinking && !held.empty? && timings.predicted_n < limit
+          if thinking && !held.empty? && !cut.call
             held.each do |call,text,result|
-              next make.call(call, result) if call
+              if call
+                make.call(call, result)
+                single_call ? break : next
+              end
               spoil.call(text, result)
               output.write(text)
             end
@@ -215,7 +226,7 @@ module Citron
           release.call unless held.empty?
           throw :stop, 'stop' if call_bytes && !output.write('<tool_call>'.b + call_bytes)
           output.finish
-          if timings.predicted_n == limit
+          if cut.call
             'length'
           elsif calls.positive?
             'tool_calls'
@@ -229,7 +240,7 @@ module Citron
         if guided && !limit.zero?
           # A drafter's round may judge a token past the limit, which without
           # a drafter is never sampled: it is not part of this reply.
-          guided.report.failed = nil if timings.predicted_n == limit
+          guided.report.failed = nil if cut.call
           reply.guided_by(guided.report, guided.schema && calls.zero? ? 'json' : 'tool', guided.valid?(answered, calls, broken_call))
         end
         usage = {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: timings.cache_n},

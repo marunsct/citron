@@ -143,6 +143,28 @@ class SchedulerTest < Minitest::Test
     s.enqueue.run {}
   end
 
+  # Whoever was let in to start at once does, though a more urgent request
+  # comes before it has: that one is refused where nobody may wait.
+  def test_zero_depth_with_priorities
+    s = Citron::Scheduler.new(slots: 2, depth: 0)
+    low = s.enqueue(priority: 'low')
+    high = s.enqueue(priority: 'high')
+    %w[high normal low].each { |p| assert_raises(Citron::Scheduler::Full) { s.enqueue(priority: p) } }
+    assert_equal 0, s.queued
+    done = Queue.new
+    threads = [high, low].map { |ticket| Thread.new { ticket.run { done.pop } } }
+    wait_until { s.active == 2 }
+    2.times { done << true }
+    threads.each(&:join)
+    # The reserved slot is free whatever the others do.
+    s = Citron::Scheduler.new(slots: 2, depth: 0, reserve: 1)
+    s.enqueue
+    assert_raises(Citron::Scheduler::Full) { s.enqueue }
+    s.enqueue(priority: 'high')
+    assert_raises(Citron::Scheduler::Full) { s.enqueue(priority: 'high') }
+    assert_equal 0, s.queued
+  end
+
   def test_disconnected_client_leaves_the_queue
     s = Citron::Scheduler.new(depth: 4, poll: 0.01)
     gate = Queue.new
@@ -335,5 +357,225 @@ class SchedulerTest < Minitest::Test
     assert_in_delta 0.1, s.estimate(1), 0.05
     s.disable(1)
     assert_nil s.estimate
+  end
+
+  # A scheduler whose slots are all taken: yields it, a proc that queues a
+  # request which logs its name when it runs, and one that frees a slot.
+  def crowded(slots: 1, holders: 'normal', **options)
+    s = Citron::Scheduler.new(slots: slots, depth: 100, poll: 0.01, **options)
+    gates, threads, order = Queue.new, [], Queue.new
+    hold = lambda do |priority = holders|
+      busy = s.active
+      ticket = s.enqueue(priority: priority)
+      threads << Thread.new { ticket.run { gates.pop } }
+      wait_until { s.active == busy+1 }
+    end
+    (Array(slots).sum - options.fetch(:reserve, 0)).times { hold.call }
+    add = lambda do |name, priority = 'normal', **rest, &work|
+      ticket = s.enqueue(priority: priority)
+      threads << Thread.new { ticket.run(**rest) { |g| order << name; work&.call(g) } }
+      ticket
+    end
+    yield s, add, -> { gates << :go }, order, hold
+  ensure
+    100.times { gates << :go }
+    threads.each { |t| t.join(5) or flunk 'a request never ran' }
+    refute s.busy?
+    assert_equal [0]*s.groups.size, s.instance_variable_get(:@ordinary)
+  end
+
+  def taken(order) = Array.new(order.size) { order.pop }
+
+  def test_the_urgent_go_first_and_each_priority_in_arrival_order
+    crowded do |s, add, free, order|
+      tickets = %w[normal low high normal low high].each_with_index.map { |p, i| add.call([p, i], p) }
+      assert_equal [2, 4, 0, 3, 5, 1], tickets.map { |t| s.position(t) }
+      assert_equal 6, s.queued
+      free.call
+      wait_until { order.size == 6 }
+      assert_equal [['high', 2], ['high', 5], ['normal', 0], ['normal', 3], ['low', 1], ['low', 4]], taken(order)
+    end
+    assert_raises(ArgumentError) { Citron::Scheduler.new.enqueue(priority: 'urgent') }
+  end
+
+  # One priority for all, whichever, is a line in arrival order at any age.
+  def test_requests_of_one_priority_keep_arrival_order
+    %w[high normal low].each do |priority|
+      crowded(age_limit: 0.02) do |s, add, _, _|
+        tickets = Array.new(20) { |i| sleep 0.002; add.call(i, priority) }
+        20.times do
+          assert_equal (0...20).to_a, tickets.map { |t| s.position(t) }
+          sleep 0.003
+        end
+      end
+    end
+  end
+
+  # Urgent requests that keep coming do not hold up one that has waited for
+  # the age limit: only those that came before it still go first.
+  def test_nobody_waits_for_ever
+    crowded(age_limit: 0.2) do |s, add, free, order|
+      low = add.call(:low, 'low')
+      flood = Thread.new do
+        60.times do |i|
+          add.call(i, 'high') { sleep 0.01 }
+          sleep 0.01
+        end
+      end
+      wait_until { s.queued > 5 }
+      free.call
+      flood.join
+      wait_until(5) { order.size == 61 }
+      ran = taken(order)
+      assert_operator ran.index(:low), :>, 3
+      assert_operator low.wait_ms, :>=, 200
+      # The two thirds that came after that still wait.
+      assert_operator ran.index(:low), :<, 50
+      assert_equal (0...60).to_a, ran - [:low]
+    end
+    # Without an age to wait for, priorities change nothing.
+    crowded(age_limit: 0) do |s, add, _, _|
+      tickets = %w[low high normal high].map { |p| add.call(p, p) }
+      assert_equal [0, 1, 2, 3], tickets.map { |t| s.position(t) }
+    end
+  end
+
+  def test_a_request_that_runs_again_goes_before_urgent_ones
+    crowded do |s, add, free, _|
+      lost = s.enqueue(priority: 'low')
+      lost.cancel
+      urgent = add.call(:urgent, 'high')
+      again = s.requeue(lost)
+      assert_equal [0, 1], [again, urgent].map { |t| s.position(t) }
+      later = add.call(:later, 'high')
+      assert_equal [0, 1, 2], [again, urgent, later].map { |t| s.position(t) }
+      free.call
+      again.run {}
+    end
+  end
+
+  # An urgent request is refused for those ahead of it, not for the others.
+  def test_a_full_line_has_room_for_more_urgent_requests
+    s = Citron::Scheduler.new(slots: [1], depth: 2)
+    3.times { s.enqueue }
+    [%w[normal], %w[low]].each { |p,| assert_raises(Citron::Scheduler::Full) { s.enqueue(priority: p) } }
+    3.times { s.enqueue(priority: 'high') }
+    assert_raises(Citron::Scheduler::Full) { s.enqueue(priority: 'high') }
+    assert_equal 5, s.queued
+  end
+
+  # The place in line of a request that others overtake shows at once.
+  def test_those_who_are_overtaken_see_their_new_place
+    s = Citron::Scheduler.new(depth: 9, poll: 5)
+    gate, seen = Queue.new, Queue.new
+    first = s.enqueue
+    holder = Thread.new { first.run { gate.pop } }
+    wait_until { s.busy? }
+    slow = s.enqueue
+    waiting = Thread.new { slow.run(on_position: ->(n) { seen << n }) {} }
+    assert_equal 0, seen.pop
+    urgent = s.enqueue(priority: 'high')
+    assert_equal 1, seen.pop
+    gate << :go
+    urgent.run {}
+    [holder, waiting].each(&:join)
+  end
+
+  def test_reserved_slots_are_for_urgent_requests
+    crowded(slots: [2, 2], reserve: 1) do |s, add, free, order, hold|
+      assert_equal 3, s.active
+      waiting = Array.new(3) { |i| add.call(i, i == 2 ? 'low' : 'normal') }
+      sleep 0.05
+      assert_equal [3, 3, 0], [s.active, s.queued, order.size]
+      # A free slot that is not for them is no reason to be refused earlier or
+      # later, and an urgent request passes them all.
+      gate = Queue.new
+      add.call(:urgent, 'high') { gate.pop }
+      assert_equal :urgent, order.pop
+      assert_equal 0, s.position(waiting.first)
+      # A slot that an ordinary request gives back goes to the next of them,
+      # though the reserved one is taken.
+      free.call
+      wait_until { order.size == 3 }
+      assert_equal [0, 1, 2], taken(order)
+      gate << :go
+      wait_until { s.active == 2 }
+      # An urgent request in one of the other slots leaves the reserve to
+      # whoever comes next: never more than three ordinary ones run.
+      hold.call('normal')
+      hold.call('high')
+      late = add.call(:late)
+      sleep 0.03
+      assert_equal [4, 0], [s.active, s.position(late)]
+    end
+  end
+
+  # An aged request is no urgent one: the reserve stays what it is.
+  def test_the_reserve_with_requests_that_have_aged
+    crowded(slots: 2, reserve: 1, age_limit: 0) do |s, add, free, order|
+      add.call(:old)
+      sleep 0.05
+      assert_equal [1, 1], [s.active, s.queued]
+      add.call(:urgent, 'high')
+      assert_equal :urgent, order.pop
+      assert_equal 1, s.queued
+      free.call
+      assert_equal :old, order.pop
+    end
+  end
+
+  # While a GPU is out of service, the others keep the reserve but leave a slot
+  # to the ordinary requests.
+  def test_the_reserve_with_a_gpu_out_of_service
+    s = Citron::Scheduler.new(slots: [2, 1], depth: 8, poll: 0.01, reserve: 1)
+    s.disable(0)
+    s.enqueue.run { |g| assert_equal 1, g }
+    s.enable(0)
+    s.disable(1)
+    gate = Queue.new
+    threads = Array.new(2) { s.enqueue }.map { |t| Thread.new { t.run { gate.pop } } }
+    wait_until { s.active(0) == 1 }
+    sleep 0.05
+    assert_equal [1, 1], [s.active, s.queued]
+    s.enable(1)
+    wait_until { s.active == 2 }
+    assert_equal 0, s.queued
+    2.times { gate << :go }
+    threads.each(&:join)
+    [-1, 3].each { |n| assert_raises(ArgumentError) { Citron::Scheduler.new(slots: [2, 1], reserve: n) } }
+  end
+
+  # Requests that come, wait, change their mind, find their GPU busy, pass and
+  # overtake one another at random: every one runs or is cancelled, the slots
+  # and the reserve hold, and the counters agree.
+  def test_a_random_crowd
+    rng = Random.new(7)
+    s = Citron::Scheduler.new(slots: [2, 3], depth: 500, poll: 0.005, reserve: 2, age_limit: 0.05)
+    lock, running, most, ended = Mutex.new, [], 0, Hash.new(0)
+    threads = Array.new(300) do |i|
+      priority = Citron::Scheduler::PRIORITIES.sample(random: rng)
+      only = rng.rand(3).then { |g| g if g < 2 }
+      quits, hold = rng.rand(10).zero?, rng.rand*0.004
+      sleep rng.rand*0.002
+      ticket = s.enqueue(priority: priority, passable: !only.nil?)
+      Thread.new do
+        ticket.run(cancelled: -> { quits }, choose: ->(free) { only ? (only if free.to_h.key?(only)) : free.first.first }) do |group|
+          lock.synchronize do
+            running << [group, priority]
+            most = [most, running.count { |_, p| p != 'high' }].max
+            assert_operator running.count { |g, _| g == group }, :<=, [2, 3][group]
+          end
+          sleep hold
+          lock.synchronize { running.delete_at(running.index([group, priority])) && ended[:ran] += 1 }
+          s.changed if rng.rand(5).zero?
+        end
+      rescue Citron::Scheduler::Cancelled
+        lock.synchronize { ended[:cancelled] += 1 }
+      end
+    end
+    threads.each { |t| t.join(20) or flunk 'a request is stuck' }
+    assert_equal 300, ended.values.sum
+    assert_equal 3, most
+    assert_equal [0, 0, [0, 0]], [s.active, s.queued, s.instance_variable_get(:@ordinary)]
   end
 end

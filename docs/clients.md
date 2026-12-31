@@ -27,7 +27,7 @@ export ANTHROPIC_DEFAULT_HAIKU_MODEL=MODEL_ID      # for titles and other small 
 export CLAUDE_CODE_MAX_CONTEXT_TOKENS=170000       # the tokens of a slot
 export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1    # leaves out what only Anthropic's servers do
 export CLAUDE_CODE_ATTRIBUTION_HEADER=0
-export CLAUDE_CODE_GATEWAY_HINT_HEADERS=1          # says which requests are a subagent's
+export CLAUDE_CODE_GATEWAY_HINT_HEADERS=1          # says which requests are a subagent's, for --client-priority-hints
 claude
 ```
 
@@ -74,6 +74,12 @@ A reply that comes back in the next request is put into the prompt as the very t
 Results of parallel tool calls go into the prompt in the order of the calls, whatever order they came in, because the model tells them apart by that order.
 
 A stream that is silent for 15 seconds, while it waits, reads a prompt or writes a long tool call, gets an event that says nothing (`ping`, or `response.in_progress`). `--sse-keepalive SECONDS` changes the 15.
+
+## Who goes first
+
+While every slot is taken, requests run in the order they came. A client goes before or behind others only if you say so: send an `X-Citron-Priority` header with everything (`ANTHROPIC_CUSTOM_HEADERS`, `http_headers`; [api.md](api.md#priority)).
+
+Both clients also say in their headers when a request is not the main conversation's: Claude Code with `x-claude-code-request-class` (if `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` is set), Codex with `x-openai-subagent`. By default that changes nothing. With `--client-priority-hints` such requests have low priority: those of a `subagent` or `workflow` and `auxiliary` ones, such as for a title, but not a `compaction`, which the conversation waits for. That helps a person who chats beside agents. It slows down an agent whose main conversation waits for its subagents: while every slot is taken, each of their turns may wait up to `--queue-age-limit` seconds longer.
 
 ## Finding their requests
 

@@ -1,5 +1,6 @@
 require 'digest'
 require_relative '../build'
+require_relative '../plan'
 require_relative '../prompt_cache'
 require_relative '../replica'
 require_relative '../request_log'
@@ -103,6 +104,11 @@ module Citron
       # context_size, parallel: the tokens of a GPU and the slots that split
       # them, as one number each for every GPU, or an array with one for each.
       # loop_queue: looped requests that may wait for a GPU to loop on.
+      # queue_age_limit, reserve_slots: as Scheduler has them. prefill_turn: as
+      # PromptCache. max_request_seconds: how long a request may run, its wait
+      # in line not counted. honor_parallel_tool_calls: whether a request's
+      # parallel_tool_calls false counts. client_priority_hints: whether what
+      # clients say to any server tells how urgent a request is (Priority).
       # loop_quantum: as quantum, for them. admin_token: opens /admin to other
       # machines (Admin).
       def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: nil,
@@ -118,10 +124,13 @@ module Citron
                      config: nil, plan: nil, engine: nil,
                      api_key: nil, api_key_file: nil, check_host: false, allow_host: nil, model_alias: nil, sse_keepalive: nil,
                      gpu_fail_after: Replica::FAIL_AFTER, gpu_retry: GPU_RETRY_SECONDS, retry_check: nil, retry_after: nil,
-                     loop_queue: 0, loop_quantum: nil, admin_token: nil, **sampling_options)
+                     loop_queue: 0, loop_quantum: nil, admin_token: nil, queue_age_limit: 30, reserve_slots: 0, prefill_turn: nil,
+                     max_request_seconds: nil, honor_parallel_tool_calls: false, client_priority_hints: false, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
         @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
         @started_at = Time.now
+        @max_request_seconds, @honor_parallel_tool_calls = max_request_seconds, honor_parallel_tool_calls
+        @client_priority_hints = client_priority_hints
         @config, @plan = config, plan
         @live, @live_lock, @tally_lock = {}, Mutex.new, Mutex.new
         @gpu_retry, @retry_check, @retry_after = gpu_retry, retry_check, retry_after
@@ -162,6 +171,13 @@ module Citron
           widths = capacities.map { |n| Qwen4.prefill_batch(n, model: @model, capacity: n, verifier: !!draft, looped: loop_context ? nil : looped) }
           warn 'citron: these slots read prompts in pieces of different widths, so --stable-prefill holds on each GPU but not between them' if widths.uniq.size > 1
         end
+        if prefill_turn && !engine
+          batches = capacities.map { |n| Plan.layout_options(@model, n, slots: 1, taps: draft && [], looped: looped, loop_context: loop_context)[:batch] }
+          # Any other turn would cut the prompt into other pieces, which rounds
+          # its logits differently.
+          wrong = batches.find { |batch| (prefill_turn % batch).nonzero? }
+          raise ArgumentError, "prefill-turn must be a multiple of #{wrong}, the pieces in which these slots read a prompt" if wrong
+        end
         # The same on every GPU, so that a looped request may go to any.
         @loop_context = [loop_context, *capacities].min if loop_context
         @vocab = Vocab.open(path)
@@ -198,7 +214,8 @@ module Citron
                           draft_batch_adapt:draft_batch_adapt,batch_speculate:batch_speculate,sync:cache_sync,
                           pins:pin_prefixes,share:share_prefixes,draft_window:stable_draft_window,
                           stable:(stable_prefill.is_a?(Integer) ? stable_prefill : (PromptCache::FINE_SPACING if stable_prefill)),
-                          loop_context:@loop_context,loop_draft:loop_draft,protect:protect_siblings,draft_copy:draft_copy)
+                          loop_context:@loop_context,loop_draft:loop_draft,protect:protect_siblings,draft_copy:draft_copy,
+                          prefill_turn:prefill_turn)
         end
         @replicas = gpus.each_with_index.map do |gpu, i|
           cache = engine.call(i, gpu, capacities[i], slots[i])
@@ -212,7 +229,7 @@ module Citron
         # The queue admits requests in order, one per slot, into the replica
         # the router picks; that replica's slot scheduler then gives the
         # admitted ones turns on its GPU.
-        @scheduler = Scheduler.new(slots: slots, depth: queue_depth)
+        @scheduler = Scheduler.new(slots: slots, depth: queue_depth, age_limit: queue_age_limit, reserve: reserve_slots)
         @created = Time.now.to_i
         @loader = Thread.new { load_replicas } if multi
       end
