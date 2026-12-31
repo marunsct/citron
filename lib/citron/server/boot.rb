@@ -32,12 +32,14 @@ module Citron
     # pause point: after a prefill chunk or a few tokens).
     CANCEL_WAIT_SECONDS = 15
 
-    def self.listen(path, host: '127.0.0.1', port: 8080, **options)
+    # banner: what to say of the settings first (Setup#report).
+    def self.listen(path, host: '127.0.0.1', port: 8080, banner: nil, **options)
       ui = ui_dir
       log = RequestLog.new(options.delete(:request_log), hours: options.delete(:request_log_hours) || RequestLog::DEFAULT_HOURS)
       # The server's own log goes to hourly files beside the request log too.
       $stderr = log.tee($stderr)
       warn "citron: #{Build.describe}"
+      warn banner if banner
       app = new(path, request_log: log, **options)
       server = app.http(host, port, ui)
       yield server, app if block_given?
@@ -75,6 +77,9 @@ module Citron
       # soon as the first is ready.
       # loop_context: with looped, the adapter runs only for requests that ask
       # for it (loop_passes: 3), up to this many tokens each; without it, for all.
+      # config, plan: for /props to show; nothing here depends on them.
+      # config: every setting's value, and where those that somebody gave
+      # come from (Config#to_h and #sources). plan: Setup#to_a.
       # engine: makes the prompt cache of each replica from its index, its GPU
       # index, the tokens a slot holds and the slots; by default a PromptCache
       # with the options here. With another engine (test/support/fake_engine.rb)
@@ -86,10 +91,11 @@ module Citron
                      batch_speculate: false, cache_sync: nil, pin_prefixes: 0, cache_disk: nil, cache_disk_mib: DEFAULT_DISK_MIB, cache_disk_ttl: DEFAULT_DISK_TTL_HOURS,
                      cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true, cache_disk_overflow: 0,
                      share_prefixes: true, stable_prefill: false, stable_draft_window: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS,
-                     loop_context: nil, loop_draft: true, engine: nil, **sampling_options)
+                     loop_context: nil, loop_draft: true, config: nil, plan: nil, engine: nil, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
         @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
         @started_at = Time.now
+        @config, @plan = config, plan
         @live, @live_lock = {}, Mutex.new
         @cache_disk_save, @shutdown_grace = cache_disk_save, shutdown_grace
         @stable_header = stable_header

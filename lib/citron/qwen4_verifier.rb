@@ -377,11 +377,10 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    # With penalties the graph always applies the penalty step, and each
-    # request sets its strengths through #sampling= (neutral by default).
-    # loop_context: with looped, each sequence runs one pass or three
-    # (#loops=), one of them at a time three, up to loop_context tokens.
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, penalties: sampling&.penalties?, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, loop_context: nil, lifetime: nil, slots: 1, batched: false, &work)
+    # The groups that #open records, laid out without a device: Plan reads
+    # the memory they take from them before a model is loaded. cached:
+    # whether they serve one prompt after another (#open with a lifetime).
+    def self.layout(model, capacity, langfix: false, candidates: 20, penalties: false, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, loop_context: nil, cached: false, slots: 1, batched: false)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
@@ -390,11 +389,11 @@ module Citron
       raise ArgumentError, 'batched decode needs several slots' if batched && slots < 2
       raise ArgumentError, 'batched decode needs a prefill batch of at least 8' if batched && batch < 8
       raise ArgumentError, 'batched decode uses the fused row kernels (unset CITRON_SPLIT_FFN)' if batched && split_ffn
-      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, cached: !!lifetime, prompt_cache_layer: layers-1, slots: slots}
+      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, cached: cached, prompt_cache_layer: layers-1, slots: slots}
       options[:batch_rows] = true if batched
       if loop_context
         raise ArgumentError, 'invalid loop context' unless loop_context.is_a?(Integer) && loop_context.positive?
-        raise ArgumentError, 'looping on request needs graphs that outlive a prompt' unless lifetime
+        raise ArgumentError, 'looping on request needs graphs that outlive a prompt' unless cached
         options[:loop_context] = [loop_context,capacity].min
       end
       head = {logits:true,langfix:langfix,candidates:candidates,penalties:penalties}
@@ -405,11 +404,21 @@ module Citron
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
         groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,batch_rows:batched,**head)
       end
+    end
+
+    # With penalties the graph always applies the penalty step, and each
+    # request sets its strengths through #sampling= (neutral by default).
+    # loop_context: with looped, each sequence runs one pass or three
+    # (#loops=), one of them at a time three, up to loop_context tokens.
+    # The other options are those of #layout.
+    def self.open(model, capacity, gpu_index: nil, candidates: 20, sampling: nil, penalties: sampling&.penalties?, batch: 32, loop_context: nil, lifetime: nil, **options, &work)
+      groups = layout(model,capacity,candidates:candidates,penalties:penalties,batch:batch,loop_context:loop_context,cached:!!lifetime,**options)
+      loop_context &&= [loop_context,capacity].min
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }
       bind = lambda do |active,device|
         if active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,penalties: penalties,loop_context: options[:loop_context]))
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,penalties: penalties,loop_context: loop_context))
         else
           g = groups.fetch(active.size)
           prev = g.source ? [g.source.ctx,g.source.output] : [active.last[1],active.last[0].output] unless active.empty?

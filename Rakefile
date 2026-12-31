@@ -79,6 +79,12 @@ task reference: :submodule do
   sh(*cxx, 'diagnostics/bench-matvec.cpp', '-o', 'build/bench-matvec', *libs, '-lggml-vulkan', '-lggml-base')
 end
 
+desc 'Write docs/options.md from the table in lib/citron/options.rb'
+task :docs do
+  require_relative 'lib/citron/options'
+  File.write('docs/options.md', Citron::Options.markdown)
+end
+
 desc 'Run the Ruby tests'
 task test: :native do
   # Some read this repository's files, which are UTF-8, as text.
@@ -93,7 +99,7 @@ task sanitize: :submodule do
   # Ruby's threads unmap the alternate signal stacks themselves; what it
   # keeps until the process ends is no leak of ours.
   environment = {'LD_PRELOAD' => libraries.join(' '), 'ASAN_OPTIONS' => 'detect_leaks=0:use_sigaltstack=0'}
-  %w[native vocab gguf].each { |name| sh environment, RbConfig.ruby, "test/#{name}_test.rb" }
+  %w[native vocab gguf devices].each { |name| sh environment, RbConfig.ruby, "test/#{name}_test.rb" }
 ensure
   build_native
 end
