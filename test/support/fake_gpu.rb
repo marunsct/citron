@@ -74,8 +74,8 @@ module FakeGpu
   end
 
   # Host memory never binds here: only ram_mib does.
-  def fake_cache(slots: 4, capacity: 200_000, sessions: 64, ram_mib: 1024, state: 16, kv: 8, **options)
-    target = Target.new(slots, state: state, kv: kv)
+  def fake_cache(slots: 4, capacity: 200_000, sessions: 64, ram_mib: 1024, state: 16, kv: 8, target: Target, **options)
+    target = target.new(slots, state: state, kv: kv)
     cache = Citron::Weights.stub(:loop_adapter, nil) do
       Citron::PromptCache.new(nil, nil, capacity, slots: slots, sessions: sessions, ram_mib: ram_mib, **options)
     end

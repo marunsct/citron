@@ -153,9 +153,11 @@ module Citron
     # one conversation (@loop_slot), so one request loops at a time.
     # loop_draft: whether looped requests speculate when there is a drafter.
     # pins: how many shared openings to keep (Pins); 0 keeps none.
+    # park_thin: before dropping a conversation for room, drop checkpoints of
+    # the oldest ones (#thin).
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, draft_batch_adapt: false,
-                   share: true, stable: nil, loop_context: nil, loop_draft: true, pins: 0)
+                   share: true, stable: nil, loop_context: nil, loop_draft: true, pins: 0, park_thin: false)
       # The drafter's features only reach back FINE_SPACING rows of a dispatch.
       raise ArgumentError, "stable grid must divide #{FINE_SPACING}" unless !stable || (stable.positive? && (FINE_SPACING % stable).zero?)
       # stable: a grid in tokens, or nil. With a grid, prefill stops only on it
@@ -183,6 +185,7 @@ module Citron
       # share: copy openings across keys (#adopt).
       @share = share && !@file_backed
       @pins = Pins.new(@file_backed ? 0 : pins)
+      @park_thin = park_thin && !@file_backed
       @released = {}
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
@@ -866,7 +869,8 @@ module Citron
       elsif donor
         @pins.used(pin) if path == 'pin'
         @stats.count(:"#{path}_restores")
-        return adopt(donor, from, key, keep_live:fork)
+        # A copy: parking what the slot holds may thin the entry itself.
+        return adopt(donor.dup, from, key, keep_live:fork)
       elsif !live.empty? && (key != @key || fork || (reuse && !key && (@grid ? common : active)*2 < live.size))
         park
       end
@@ -1085,6 +1089,7 @@ module Citron
     # they fit beside the reserved bytes and the pins. Pins go last.
     def trim_parked(count, reserved_bytes)
       full = -> { parked_bytes + reserved_bytes + @pins.bytes > budget }
+      @parked.each { |entry| full.call ? thin(entry) : break } if @park_thin
       while !@parked.empty? && (@parked.size > count || full.call)
         cause = @parked.size > count ? 'count' : 'bytes'
         entry = @parked.shift
@@ -1092,6 +1097,22 @@ module Citron
         @stats.evicted(cause, entry.key)
       end
       drop_pins([@pins.shift]) while @pins.entries.any? && full.call
+    end
+
+    # Leave entry its end, its two newest checkpoints and those of the coarse
+    # grid that distance alone would keep (.thin_checkpoints): a returning
+    # turn still finds its way back near the end. Each one less frees a
+    # recurrent state, the bytes of some 5,000 tokens' rows.
+    def thin(entry)
+      bytes = entry.layout&.first or return
+      # One at the end is the end state itself, and costs nothing.
+      positions = entry.checkpoints.keys.sort - [entry.tokens.size]
+      gone = positions - positions.last(2) - PromptCache.thin_checkpoints(positions.select { |n| (n % SPACING).zero? }, entry.tokens.size)
+      return if gone.empty?
+      entry.checkpoints = entry.checkpoints.except(*gone)
+      entry.bytes -= gone.size*bytes
+      @memory.released(gone.size*bytes)
+      @stats.count(:thinned_checkpoints, gone.size)
     end
 
     attr_reader :memory

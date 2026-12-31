@@ -122,6 +122,8 @@ Agents that start at the same time with the same opening each prefill it. To pre
 
 When a stage or an agent is done, `POST /v1/cache/release` with `{"prompt_cache_key": "KEY"}` makes room at once. The key's parked conversations are dropped, those with `loop_passes: 3` and those on disk included, and one that is still in a GPU slot is the first to make way and is not parked. The reply is `{"released": 1, "bytes": 1043333120}`: how many were dropped and the host memory they held. The next request of the key takes the release back and prefills whatever is gone. `GET /props` lists `cache_release`, `cache_pin` and `cache_pin_tokens` under `citron.features`.
 
+`--cache-sessions N` limits how many conversations the cache holds, 4 by default, often long before `--cache-size` does. `--cache-sessions auto` leaves the limit to the size. With `--cache-park-thin` (off by default), a full cache first drops saved states in the middle of its oldest conversations, and then conversations. More of them stay; one that is rewritten far back computes more again.
+
 With `--cache-disk DIR`, the prompt cache survives restarts: when the server stops (SIGINT or SIGTERM) it writes its resident and parked conversations to DIR for up to 10 seconds, and after it starts again, a request whose conversation is there loads it instead of prefilling (`cache_path` `disk`). Entries are only used by the same model and drafter files, expire after `--cache-disk-ttl` hours (24 by default), and the oldest go first beyond `--cache-disk-size` MiB (65536 by default). A server killed without a chance to stop writes nothing.
 
 ### Reasoning budget, thinking switches and forced tool calls
