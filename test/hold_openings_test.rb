@@ -200,7 +200,23 @@ class HoldOpeningsTest < Minitest::Test
       assert_equal [nil, nil], [reader.error, other.error]
       # What the first one had come to by then was read twice, and no more
       # than a request without this would have read.
-      assert_operator gpu.prefilled, :<=, 2*25_575
+      assert_includes 25_576..2*25_575, gpu.prefilled
+    end
+  end
+
+  # What a looped request reads is of no use to a plain one, nor the other way
+  # round, so neither waits.
+  def test_plain_and_looped_requests_do_not_wait_for_each_other
+    opening = text(12_288)
+    [[1, 3], [3, 1]].each do |passes|
+      fake_cache(pins: 2, stable: 2048, hold: 30, looped: 'adapter', loop_context: 20_000) do |cache, gpu|
+        turns = Turns.new
+        requests = passes.each_with_index.map { |loops, i| turns.start(cache, opening+text(1000), "agent#{i}", loops: loops) }
+        turns.finish
+        assert_equal [nil, nil], requests.map(&:error)
+        assert_equal [nil, nil], requests.map { |r| r.outcome.held }
+        assert_equal 2*13_287, gpu.prefilled
+      end
     end
   end
 

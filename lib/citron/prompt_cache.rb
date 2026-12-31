@@ -1226,7 +1226,7 @@ module Citron
       @memory.release(force: after < before)
       before - after
     end
-    public :held_bytes, :budget, :pressure?, :relieve
+    public :held_bytes, :budget, :memory, :pressure?, :relieve
 
     # The conversations of keys are finished: drop what is parked or on disk
     # of them, and remember the keys until a request uses them again, so that

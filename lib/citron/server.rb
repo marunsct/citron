@@ -397,14 +397,6 @@ module Citron
       warn "citron: could not write the prompt cache to disk: #{e.message}"
     end
 
-    def close
-      persist_cache
-      @slot_scheduler&.close
-      @cache.close
-      @images&.close
-      Vocab.close(@vocab)
-    end
-
     def http(host, port, ui)
       server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
