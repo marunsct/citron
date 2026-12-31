@@ -40,6 +40,8 @@ Every reply to a completion request, an error included, has an `X-Request-Id` he
 
 A client may send an `X-Request-Id` of its own, up to 128 printable ASCII characters. The request log keeps it as `client_id`.
 
+It may also label requests, such as with the run or the stage they belong to: with an `X-Citron-Label` header, `"citron": {"label": "run-17/review"}` in the body, or OpenAI's `user`; the first of these that is present counts. The request log keeps up to 64 printable characters as `label`, so do not put anything there that should not be stored.
+
 ## Records of requests that did not end well
 
 `GET /stats/requests` gives one record for each request. `status` is one of:
@@ -53,7 +55,9 @@ A client may send an `X-Request-Id` of its own, up to 128 printable ASCII charac
 | `shutdown` | The server stopped first |
 | `refused` | It never ran: `refusal` is the error's code and `http` its status |
 
-`requeued` says that the request lost its GPU before any output and ran again: `gpu_failure` for its own GPU's failure, `gpu_reset` for another request's. Its `queue_ms` covers the lost run; every other number is that of the run that answered.
+`requeued` says that the request lost its GPU before any output and ran again: `gpu_failure` for its own GPU's failure, `gpu_reset` for another request's. Its `queue_ms` covers the lost run, whose time `lost_ms` gives by itself; every other number is that of the run that answered.
+
+[observability.md](observability.md) describes every field of a record.
 
 ## Health
 

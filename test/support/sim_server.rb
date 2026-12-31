@@ -149,7 +149,8 @@ class SimServer
   # The request's fate in the fields of the server's request log.
   Reply = Struct.new(:tokens, :record)
 
-  attr_reader :replicas, :scheduler, :store, :targets, :records
+  # accounts: Timings#account of each record.
+  attr_reader :replicas, :scheduler, :store, :targets, :records, :accounts
 
   # Greedy sampling without sorting the candidates first: the same choice, in
   # a quarter less of a simulation's time.
@@ -177,7 +178,7 @@ class SimServer
       Citron::Replica.new(gpu, cache, SimServer.fibers { Citron::SlotScheduler.new(slots, quantum: quantum, name: "sim#{gpu}", idle: idle) }, gpu_index: gpu, capacity: capacity)
     end
     @router = Citron::Router.new(@replicas)
-    @records = []
+    @records, @accounts = [], []
     @since, @time = now, Array.new(shape.size) { Hash.new(0.0) }
     @decoding = Array.new(shape.size, 0)
     @changed = Array.new(shape.size, now)
@@ -226,10 +227,13 @@ class SimServer
       @router.claim_home(plan)
       plan.replica
     end
+    timings = Citron::Timings.new
+    timings.arrived(arrived*1000)
+    timings.enqueued(ticket.enqueued_at)
     ticket.run(choose: choose) do |group|
-      @replicas[plan.move_from].release(plan.slot, plan.key, plan.size) if plan.move_from
+      timings.granted(ticket.wait_ms)
+      timings.moving { @replicas[plan.move_from].release(plan.slot, plan.key, plan.size) } if plan.move_from
       replica = @replicas[group]
-      timings = Citron::Timings.new
       # From its first report on, the replica knows the slot as busy.
       timings.on_progress = ->(_) { @router.release_home(plan) }
       limit = [limit, @shape[group].last - ids.size].min
@@ -245,8 +249,9 @@ class SimServer
       ensure
         decoding(group, -1) if first
       end
-      replica.run(nil, ids, work)
+      replica.run(nil, ids, work, meter: timings)
       t = timings.to_h
+      @accounts << timings.account
       @records << {t: now, key: key, gpu: group, prompt_tokens: ids.size, cached_tokens: t[:cache_n], prefill_tokens: t[:prompt_n],
                    generated_tokens: tokens.size, queue_ms: ticket.wait_ms, first_token_ms: (first-arrived)*1000, duration_ms: (now-arrived)*1000,
                    cache_path: t[:cache_path], cache_reason: t[:cache_reason], cache_diverged_at: t[:cache_diverged_at],
@@ -263,6 +268,7 @@ class SimServer
     @since = now
     @time.each(&:clear)
     @records.clear
+    @accounts.clear
     @crowded = @too_long = 0
     @base = totals
   end

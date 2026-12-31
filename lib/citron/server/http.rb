@@ -48,7 +48,7 @@ module Citron
                    return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
                    res['Content-Type'] = 'text/plain; version=0.0.4; charset=utf-8'
                    store = cache_store
-                   res.body = (store ? store.stats.prometheus(store.occupancy) : +'') + slot_metrics + reply_stats.prometheus + Profile.prometheus
+                   res.body = (store ? store.stats.prometheus(store.occupancy) : +'') + slot_metrics + reply_stats.prometheus + metrics.prometheus + Profile.prometheus
                    return
                  when '/tools' then []
                  when '/dashboard', '/dashboard/'

@@ -21,7 +21,8 @@ module Citron
     # depth counts the requests that may wait while every slot is busy.
     # A ticket whose request never starts waiting (its response was dropped
     # before the body ran) loses its place after claim_timeout seconds.
-    def initialize(slots: 1, depth: 8, poll: 0.25, claim_timeout: 10)
+    # clock: seconds, for #usage only.
+    def initialize(slots: 1, depth: 8, poll: 0.25, claim_timeout: 10, clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })
       @groups = Array(slots)
       raise ArgumentError, 'slots must be positive' unless !@groups.empty? && @groups.all? { |n| n.is_a?(Integer) && n.positive? }
       raise ArgumentError, 'queue depth must be nonnegative' if depth.negative?
@@ -33,14 +34,39 @@ module Citron
       @changed = ConditionVariable.new
       @closed = false
       @hold_ms = nil
+      @clock = clock
+      @counted_at = clock.call
+      @slot_seconds, @busy_seconds, @full_seconds = Array.new(3) { Array.new(@groups.size, 0.0) }
+      @all_full_seconds = @queue_seconds = 0.0
+      @queue_peak = 0
+    end
+
+    # How full the slots were since the start, in seconds that only grow, so
+    # that the difference of two readings is exact for the time between:
+    #   slot_seconds       slots in service or still in use, summed over time,
+    #                      for each group: what busy_slot_seconds is a part of
+    #   busy_slot_seconds  slots in use, summed over time, for each group
+    #   full_seconds       time with every slot of a group in use
+    #   all_full_seconds   time with no free slot in any group in service
+    #   queue_seconds      waiting requests, summed over time
+    # and queue_peak, the most that waited at once since a reading with
+    # reset: true.
+    def usage(reset: false)
+      @lock.synchronize do
+        count_time
+        {slot_seconds: @slot_seconds.dup, busy_slot_seconds: @busy_seconds.dup, full_seconds: @full_seconds.dup,
+         all_full_seconds: @all_full_seconds, queue_seconds: @queue_seconds, queue_peak: @queue_peak}.tap { @queue_peak = waiting if reset }
+      end
     end
 
     # Refuse new requests and send the waiting ones away with Closed;
     # requests that hold a slot keep it until they finish.
     def close
       @lock.synchronize do
-        @closed = true
-        @waiting.clear
+        change do
+          @closed = true
+          @waiting.clear
+        end
         @changed.broadcast
       end
     end
@@ -90,7 +116,7 @@ module Citron
         raise Unavailable, 'no GPU is available' if @disabled.all?
         raise Full, 'request queue is full' if @waiting.size >= free_slots + @depth
         ticket = Ticket.new(self, passable)
-        @waiting << ticket
+        change { @waiting << ticket }
         ticket
       end
     end
@@ -105,7 +131,7 @@ module Citron
         raise Unavailable, 'no GPU is available' if @disabled.all?
         # Passable: it may wait for one GPU while another has a slot free.
         front = Ticket.new(self, true, ticket)
-        @waiting.insert(@waiting.index { |other| !other.again } || @waiting.size, front)
+        change { @waiting.insert(@waiting.index { |other| !other.again } || @waiting.size, front) }
         # Those behind it see their new place.
         @changed.broadcast
         front
@@ -119,15 +145,7 @@ module Citron
     # Requests that wait: those in line, less the ones that can start now. One
     # that turned down the free slots waits (for a GPU that still loads, or a
     # looped place), and so do those that may not pass it.
-    def queued
-      @lock.synchronize do
-        free, blocked = free_slots, false
-        @waiting.count do |ticket|
-          blocked ||= ticket.held && !ticket.passable
-          blocked || ticket.held || (free -= 1).negative?
-        end
-      end
-    end
+    def queued = @lock.synchronize { waiting }
 
     # Seconds until a slot is free for one more request, roughly: the line
     # ahead of it at the pace that slots were freed lately. nil before any
@@ -155,7 +173,7 @@ module Citron
     # Requests there keep their slots until they end.
     def disable(group)
       @lock.synchronize do
-        @disabled[group] = true
+        change { @disabled[group] = true }
         @changed.broadcast
       end
     end
@@ -163,7 +181,7 @@ module Citron
     # Put a group back in service.
     def enable(group)
       @lock.synchronize do
-        @disabled[group] = false
+        change { @disabled[group] = false }
         reconsider
       end
     end
@@ -176,7 +194,7 @@ module Citron
 
     def cancel(ticket)
       @lock.synchronize do
-        @changed.broadcast if @waiting.delete(ticket)
+        @changed.broadcast if change { @waiting.delete(ticket) }
       end
     end
 
@@ -189,13 +207,44 @@ module Citron
         held = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
         @lock.synchronize do
           @hold_ms = @hold_ms ? 0.9*@hold_ms + 0.1*held : held
-          @free[group] += 1
+          change { @free[group] += 1 }
           reconsider
         end
       end
     end
 
     private
+
+    # Count the time up to a change of the slots or the line, then make it.
+    def change
+      count_time
+      yield.tap { @queue_peak = [@queue_peak, waiting].max }
+    end
+
+    # The slots and the line were as they are since the last call.
+    def count_time
+      now = @clock.call
+      seconds, @counted_at = now-@counted_at, now
+      return unless seconds.positive?
+      @groups.each_with_index do |slots, g|
+        busy = slots-@free[g]
+        @slot_seconds[g] += (@disabled[g] ? busy : slots)*seconds
+        @busy_seconds[g] += busy*seconds
+        @full_seconds[g] += seconds if @free[g].zero?
+      end
+      @all_full_seconds += seconds if free_slots.zero? && !@disabled.all?
+      @queue_seconds += waiting*seconds
+    end
+
+    # See #queued.
+    def waiting
+      return 0 if @waiting.empty?
+      free, blocked = free_slots, false
+      @waiting.count do |ticket|
+        blocked ||= ticket.held && !ticket.passable
+        blocked || ticket.held || (free -= 1).negative?
+      end
+    end
 
     def free_slots = @free.each_index.sum { |g| @disabled[g] ? 0 : @free[g] }
 
@@ -231,14 +280,16 @@ module Citron
           raise Cancelled, 'request was withdrawn from the queue' unless ahead
           raise Unavailable, 'no GPU is available' if @disabled.all?
           if turn?(ahead) && (group = pick(choose))
-            @waiting.delete_at(ahead)
-            @free[group] -= 1
+            change do
+              @waiting.delete_at(ahead)
+              @free[group] -= 1
+            end
             ticket.wait_ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - ticket.enqueued_at
             @changed.broadcast
             return group
           end
           if turn?(ahead) && free_slots.positive?
-            ticket.held = true
+            change { ticket.held = true } unless ticket.held
             if ticket.passable && !ticket.declined
               ticket.declined = true
               @changed.broadcast
@@ -268,7 +319,8 @@ module Citron
 
     def drop_unclaimed
       now = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
-      @waiting.reject! { |t| !t.claimed && now - t.enqueued_at > @claim_timeout }
+      late = @waiting.select { |t| !t.claimed && now - t.enqueued_at > @claim_timeout }
+      change { @waiting -= late } unless late.empty?
     end
   end
 end

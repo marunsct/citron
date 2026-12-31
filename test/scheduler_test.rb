@@ -44,6 +44,51 @@ class SchedulerTest < Minitest::Test
     refute s.enqueue.passable
   end
 
+  def test_usage_adds_up_the_time_slots_were_taken_and_requests_waited
+    time = 100.0
+    s = Citron::Scheduler.new(slots: [1, 2], depth: 8, poll: 0.01, clock: -> { time })
+    gates = Array.new(5) { Queue.new }
+    threads = []
+    # Holds a slot of group until its gate opens.
+    hold = lambda do |i, group|
+      ticket = s.enqueue
+      threads << Thread.new { ticket.run(choose: ->(free) { group if free.to_h.key?(group) }) { gates[i].pop } }
+    end
+    time += 5
+    hold.(0, 0)
+    wait_until { s.active == 1 }
+    time += 10 # one slot of group 0
+    hold.(1, 1)
+    hold.(2, 1)
+    wait_until { s.active == 3 }
+    time += 100 # all three
+    hold.(3, 1)
+    hold.(4, 1)
+    wait_until { s.queued == 2 }
+    assert_equal 2, s.usage[:queue_peak]
+    time += 1000 # and two waiting
+    gates[1] << :go
+    wait_until { s.queued == 1 }
+    time += 10_000 # and one
+    s.disable(0)
+    time += 100_000 # the only GPU left is full
+    used = s.usage(reset: true)
+    assert_equal({slot_seconds: [111_115.0, 222_230.0], busy_slot_seconds: [111_110.0, 222_200.0], full_seconds: [111_110.0, 111_100.0], all_full_seconds: 111_100.0,
+                  queue_seconds: 112_000.0, queue_peak: 2}, used)
+    # The peak starts again from those that wait still.
+    assert_equal 1, s.usage[:queue_peak]
+    [0, 2, 3, 4].each { |i| gates[i] << :go }
+    threads.each(&:join)
+    assert_equal 0, s.usage(reset: true).then { s.usage[:queue_peak] }
+    time += 1
+    assert_equal used.slice(:queue_seconds, :busy_slot_seconds), s.usage.slice(:queue_seconds, :busy_slot_seconds)
+    # Out of service and empty, the slots of group 0 are not there to be used.
+    assert_equal [used[:slot_seconds][0], used[:slot_seconds][1]+2], s.usage[:slot_seconds]
+    s.disable(1)
+    time += 1
+    assert_equal used[:all_full_seconds], s.usage[:all_full_seconds]
+  end
+
   def test_runs_in_arrival_order_one_at_a_time
     s = Citron::Scheduler.new(depth: 8, poll: 0.01)
     gate = Queue.new

@@ -124,6 +124,15 @@ module Citron
         out
       end
 
+      # Batched steps and batch speculation rounds by how many requests
+      # shared one: {1 => n, 2 => n, ...}.
+      def rows(sections)
+        sections.each_with_object({}) do |(name, (n, _)), out|
+          rows = name == 'step/alone' ? 1 : name[/\A(?:step\/rows|speculate) (\d+)(?:x\d+)?\z/, 1]&.to_i or next
+          out[rows] = out.fetch(rows, 0) + n
+        end.sort.to_h
+      end
+
       # Prometheus text for GET /metrics.
       def prometheus
         threads = lifetime

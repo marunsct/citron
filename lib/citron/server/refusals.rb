@@ -7,8 +7,10 @@ module Citron
     # What is known of a completion request before it has a place in line.
     #   id         its name in replies, the X-Request-Id header and the logs
     #   client_id  the client's own name for it, from its X-Request-Id
+    #   at         when it arrived: seconds of the monotonic clock
+    #   label      what the client wants to find it by (Completion#label_of)
     #   tracked    whether Completion#untrack records how it ends
-    Call = Struct.new(:id, :client_id, :at, :parse_ms, :prompt_tokens, :key, :stream, :tracked, keyword_init: true)
+    Call = Struct.new(:id, :client_id, :at, :parse_ms, :prompt_tokens, :key, :stream, :label, :tracked, keyword_init: true)
 
     # Requests turned away: counted, and recorded like the ones that ran, so
     # that "the server was too small" shows up somewhere.
@@ -34,9 +36,10 @@ module Citron
       def refuse(call, status, code)
         return if call.nil? || call.tracked
         count_refusal(code)
+        metrics.refused
         return unless log_refusal?
-        request_log.add({id: call.id, client_id: call.client_id, status: 'refused', refusal: code, http: status, stream: call.stream,
-                         key: key_name(call.key), prompt_tokens: call.prompt_tokens,
+        request_log.add({v: RequestLog::VERSION, id: call.id, client_id: call.client_id, status: 'refused', refusal: code, http: status, stream: call.stream,
+                         key: key_name(call.key), label: call.label, prompt_tokens: call.prompt_tokens,
                          parse_ms: call.parse_ms || ((monotonic - call.at) * 1000).round}.compact)
       rescue StandardError
         nil

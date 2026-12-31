@@ -63,6 +63,7 @@ class FakeEngine
     request.reply = @reply.respond_to?(:call) ? @reply.call(request) : @reply
     @requests << request
     error, after = @failures.delete(number)
+    timings.slot = 0 if timings
     prefill(request, timings, pause)
     raise error if error && after.zero?
     request.reply.first(limit).each_with_index do |id, i|

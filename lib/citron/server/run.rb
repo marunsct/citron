@@ -45,6 +45,7 @@ module Citron
         answered = +'' if guided&.schema
         emit = proc do |s|
           if field == :content && !s.empty?
+            timings.answering unless written
             written = true
             answered << s if answered
           end
@@ -57,6 +58,7 @@ module Citron
         # Whether a call did not parse or, in a guided reply, does not fit.
         broken_call = false
         make = lambda do |call, result|
+          timings.answering
           reply.calls[result] += 1
           broken_call ||= !conversation.fits?(call) if guided
           yield :tool_calls, [call.merge(index: calls)]
@@ -170,6 +172,7 @@ module Citron
             elsif id == @tool_start && conversation&.callable?
               output.finish
               output = Output.new(stops, &emit)
+              timings.answering
               call_bytes = +''.b
             else
               throw :stop, 'stop' unless output.write(Vocab.piece(@vocab,id))
