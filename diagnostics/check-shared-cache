@@ -1,0 +1,82 @@
+#!/usr/bin/env ruby
+# Does a conversation that starts from a pinned opening get the logits that a
+# cold prefill gives, and how much is prefilled for that? An opening is pinned
+# as citron.cache_pin does and an agent starts from it; a second conversation
+# parts from another one, whose opening the server then pins itself; and two
+# agents start at once, where the second waits for the first to read what they
+# share (--hold-openings). With --looped, the same with three passes.
+# Compares the 64 top logits bit for bit, on the grid of --stable-prefill.
+#
+#   diagnostics/check-shared-cache [--gpu N] [--draft D] [--looped ADAPTER] MODEL.gguf
+require 'optparse'
+require_relative '../lib/citron/prompt_cache'
+
+GRID = Citron::PromptCache::FINE_SPACING
+gpu, draft, looped = nil, nil, nil
+OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf"
+  opts.on('--gpu N', Integer) { |v| gpu = v }
+  opts.on('--draft FILE') { |v| draft = v }
+  opts.on('--looped FILE') { |v| looped = v }
+end.parse!
+path = ARGV.shift or abort 'model required'
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+source = Citron::Vocab.tokens(vocab, Dir[File.expand_path('../lib/citron/*.rb', __dir__)].sort.map { |f| File.read(f) }.join)
+abort "need 60000 tokens of text, have #{source.size}" if source.size < 60_000
+sampling = Citron::Sampling.new(temperature: 0)
+$stdout.sync = true
+
+cache = Citron::PromptCache.new(model, vocab, 45_056, draft: draft, gpu_index: gpu, sessions: 16, ram_mib: 16_384, slots: 2, pins: 8,
+                                stable: GRID, hold: 60, looped: looped, loop_context: (45_056 if looped))
+failed = false
+# How the cache served a request, whatever others do meanwhile.
+Served = Struct.new(:cache_outcome) do
+  def start_prompt(*) = nil
+  def advance_prompt(*) = nil
+  def finish_prompt = nil
+end
+(looped ? [1, 3] : [1]).each do |loops|
+  # Prefill, then the likeliest next tokens as (id, logit) pairs.
+  prefill = lambda do |ids, key, reuse = true, **options|
+    served = Served.new
+    cache.generate(ids, 0, sampling: sampling, seed: 1, reuse: reuse, key: key, loops: loops, timings: served, **options)
+    row = cache.instance_variable_get(:@target).step(ids.last)
+    cache.instance_variable_get(:@drafter)&.inject(ids.size-1, 1)
+    [row.unpack('L<e'*(row.bytesize/8)), served.cache_outcome]
+  end
+  cold = {}
+  report = lambda do |name, (warm, outcome), prompt, *paths|
+    cold[prompt] ||= prefill.(prompt, 'cold', false).first
+    good = warm == cold[prompt] && paths.include?(outcome.path)
+    failed ||= !good
+    puts format('%d passes  %-28s from %-6s %s', loops, name, outcome.path, good ? 'SAME' : "FAILED (expected #{paths.join(' or ')}, same logits: #{warm == cold[prompt]})")
+  end
+
+  opening = source[0, 20_000]
+  cache.generate(opening + [source[0]], 0, sampling: sampling, seed: 1, reuse: true, key: nil, loops: loops, pin: opening.size)
+  pinned = cache.outcome.pinned
+  puts "#{loops} passes  pinned #{pinned} of #{opening.size} tokens"
+  failed ||= pinned != opening.size / GRID * GRID
+  agent = opening + source[45_000, 3000]
+  report.('an agent starts', prefill.(agent, 'agent'), agent, 'pin')
+
+  second = source[20_000, 12_000]
+  first, other, third = [48_000, 50_000, 52_000].map { |from| second + source[from, 2000] }
+  prefill.(first, 'first')
+  report.('a conversation parts', prefill.(other, 'other'), other, 'none', 'shared')
+  report.('a third one starts', prefill.(third, 'third'), third, 'pin')
+
+  # A looped request has the only place for one, so nobody waits for it.
+  next if loops > 1
+  twins = [54_000, 56_000].map { |from| source[33_000, 12_000] + source[from, 1500] }
+  results = []
+  fibers = twins.each_with_index.map do |ids, i|
+    Fiber.new { results[i] = prefill.(ids, "twin#{i}", pause: ->(_ = nil) { Fiber.yield }) }
+  end
+  fibers.each { |fiber| fiber.resume if fiber.alive? } while fibers.any?(&:alive?)
+  twins.zip(results, %w[none pin]).each_with_index { |(ids, result, from), i| report.("twin #{i+1} of 2 at once", result, ids, from) }
+end
+cache.close
+puts failed ? 'FAILED' : 'passed'
+exit(failed ? 1 : 0)
