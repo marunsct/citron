@@ -67,6 +67,11 @@ class GpuSysfsTest < Minitest::Test
     sysfs = GpuSysfs.new(root: @root, devices: -> { devices })
     assert_equal({1 => second, nil => File.join(@root, CARD)}, sysfs.locate([1, nil]))
     assert_equal 'pci', sysfs.matched
+    # The processor's own GPU may have no address, and is not asked about.
+    devices.unshift({index: 0})
+    assert_equal({1 => second, 2 => File.join(@root, CARD)}, sysfs.locate([1, 2]))
+    assert_equal 'pci', sysfs.matched
+    devices.shift
     devices.each { |d| d.delete(:pci) }
     assert_equal({1 => File.join(@root, CARD), 2 => second, 7 => nil}, sysfs.locate([1, 2, 7]))
     assert_equal 'order', sysfs.matched

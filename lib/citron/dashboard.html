@@ -95,7 +95,7 @@ table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nu
 th, td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
 th { font-weight: 600; color: var(--ink-2); font-size: 12.5px; border-bottom-color: var(--line); background: var(--card); }
 th:first-child, td:first-child { padding-left: 0; } th:last-child, td:last-child { padding-right: 0; }
-.l { text-align: left; } td.wrap { white-space: normal; min-width: 14em; }
+.l { text-align: left; } td.words { white-space: normal; } td.wrap { white-space: normal; min-width: 14em; }
 thead th { white-space: normal; vertical-align: bottom; } /* only where there is no room */
 tbody th { font-weight: 400; color: var(--ink); font-size: 13px; border-bottom-color: var(--grid); }
 table.slim th, table.slim td { padding-left: 6px; padding-right: 6px; } table.slim .meter { width: 48px; } table.slim .name { max-width: 18ch; }
@@ -173,6 +173,7 @@ dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: f
   table.stack tr { border-bottom: 1px solid var(--line); padding: 6px 0; } table.stack td, table.stack tbody th { display: flex; justify-content: space-between; gap: 12px; border: 0; padding: 2px 0; white-space: normal; text-align: right; }
   table.stack td::before, table.stack tbody th::before { content: attr(data-label); color: var(--ink-2); text-align: left; flex: none; } table.stack td:empty, table.stack .wide { display: none; }
   table.stack td.full { display: block; } table.stack td.full::before { content: none; }
+  #percentiles th { white-space: normal; } #percentiles td { padding-left: 5px; padding-right: 5px; } #percentiles td:last-child { padding-right: 0; }
   .tall { max-height: none; } .brief { max-width: none; }
   /* The slots stay one line each, without the last two columns. */
   table.slim th, table.slim td { padding: 5px 5px; white-space: normal; } table.slim :is(th, td):nth-child(n+6), table.slim .meter { display: none; } table.slim .name { max-width: 14ch; }
@@ -779,7 +780,7 @@ dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: f
     const d = s.decode_per_second, times = [['To the first token', s.first_token_ms], ['To the first token of the answer', s.first_content_ms], ['In all', s.duration_ms], ['Waiting for a slot', s.queue_ms],
       ['Reply, tokens per second', d ? `${num(d.p50)} in the middle, ${num(d.p10)} for the slowest tenth, ${num(d.p90)} for the fastest` : '–'],
       ['All replies together', `${num(s.generated_per_second)} tokens per second, ${s.generated_tokens ? pct(s.reasoning_tokens / s.generated_tokens, 0) : '–'} of them reasoning`]];
-    rows($('percentiles'), times, r => r[0], ([label, q]) => [{value: label, class: 'l', tag: 'th'}, ...(typeof q === 'string' ? [{value: q, span: 4}] : ['p50', 'p90', 'p95', 'max'].map(k => q ? secs(q[k]) : '–'))]);
+    rows($('percentiles'), times, r => r[0], ([label, q]) => [{value: label, class: 'l', tag: 'th'}, ...(typeof q === 'string' ? [{value: q, span: 4, class: 'words'}] : ['p50', 'p90', 'p95', 'max'].map(k => q ? secs(q[k]) : '–'))]);
 
     const share = w.time_share;
     redraw($('share'), [share, !!s.requests], () => (share ? [parts(termParts(share)), el('ul', {class: 'parts'}, Object.keys(TERMS).filter(k => share[k] >= 0.0005 || !['lost', 'move'].includes(k)).map(k => el('li', {}, swatch(TERMS[k][1]), TERMS[k][0], el('b', {}, pct(share[k])))))]

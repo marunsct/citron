@@ -22,12 +22,14 @@ module Citron
     # stands for the GPU that a server without --gpu uses.
     def locate(indexes)
       list = @devices.call
-      by_order = list.all? { |device| device[:pci] } ? nil : cards
+      places = indexes.to_h { |index| [index, list.index { |device| index ? device[:index] == index : device[:preferred] }] }
+      # Another device without an address, such as the processor's own GPU,
+      # says nothing about these.
+      by_order = cards unless places.each_value.all? { |at| at.nil? || list[at][:pci] }
       @matched = by_order ? 'order' : 'pci'
       # Order says nothing if the two lists are not of the same cards.
       by_order = nil if by_order && by_order.size != list.size
-      indexes.to_h do |index|
-        at = list.index { |device| index ? device[:index] == index : device[:preferred] }
+      places.to_h do |index, at|
         address = at && (by_order ? by_order[at] : list[at][:pci])
         [index, address && File.join(@root, address)]
       end
