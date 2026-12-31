@@ -226,12 +226,12 @@ class ServerBootTest < Minitest::Test
       Citron::PromptCache.stub(:new, make) do
         ServerRig.quietly do
           Citron::Server.new(ServerRig::VOCAB, context_size: 8192, parallel: 2, pin_prefixes: 8, stable_prefill: 512,
-                             batch_speculate: true, cache_sessions: 16).close
+                             batch_speculate: true, cache_sessions: 16, hold_openings: 20.0).close
         end
       end
     end
     capacity, options = seen
-    assert_equal [4096, 2, 8, 512, true, 16], [capacity, *options.values_at(:slots, :pins, :stable, :batch_speculate, :sessions)]
+    assert_equal [4096, 2, 8, 512, true, 16, 20.0], [capacity, *options.values_at(:slots, :pins, :stable, :batch_speculate, :sessions, :hold)]
     assert_nil options[:prefill_turn]
   end
 

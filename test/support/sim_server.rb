@@ -166,7 +166,7 @@ class SimServer
   # slot schedulers and the prompt caches, by the names they have there.
   def initialize(shape, costs: SimCosts.new, draft: true, batch_speculate: true, stable: 2048, pins: 8, sync: true, cache_mib: 40_960,
                  sessions: 16, protect: true, queue_depth: 8, quantum: 32, reserve: Citron::Router::REPLY_ROOM, seed: 0,
-                 age_limit: 30, reserve_slots: 0, prefill_turn: nil)
+                 age_limit: 30, reserve_slots: 0, prefill_turn: nil, hold: 0)
     @shape, @quantum, @queue_depth, @reserve = shape, quantum, queue_depth, reserve
     # No request is refused here: #crowded counts those a server would refuse.
     @scheduler = Citron::Scheduler.new(slots: shape.map(&:first), depth: 1_000_000, age_limit: age_limit, reserve: reserve_slots)
@@ -176,7 +176,7 @@ class SimServer
     @replicas = shape.each_with_index.map do |(slots, capacity), gpu|
       cache = Citron::PromptCache.new(@targets[gpu], nil, capacity, draft: (seed if draft), gpu_index: gpu, sessions: sessions*shape.size, store: @store,
                                       slots: slots, sync: sync, batch_speculate: draft && batch_speculate, pins: pins, stable: stable || nil, protect: protect,
-                                      prefill_turn: prefill_turn)
+                                      prefill_turn: prefill_turn, hold: hold)
       idle = -> { cache.sync_step } if sync
       Citron::Replica.new(gpu, cache, SimServer.fibers { Citron::SlotScheduler.new(slots, quantum: quantum, name: "sim#{gpu}", idle: idle) }, gpu_index: gpu, capacity: capacity)
     end

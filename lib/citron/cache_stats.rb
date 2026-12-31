@@ -46,14 +46,16 @@ module Citron
     # history: tokens of the history the prompt was compared with; cause
     # (CacheMiss::CAUSES) and part say what changed; lost: tokens prefilled
     # that the cache would have served had it not; pinned: where the request
-    # asked for a pin, the tokens it holds (0: there is none).
-    Outcome = Struct.new(:path, :reason, :diverged_at, :restored_at, :recomputed, :discarded, :history, :cause, :part, :lost, :pinned) do
+    # asked for a pin, the tokens it holds (0: there is none); held: the
+    # milliseconds it waited for another request to read an opening they share.
+    Outcome = Struct.new(:path, :reason, :diverged_at, :restored_at, :recomputed, :discarded, :history, :cause, :part, :lost, :pinned, :held) do
       def to_h
         h = {cache_path: path, cache_reason: reason}
         h.merge!(cache_diverged_at: diverged_at, cache_restored_at: restored_at) if diverged_at
         h.merge!(cache_cause: cause, cache_lost_tokens: lost.to_i) if cause
         h[:cache_part] = part if part
         h[:cache_pinned_tokens] = pinned if pinned
+        h[:cache_held_ms] = held if held
         h
       end
 
@@ -97,6 +99,9 @@ module Citron
       return unless key
       @lock.synchronize { @in_flight.delete(key) if (@in_flight[key] -= 1) <= 0 }
     end
+
+    # Whether more than one request with key is running.
+    def several?(key) = @lock.synchronize { @in_flight.fetch(key, 0) > 1 }
 
     # Headers remembered per key: one for each agent that shares it, mostly.
     HEADERS = 4
@@ -198,7 +203,7 @@ module Citron
          evictions: @evictions.dup,
          lost_tokens: @lost.except('none'), duplicate_opening_tokens: @duplicated.dup,
          divergences: c[:divergences], divergence_discarded_tokens: c[:discarded_tokens],
-         key_busy: c[:key_busy], shared_restores: c[:shared_restores], opening_pins: c[:opening_pins],
+         key_busy: c[:key_busy], shared_restores: c[:shared_restores], opening_pins: c[:opening_pins], opening_holds: c[:opening_holds],
          generation: {prefill_seconds: (c[:prefill_ms]/1000.0).round(3), decode_seconds: (c[:decode_ms]/1000.0).round(3),
                       tokens: c[:generated_tokens], reasoning_tokens: c[:reasoning_tokens], budget_ends: c[:budget_ends]},
          **(store ? {store: store} : {})}
@@ -240,6 +245,8 @@ module Citron
               'Openings copied from a parked conversation that stays in the store.', [[{}, h[:shared_restores]]])
       metric.('prompt_cache_opening_pins_total', 'counter',
               'Pins made where two conversations with different keys stop sharing their opening.', [[{}, h[:opening_pins]]])
+      metric.('prompt_cache_opening_holds_total', 'counter',
+              'Requests that waited for another one to read the opening they share (--hold-openings).', [[{}, h[:opening_holds]]])
       g = h[:generation]
       metric.('prefill_seconds_total', 'counter', 'Seconds requests spent reading their prompts.', [[{}, g[:prefill_seconds]]])
       metric.('decode_seconds_total', 'counter', 'Seconds requests spent generating, from their first token to their last.',
