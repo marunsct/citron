@@ -39,12 +39,14 @@ module Citron
       end
 
       # POST /apply-template: the prompt that a chat request becomes. It takes
-      # the messages, tools, tool_choice and effort of one.
+      # the messages, tools, tool_choice, effort and response_format of one.
       def apply_template(req, res)
         data = posted(req, res) or return
         data = data.compact
         effort, header_effort = efforts(data, data['prompt_cache_key'])
         chat = Chat.new(data['messages'], data.fetch('tools', []), data.fetch('tool_choice', 'auto'), keep_tools: stable_header?)
+        format = data['response_format']
+        chat.answer_schema = Guided::Request.schema(format) if @guided_output && format.is_a?(Hash)
         prompt = chat.prompt(Sampling.new(reasoning: effort, header_effort: header_effort))
         # Without the marks that set the messages' text apart.
         res.body = JSON.generate(prompt: prompt.b.delete(Chat::OPEN + Chat::CLOSE).force_encoding(Encoding::UTF_8))

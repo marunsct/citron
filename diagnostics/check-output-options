@@ -36,6 +36,7 @@ post = lambda do |body|
   [reply.code.to_i, JSON.parse(reply.body)]
 end
 metrics = -> { Net::HTTP.get(URI("#{url || "http://127.0.0.1:#{port}"}/metrics")) }
+logged = []
 serve = lambda do |*flags, &work|
   log = File.join(Dir.tmpdir, "citron-output-check-#{flags.size}.log")
   pid = Process.spawn(File.join(root, 'bin/citron'), '--listen', "127.0.0.1:#{port}", '--model', model, *extra, *flags, out: log, err: log)
@@ -49,6 +50,8 @@ serve = lambda do |*flags, &work|
 ensure
   Process.kill('TERM', pid) rescue nil
   Process.wait(pid) rescue nil
+  # Where in its format a reply could not go on.
+  logged.concat(File.foreach(log).grep(/guided output failed/)) if log && File.exist?(log)
 end
 
 source = File.readlines(File.join(root, 'lib/citron/scheduler.rb')).first(120).join
@@ -74,7 +77,7 @@ TOOL = {type: 'function', function: {name: 'edit_file', strict: true, descriptio
 }}}.freeze
 failures = []
 guided = lambda do
-  forced = fallbacks = 0
+  guided_replies = forced = fallbacks = 0
   rounds.times do |round|
     # Alone in the first half of the rounds, then beside each other.
     Array.new(round < rounds/2 ? 1 : 4) do |i|
@@ -90,13 +93,14 @@ guided = lambda do
       kind, report = body.key?(:tools) ? 'tool call' : 'JSON', reply.dig('citron', 'guided')
       next failures << "#{kind}: #{code} #{reply['error']}" unless code == 200
       next failures << "#{kind}: not valid (#{reply.dig('choices', 0, 'finish_reason')})" unless report['valid']
+      guided_replies += 1
       forced += report['forced']
       fallbacks += report['fallbacks']
       message = reply.dig('choices', 0, 'message')
       body.key?(:tools) ? message['tool_calls'].each { |call| JSON.parse(call.dig('function', 'arguments')) } : JSON.parse(message['content'])
     end
   end
-  puts "  #{forced} tokens written because no candidate fitted, #{fallbacks} fallbacks"
+  puts "  #{guided_replies} guided replies, #{forced} tokens written because no candidate fitted, #{fallbacks} fallbacks"
   # Short limits, where unguarded reasoning often leaves no answer.
   4.times do |i|
     code, reply = post.({messages: [{role: 'user', content: 'How many primes are there below 200? Answer with the number.'}], max_tokens: 200, seed: i})
@@ -119,5 +123,6 @@ else
   end
 end
 failures.each { |failure| puts "FAIL #{failure}" }
+puts logged
 puts 'ok' if failures.empty?
 exit failures.empty?

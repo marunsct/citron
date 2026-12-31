@@ -77,6 +77,8 @@ With `--guided-output` these requests are held to a format while they are sample
 
 Only the answer is guided, never the reasoning. A request with a JSON answer or a required call also gets the thinking guard, since a reply that ends in its reasoning has no answer. Where a tool says `strict`, the calls of the request's other tools are held to the form too, not to their whole schemas. Without the flag, `response_format` is refused as before and `strict` has no effect.
 
+The model is told the format too: the prompt ends with a short system turn that holds the schema, or asks for a JSON object. Without it, a model that is held to names it never saw keeps reaching for others. You need not repeat the schema in your messages. It comes last, so that the conversation before it stays in the cache; the next turn reads the last reply again. Tools are in the prompt anyway.
+
 The reply says how it went, next to `usage` (in a stream, in the chunk with the `finish_reason`):
 
 ```json
@@ -90,7 +92,8 @@ The reply says how it went, next to `usage` (in a stream, in the chunk with the 
 The GPU returns the 64 likeliest tokens of each step, and Citron picks among those that fit. Where none fits:
 
 1. If only one text can come next, such as the name of the last required property, that text is written. `forced` counts its tokens.
-2. Otherwise the request fails: `500` with code `guided_output_failed`, or an error event with that code in a stream, whose text so far is not a valid answer. It is not run again, and says nothing against the GPU. With `--guided-fallback relax`, the model goes on unguided instead; `fallbacks` is then 1 and `valid` is `false`.
+2. If only the form is open, it goes on in the schema's order: the next required property, else the end of the object, list or call. These tokens count as `forced` too. No value is ever made up.
+3. Otherwise, where the model would have to choose a value (one of an `enum`, a number, one of several types), the request fails: `500` with code `guided_output_failed`, or an error event with that code in a stream, whose text so far is not a valid answer. It is not run again, and says nothing against the GPU. With `--guided-fallback relax`, the model goes on unguided instead; `fallbacks` is then 1 and `valid` is `false`.
 
 So this is not a proof that every request succeeds, as an engine that sees all tokens could give. Watch `citron_guided_total{kind,result}` and `citron_guided_fallback_total{reason}`.
 

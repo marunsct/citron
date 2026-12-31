@@ -68,16 +68,17 @@ module Citron
 
       # The parameters of one tool.
       class Grammar
-        FINISH = Literal.of('</function>')
-        CLOSING = Literal.of(CLOSE)
+        FINISH = Literal.of('</function>', Guided::CLOSING)
+        # After FINISH and the next parameter, since text may hold it too.
+        CLOSING = Literal.of(CLOSE, Guided::COMMA)
         NEWLINE = Literal.of("\n")
-        OTHER = Literal.of(OPEN)
+        OTHER = Literal.of(OPEN, NEVER)
 
         def initialize(tool)
           record = tool.parameters
           @names = record.properties.keys
           @needed = record.required.sum { |name| 1 << @names.index(name) }
-          @openings = @names.map { |name| Literal.of("#{OPEN}#{name}>") }
+          @openings = @names.each_with_index.map { |name, i| Literal.of("#{OPEN}#{name}>", record.rank(i)) }
           @values = record.properties.values.map { |node| spellings(node) }
           if record.additional
             @other = Json::OtherName.new(@names, '>')

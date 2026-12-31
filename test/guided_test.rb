@@ -212,6 +212,59 @@ class GuidedTest < Minitest::Test
     assert_equal [1, nil], [guided.report.forced, guided.report.failed]
   end
 
+  # What only the order of the properties leaves open is no reason to fail.
+  def test_structure_goes_on_where_no_candidate_fits
+    lead = ->(schema, text) { json(schema).advance(text).lead }
+    schema = {'type' => 'object', 'additionalProperties' => false, 'required' => %w[late early], 'properties' => {
+      'extra' => {'type' => 'number'}, 'early' => {'type' => 'integer'}, 'late' => {'type' => 'array', 'items' => {'enum' => %w[low high]}}, 'last' => {'type' => 'string'}
+    }}
+    assert_equal '"early"', lead.(schema, '{'), 'a required one, in the order of the schema'
+    assert_equal '"late"', lead.(schema, '{"early": 3, ')
+    assert_equal 'arly"', lead.(schema, '{"e')
+    assert_equal ']', lead.(schema, '{"late": ["low"')
+    assert_equal ',', lead.(schema, '{"early": -12'), 'a number ends where nothing makes it longer'
+    assert_equal '}', lead.(schema, '{"early": 1, "late": []')
+    assert_equal '"extra"', lead.(schema, '{"early": 1, "late": [], ')
+    assert_equal '\\', lead.(schema, '{"last": "\\')
+    # No value is made up, and no name.
+    ['{"early": ', '{"early": -', '{"extra": 1.', '{"late": [', '{"late": ["', '{"last": "a', '{"last": "\\u00'].each { |text| assert_nil lead.(schema, text), text }
+    open = {'type' => 'object', 'properties' => {'a' => {'type' => 'integer'}}}
+    assert_equal '}', lead.(open, '{')
+    assert_equal '"a"', lead.(open, '{"b": 1, ')
+    assert_nil lead.(open, '{"a": 1, ')
+    # Calls alike.
+    call = request(conversation).plan.call
+    assert_nil call.advance('<function=').lead
+    after = ->(text) { call.advance("<function=edit>\n#{text}").lead }
+    assert_equal '<parameter=path>', after.('')
+    assert_equal '<parameter=count>', after.("<parameter=path>\nx\n</parameter>\n")
+    assert_equal '</function>', after.("<parameter=path>\nx\n</parameter>\n<parameter=count>\n1\n</parameter>\n")
+    assert_equal '</parameter>', after.("<parameter=count>\n12")
+  end
+
+  # Values from a model, everything else against its will: whatever the
+  # schema, the reply is finished and valid.
+  def test_a_model_that_knows_no_name_of_the_schema_still_answers
+    random = Random.new(9)
+    [PERSON, {'type' => 'array', 'items' => PERSON.except('$defs'), **PERSON.slice('$defs')}].each do |schema|
+      60.times do
+        state, text = json(schema), ''.b
+        until state.complete?
+          bytes = state.forced
+          bytes = state.lead.to_s if bytes.empty?
+          if bytes.empty?
+            # A value: any byte that may come.
+            bytes = (0..255).map(&:chr).select { |byte| (after = state.advance(byte)) && !after.equal?(state) && !" \n\r\t".include?(byte) }.sample(random: random)
+          end
+          state = state.advance(bytes)
+          text << bytes
+          flunk "no end: #{text}" if text.bytesize > 4000
+        end
+        assert Schema.compile(schema, 'x').valid?(JSON.parse(text.force_encoding('UTF-8').scrub)), text
+      end
+    end
+  end
+
   def test_relax_goes_on_unguided_and_says_so
     guided = json_request(relax: true)
     s = write(state(guided), '{"name": "', 'x"', ',', '"', 'age', '":')

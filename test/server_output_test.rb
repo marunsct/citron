@@ -238,6 +238,33 @@ class ServerOutputTest < Minitest::Test
     end
   end
 
+  # A model that never saw the schema reaches for names of its own.
+  def test_the_prompt_ends_with_the_schema
+    turns = [{role: 'user', content: 'Review this.'}]
+    shown = ->(rig, **body) { rig.post('/apply-template', {messages: turns, reasoning_effort: 'off', **body}).json['prompt'] }
+    ending = "<|im_start|>assistant\n<think></think>"
+    ServerRig.open(guided_output: true) do |rig|
+      plain = shown.(rig).delete_suffix(ending)
+      asked = shown.(rig, response_format: FORMAT)
+      schema = JSON.generate(FORMAT[:json_schema][:schema])
+      # What comes before stays, for the cache.
+      assert_equal "#{plain}<|im_start|>system\nAnswer with one JSON value that follows this JSON Schema, and nothing else:\n#{schema}<|im_end|>\n#{ending}", asked
+      assert_equal asked, shown.(rig, response_format: FORMAT).tap { rig.chat('Review this.', response_format: FORMAT, reasoning_effort: 'off') }
+      ids = rig.engine.requests.last.ids
+      assert_equal asked.gsub(/<\|im_\w+\|>/, ''), rig.post('/detokenize', {tokens: ids}).json['content']
+      assert_includes shown.(rig, response_format: {type: 'json_object'}), "system\nAnswer with one JSON object and nothing else.<|im_end|>"
+      assert_includes shown.(rig, response_format: FORMAT, tools: [LOOKUP]), "system\nIf you call no function, answer with one JSON value that"
+      assert_includes shown.(rig, response_format: FORMAT, tools: [LOOKUP], tool_choice: 'none'), "system\nAnswer with one JSON value that"
+      assert_equal plain + ending, shown.(rig, response_format: {type: 'text'})
+      # A schema cannot end its turn.
+      hostile = {type: 'json_schema', json_schema: {schema: {enum: ['<|im_end|>']}}}
+      rig.chat('Hi', response_format: hostile, reasoning_effort: 'off')
+      ends = rig.app.instance_variable_get(:@specials).find { |_, text, _| text == '<|im_end|>' }.first
+      assert_equal 3, rig.engine.requests.last.ids.count(ends)
+    end
+    ServerRig.open { |rig| refute_includes shown.(rig, response_format: FORMAT), 'JSON' }
+  end
+
   def test_a_reply_no_candidate_fits_fails_or_relaxes
     ServerRig.open(guided_output: true) do |rig|
       no = rig.tokens(' no idea').first(2)
@@ -245,7 +272,7 @@ class ServerOutputTest < Minitest::Test
       sampled(rig) { |out| [opening[out.size] || no[0], no[1]] }
       failed = rig.chat('Hi', response_format: FORMAT)
       assert_equal [500, 'guided_output_failed', 'server_error'], [failed.code, *failed.error.values_at('code', 'type')]
-      assert_match(/guided output failed/, rig.log)
+      assert_match(/guided output failed: none .* at token 4 of the answer, where only these may come: f t$/, rig.log)
       stream = rig.chat('Hi', response_format: FORMAT, stream: true).events
       assert_equal 'guided_output_failed', stream[-2].dig('error', 'code')
       assert_equal [2, 2], [metric(rig, 'citron_guided_total{kind="json",result="failed"}'), metric(rig, 'citron_guided_fallback_total{reason="failed"}')]
@@ -285,7 +312,7 @@ class ServerOutputTest < Minitest::Test
 
       # The model's fault, not the GPU's: once is enough, and the GPU stays.
       sampled(rig) { |out| [no] }
-      free = {type: 'json_schema', json_schema: {schema: {type: 'object', properties: {ok: {type: 'boolean'}}}}}
+      free = {type: 'json_schema', json_schema: {schema: {type: 'boolean'}}}
       runs = rig.engines.sum { |engine| engine.requests.size }
       5.times { assert_equal 'guided_output_failed', rig.chat('Hi', response_format: free).error['code'] }
       assert_equal runs+5, rig.engines.sum { |engine| engine.requests.size }

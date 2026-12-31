@@ -57,8 +57,10 @@ module Citron
     # Where a reply stands in its format: an immutable state, one per token
     # that moves it, held by the Sampling that uses it. It only sees the
     # candidates the GPU returned (the 64 likeliest tokens): where none fits,
-    # what must come next is written if it is certain, and otherwise the reply
-    # fails or goes on unguided (Plan#relax).
+    # what must come next is written if it is certain, or if only the order of
+    # the properties or the end of a list is open (Terminal#lead). Where the
+    # model would have to choose a value, the reply fails or goes on unguided
+    # (Plan#relax).
     #
     # Nothing here may raise into a decode step, which other requests share:
     # a failed reply is ended with an end token and reported in Report#failed.
@@ -99,7 +101,7 @@ module Citron
           @plan.report.relax(@at)
           return pairs
         else
-          @plan.report.failed ||= 'none of the likeliest tokens fits the format'
+          @plan.report.failed ||= "none of the likeliest tokens fits the format at token #{@at+1} of the answer, where only these may come: #{@acceptor.next_bytes}"
           id = @plan.ends.first
         end
         [[id, 0.0]]
@@ -145,12 +147,14 @@ module Citron
         !!(bytes && @acceptor.take(id, bytes))
       end
 
-      # The token that must come next whatever the model prefers, or nil.
+      # The token to go on with whatever the model prefers, or nil.
       def certain
         return @call ? @plan.call_end : @plan.ends.first if @acceptor.complete?
-        text = @acceptor.forced
-        id = @plan.pieces.first(text) unless text.empty?
-        id if id && legal?(id)
+        [@acceptor.forced, @acceptor.lead].compact.reject(&:empty?).sort_by { |text| -text.bytesize }.each do |text|
+          id = @plan.pieces.first(text)
+          return id if id && legal?(id)
+        end
+        nil
       end
 
       def broken(error)
