@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require_relative '../lib/citron/prompt_cache'
 
 # Prompt cache counters and per-request miss reasons (CacheStats). They
@@ -41,7 +42,7 @@ class CacheStatsTest < Minitest::Test
   def with_cache(sessions: 4, ram_mib: 8192)
     cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
     open = ->(*, **, &ready) { ready.call(Target.new) }
-    Citron::Qwen4Verifier.stub(:open, open) { yield cache, cache.stats }
+    Citron::Qwen4Verifier.stub(:open, open) { yield cache, cache.store.stats }
   ensure
     cache.close
   end
@@ -113,6 +114,8 @@ class CacheStatsTest < Minitest::Test
     end
   end
 
+  # One key, two agents (a stage and its subagent) with their own system
+  # prompt and tools: each returns to its own history.
   # Checkpoints every FINE_SPACING tokens near the end of each prompt stay
   # while they are within FINE_WINDOW of the end: an edit to the previous
   # turn rolls back to just before it.
@@ -162,7 +165,7 @@ class CacheStatsTest < Minitest::Test
       branches = (0...5).map { |b| [7, b] + Array.new(30) { |i| b*100+i } }
       branches.each { |ids| warm(c, ids, 'S') }
       warm(c, [9,9,9], 'T') # parks the last branch
-      parked = c.instance_variable_get(:@parked).select { |e| e.key == 'S' }
+      parked = c.store.entries.select { |e| e.key == 'S' }
       assert_equal 4, parked.size
       assert_equal 1, stats.to_h[:evictions]['replaced']
       # The oldest branch went.
@@ -170,7 +173,7 @@ class CacheStatsTest < Minitest::Test
       # The same branch parked again replaces its older state.
       warm(c, branches[4]+[1], 'S')
       warm(c, [9,9,9,9], 'T')
-      assert_equal 4, c.instance_variable_get(:@parked).count { |e| e.key == 'S' }
+      assert_equal 4, c.store.entries.count { |e| e.key == 'S' }
     end
   end
 
@@ -196,8 +199,8 @@ class CacheStatsTest < Minitest::Test
       evictions = stats.to_h[:evictions]
       assert_operator evictions['bytes'], :>, 0
       assert_equal 0, evictions['count']
-      occupancy = c.occupancy
-      assert_equal c.instance_variable_get(:@parked).size, occupancy[:parked_entries]
+      occupancy = c.store.occupancy
+      assert_equal c.store.entries.size, occupancy[:parked_entries]
       assert_operator occupancy[:parked_bytes] + occupancy[:checkpoint_bytes], :<=, occupancy[:budget_bytes]
     end
   end

@@ -1,0 +1,157 @@
+#!/usr/bin/env ruby
+# Replay a server's request log, or made-up agent runs, through the engine's
+# own queue, router, slot schedulers and prompt cache on simulated GPUs. No
+# GPU, no model: it shows what slots, contexts and scheduling do to requests
+# an hour, rows per step, tokens read and waiting, before a card is touched.
+# Hours of traffic take minutes.
+#
+#   diagnostics/sim-replay [options] requests-*.jsonl      (from --request-log)
+#   diagnostics/sim-replay [options] --synthetic RUNS
+#
+#   diagnostics/sim-replay --slots 6x113000 --follow requests-*.jsonl
+#   diagnostics/sim-replay --slots 4x170000,8x85000 --synthetic 12 --cost row_ms=0.8
+#
+# The log has no text, so a prompt is rebuilt from its numbers: it shares with
+# its key's history as many tokens as the log says it did (cache_diverged_at,
+# or else cached_tokens), and the rest is new. Costs are a table in
+# test/support/sim_target.rb that says which ones were measured (--costs).
+require 'json'
+require 'optparse'
+require 'stringio'
+require_relative '../test/support/sim_server'
+
+shape = [[4, 170_000]]*2
+hours, warm, seed, runs, chat, follow, json = 2.0, 0.5, 0, nil, nil, false, false
+costs, workload, server = {}, {}, {}
+pair = lambda do |text|
+  name, value = text.split('=', 2)
+  [name.to_sym, JSON.parse(value)]
+rescue JSON::ParserError, TypeError
+  abort "expected NAME=NUMBER, got #{text}"
+end
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] LOG.jsonl... | --synthetic RUNS"
+  opts.on('--slots LIST', Array, 'NxTOKENS for each GPU; one value is used for two GPUs (default 4x170000)') do |list|
+    shape = list.map { |s| s[/\A\d+x\d+\z/] ? s.split('x').map(&:to_i) : abort("expected NxTOKENS, got #{s}") }
+    shape *= 2 if shape.size == 1
+  end
+  opts.on('--follow', 'Send a key\'s next request as long after its last reply as in the log, not at the recorded time') { follow = true }
+  opts.on('--synthetic RUNS', Integer, 'Simulate this many agent runs at a time instead of a log') { |v| runs = v }
+  opts.on('--chat PRIORITY', Citron::Scheduler::PRIORITIES, 'With --synthetic: also a person who sends a chat message a minute (high, normal or low)') { |v| chat = v }
+  opts.on('--hours H', Float, "With --synthetic: hours to count (default #{hours})") { |v| hours = v }
+  opts.on('--warm H', Float, "Hours to run first, uncounted (default #{warm}; a log: 0)") { |v| warm = v }
+  opts.on('--seed N', Integer) { |v| seed = v }
+  opts.on('--cost NAME=VALUE', 'Change a cost, such as row_ms=0.8') { |v| costs.store(*pair.(v)) }
+  opts.on('--workload NAME=VALUE', 'Change the made-up runs, such as think=30 or task=[24000,0.7]') { |v| workload.store(*pair.(v)) }
+  opts.on('--server NAME=VALUE', 'Change the server, such as pins=0, stable=1024, sessions=8, protect=false, reserve_slots=1 or age_limit=120') { |v| server.store(*pair.(v)) }
+  opts.on('--costs', 'Print the costs and where they come from') { puts SimCosts.describe; exit }
+  opts.on('--json', 'Print the result as JSON') { json = true }
+end
+files = parser.parse!
+abort parser.to_s if runs ? files.any? : files.empty?
+
+# One request of the log: when it came, which one it waited for, and the prompt
+# it had.
+Logged = Struct.new(:at, :key, :prompt, :shared, :reply, :id, :after, :gap, :ended, :path)
+
+def read_log(files)
+  requests = files.flat_map { |file| File.foreach(file).filter_map { |line| JSON.parse(line) rescue nil } }.filter_map do |r|
+    next unless r['type'] == 'request' && r['prompt_tokens'].to_i > 1 && r['generated_tokens'].to_i.positive?
+    ended = r['t'].to_f
+    Logged.new(ended - r['duration_ms'].to_f/1000, r['key'] || r['id'], r['prompt_tokens'], r['cache_diverged_at'] || r['cached_tokens'].to_i,
+               r['generated_tokens'], r['id'], nil, nil, ended, r['cache_path'])
+  end.sort_by.with_index { |r, i| [r.at, i] }
+  abort 'no finished requests in the log' if requests.empty?
+  start = requests.first.at
+  requests.each { |r| r.at, r.ended = r.at-start, r.ended-start }
+  requests.group_by(&:key).each_value do |list|
+    list.each_with_index do |r, i|
+      r.after = list.first(i).select { |other| other.ended <= r.at }.max_by(&:ended)
+      r.gap = r.at - r.after.ended if r.after
+    end
+  end
+  requests
+end
+
+def replay(server, requests, follow, seed)
+  finished = requests.to_h { |r| [r, Thread::Queue.new] }.compare_by_identity
+  histories = Hash.new { |h, key| h[key] = [] }
+  # What conversations of different keys open with.
+  opening = Array.new(200_000).tap { |list| rng = Random.new(seed); list.map! { rng.rand(SimTarget::VOCABULARY) } }
+  latch = Thread::Queue.new
+  requests.each_with_index do |r, i|
+    Fiber.schedule do
+      if follow && r.after
+        finished[r.after].pop
+        sleep r.gap
+      else
+        sleep r.at
+      end
+      # The history of its key that covers what it shared; without one, the
+      # tokens came from an opening other keys have too.
+      source = histories[r.key].reverse.find { |ids| ids.size >= r.shared } || opening
+      rng = Random.new(seed*1_000_003 + i)
+      shared = [r.shared, source.size, r.prompt-1].min
+      ids = source.first(shared) + Array.new(r.prompt-shared) { rng.rand(SimTarget::VOCABULARY) }
+      reply = server.request(ids, r.reply, key: r.key)
+      histories[r.key] = (histories[r.key] << ids + (reply ? reply.tokens : [])).last(4)
+    ensure
+      # Popping a closed queue does not wait.
+      finished[r].close
+      latch << true
+    end
+  end
+  requests.size.times { latch.pop }
+end
+
+result = nil
+quiet, $stderr = $stderr, StringIO.new
+begin
+  requests = read_log(files) unless runs
+  SimServer.engine do
+    VirtualClock.run(finish: runs ? (warm+hours)*3600 + 1 : Float::INFINITY) do
+      sim = SimServer.new(shape, costs: SimCosts.new(**costs), seed: seed, **server)
+      if runs
+        AgentWorkload.new(sim, runs, seed: seed, **workload).start
+        ChatWorkload.new(sim, priority: chat, seed: seed).start if chat
+        sleep warm*3600
+        sim.start_counting
+        sleep hours*3600
+      else
+        replay(sim, requests, follow, seed)
+      end
+      result = sim.summary
+    end
+  end
+ensure
+  messages, $stderr = $stderr.string, quiet
+  # The engine's log lines matter only when something went wrong.
+  warn messages.lines.grep_v(/\Acitron GPU \d+: (?:parked|kept)/) if messages
+end
+
+if json
+  puts JSON.generate(result)
+  exit
+end
+percent = ->(x) { format('%.1f%%', 100*x) }
+seconds = ->(h) { h.map { |q, ms| format('p%d %.1f s', q, ms/1000) }.join(', ') }
+puts "SIMULATED: #{shape.map { |n, c| "#{n}x#{c}" }.join(' + ')}, #{runs ? "#{runs} agent runs" : "#{requests.size} logged requests, #{follow ? 'each after its last reply' : 'at the recorded times'}"}, #{format('%.2f', result[:seconds]/3600)} h"
+{'requests an hour' => result[:requests_an_hour].round,
+ 'tokens generated a second' => result[:generated_a_second].round,
+ 'prompt, reply (mean tokens)' => "#{result[:mean_prompt].round}, #{result[:mean_generated].round}",
+ 'prompt tokens cached' => percent.(result[:cached]),
+ 'prompt tokens read' => result[:prefilled],
+ 'rows per batched step' => format('%.2f', result[:rows_a_step]),
+ 'requests decoding per GPU' => format('%.2f', result[:mean_decoding]) + "  (#{result[:decoding].map { |n, share| "#{n}: #{percent.(share)}" }.join(', ')})",
+ 'GPU busy' => percent.(result[:busy]) + "  (#{result[:phases].map { |name, share| "#{name} #{percent.(share)}" }.join(', ')})",
+ 'wait for a slot' => seconds.(result[:queue_ms]),
+ 'first token' => seconds.(result[:first_token_ms]),
+ 'whole request' => seconds.(result[:duration_ms]),
+ 'replies that stood still' => "#{percent.(result[:stalled])} of their time, #{format('%.1f', result[:stalls_a_request])} times each, #{seconds.(result[:stall_ms])}",
+ **result[:from].reject { |_, own| result[:from].one? }.to_h { |name, own| ["#{name}: #{own[:requests]}, wait; first token", "#{seconds.(own[:queue_ms])}; #{seconds.(own[:first_token_ms])}"] },
+ 'arrived with a full queue' => "#{result[:crowded]} (a server with --queue-depth #{server.fetch(:queue_depth, 8)} refuses them)",
+ 'longer than any slot' => result[:too_long],
+ 'moves between GPUs' => result[:moves],
+ 'evictions' => result[:evictions].map { |cause, n| "#{cause} #{n}" }.join(', '),
+ 'prompt tokens lost to' => result[:lost].map { |cause, n| "#{cause} #{n}" }.join(', '),
+ 'openings read twice (tokens)' => result[:read_twice].map { |holder, n| "#{holder} #{n}" }.join(', ')}.each { |name, value| puts format('  %-30s %s', name, value) }

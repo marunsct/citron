@@ -4,317 +4,1251 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Citron dashboard</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='%23c9b400'/%3E%3C/svg%3E">
 <style>
+/* One grammar for every picture of time on this page: the colour is the phase
+   (waiting, restoring, prefill, decode), and hatching means that the request
+   waited in it while the GPU did something else. */
 :root {
   color-scheme: light;
-  --surface-0: #f6f6f4; --surface-1: #ffffff; --line: #e3e3e0; --grid: #ececea;
-  --text-primary: #191919; --text-secondary: #666666;
-  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894;
-  --good: #008a17; --warn: #b26b00; --bad: #d03b3c;
-  --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --page: #f3f4f1; --card: #ffffff; --line: #d9dcd6; --grid: #e6e8e3; --control: #767c73; --hover: #eef0eb;
+  --ink: #191c18; --ink-2: #555b52; --link: #1558ad; --pressed: #dfe6f3; --focus: #1558ad;
+  --wait: #b85c00; --setup: #6b2a7a; --prefill: #1668cf; --decode: #2f9e6b; --rest: #757c73;
+  --good: #0a6b1e; --warn: #8a5000; --bad: #b3261e;
+  --good-bg: #e2f2e4; --warn-bg: #fbeed6; --bad-bg: #fbe4e1;
+  --sans: system-ui, -apple-system, "Segoe UI", "Noto Sans", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --surface-0: #111111; --surface-1: #191919; --line: #2d2d2d; --grid: #262626;
-    --text-primary: #efefef; --text-secondary: #9c9c9c;
-    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
-    --good: #0aac23; --warn: #d28e05; --bad: #eb6263;
+    --page: #131512; --card: #1c1f1c; --line: #353a34; --grid: #2a2e29; --control: #7f867c; --hover: #262a25;
+    --ink: #e9ece6; --ink-2: #a5aca1; --link: #7fb2f2; --pressed: #2b3a52; --focus: #7fb2f2;
+    --wait: #d9832a; --setup: #d98ad0; --prefill: #3f8fe8; --decode: #38b483; --rest: #8a9188;
+    --good: #6ccf7c; --warn: #e6aa45; --bad: #f2938c;
+    --good-bg: #1d3322; --warn-bg: #3a2c12; --bad-bg: #42211e;
   }
 }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #131512; --card: #1c1f1c; --line: #353a34; --grid: #2a2e29; --control: #7f867c; --hover: #262a25;
+  --ink: #e9ece6; --ink-2: #a5aca1; --link: #7fb2f2; --pressed: #2b3a52; --focus: #7fb2f2;
+  --wait: #d9832a; --setup: #d98ad0; --prefill: #3f8fe8; --decode: #38b483; --rest: #8a9188;
+  --good: #6ccf7c; --warn: #e6aa45; --bad: #f2938c;
+  --good-bg: #1d3322; --warn-bg: #3a2c12; --bad-bg: #42211e;
+}
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--surface-0); color: var(--text-primary); font: 14px/1.45 var(--font); }
-header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: baseline; padding: 16px 24px 8px; }
-h1 { font-size: 18px; margin: 0; font-weight: 600; }
-h2 { font-size: 13px; margin: 0 0 10px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: .04em; }
-.meta { color: var(--text-secondary); font-size: 13px; }
-.spacer { flex: 1; }
-.windows { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-.windows button { font: inherit; font-size: 13px; padding: 4px 12px; border: 0; background: var(--surface-1); color: var(--text-primary); cursor: pointer; }
-.windows button + button { border-left: 1px solid var(--line); }
-.windows button[aria-pressed="true"] { background: var(--series-1); color: #fff; }
-main { padding: 8px 24px 32px; display: grid; gap: 16px; }
-.card { background: var(--surface-1); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
-.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
-.tile .label { font-size: 12px; color: var(--text-secondary); }
-.tile .value { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
-.tile .sub { font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
-.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
-.chart svg { width: 100%; height: 180px; display: block; overflow: visible; }
-.chart .axis { fill: var(--text-secondary); font-size: 11px; font-family: var(--font); }
-.chart .gridline { stroke: var(--grid); stroke-width: 1; }
-.chart .line { fill: none; stroke: var(--series-1); stroke-width: 2; stroke-linejoin: round; }
-.chart .area { fill: var(--series-1); opacity: .12; }
-.chart .cross { stroke: var(--text-secondary); stroke-width: 1; stroke-dasharray: 3 3; }
-.chart .dot { fill: var(--series-1); stroke: var(--surface-1); stroke-width: 2; }
-.chart .now { font-size: 13px; color: var(--text-secondary); margin: -6px 0 6px; font-variant-numeric: tabular-nums; }
-.tip { position: fixed; pointer-events: none; background: var(--surface-1); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.15); display: none; z-index: 5; white-space: nowrap; }
+[hidden] { display: none !important; }
+html { scroll-padding-top: 116px; } /* the script sets it to the height of what sticks */
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 var(--sans); }
+h1, h2, h3, p, dl, dd, ul { margin: 0; padding: 0; }
+h1 { font-size: 16px; font-weight: 650; }
+h2 { font-size: 16px; font-weight: 650; }
+h3 { font-size: 14px; font-weight: 600; }
+a { color: var(--link); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip { position: absolute; left: -999px; } .skip:focus { left: 8px; top: 8px; z-index: 20; background: var(--card); padding: 6px 10px; }
+.muted { color: var(--ink-2); } .mono { font-family: var(--mono); font-size: 12.5px; } .num { font-variant-numeric: tabular-nums; }
+.good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+
+button, select, input { font: inherit; font-size: 13px; color: var(--ink); background: var(--card); border: 1px solid var(--control); border-radius: 5px; padding: 3px 9px; min-height: 28px; }
+button { cursor: pointer; } button:hover { background: var(--hover); }
+button[aria-pressed="true"] { background: var(--pressed); font-weight: 600; }
+button:disabled { opacity: .55; cursor: default; }
+button.plain { border-color: transparent; background: none; padding: 0; min-height: 24px; color: var(--link); text-align: left; }
+button.plain:hover { text-decoration: underline; }
+.group { display: inline-flex; } .group button { border-radius: 0; margin-left: -1px; } .group button:first-child { border-radius: 5px 0 0 5px; margin-left: 0; } .group button:last-child { border-radius: 0 5px 5px 0; }
+.group button:focus-visible { position: relative; z-index: 1; }
+
+.top { position: sticky; top: 0; z-index: 10; background: var(--card); border-bottom: 1px solid var(--line); padding: 10px 20px 8px; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+.bar .controls { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.state { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; font-size: 15px; margin-top: 6px; }
+.word { font-weight: 650; padding: 1px 9px; border-radius: 4px; }
+.word.good { background: var(--good-bg); } .word.warn { background: var(--warn-bg); } .word.bad { background: var(--bad-bg); }
+nav { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 13px; margin-top: 4px; }
+nav a { text-decoration: none; padding: 2px 0; } nav a:hover { text-decoration: underline; }
+
+main { padding: 14px 20px 40px; display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); max-width: 1680px; margin: 0 auto; }
+main > section { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 12px 16px 14px; min-width: 0; }
+.head { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; margin-bottom: 10px; }
+.head .end { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.sub { font-size: 13px; color: var(--ink-2); }
+
+/* The rule left of each row's first answer lies outside, wherever the rows break. */
+.answers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); gap: 14px 0; margin: 0 -16px; overflow: hidden; }
+.answer { padding: 0 16px; border-left: 1px solid var(--line); margin-left: -1px; min-width: 0; }
+.answer h2 { font-size: 13px; color: var(--ink-2); font-weight: 600; }
+.answer .figure { font-size: 24px; font-weight: 620; line-height: 1.25; margin: 2px 0 4px; overflow-wrap: anywhere; } .answer .figure.words { font-size: 16px; line-height: 1.35; margin-top: 5px; }
+.answer p { font-size: 13px; }
+
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(480px, 100%), 1fr)); gap: 16px 24px; }
+.three { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr)); gap: 18px 24px; }
+.two > *, .three > * { min-width: 0; }
+.gpu-head { display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: center; margin-bottom: 2px; }
+.gpu-head .end { margin-left: auto; }
+.chip { font-size: 12.5px; padding: 0 7px; border-radius: 4px; border: 1px solid var(--control); white-space: nowrap; }
+.chip.good { border-color: var(--good); } .chip.warn { border-color: var(--warn); } .chip.bad { border-color: var(--bad); }
+
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 13px; }
-th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
-th { font-weight: 600; color: var(--text-secondary); font-size: 12px; position: sticky; top: 0; background: var(--surface-1); }
-th:first-child, td:first-child, td.l, th.l { text-align: left; }
-.scroll { overflow: auto; max-height: 520px; }
-.mono { font-family: var(--mono); font-size: 12px; }
-.muted { color: var(--text-secondary); }
-.empty { color: var(--text-secondary); padding: 8px 0; }
-.bar { position: relative; width: 120px; height: 8px; background: var(--grid); border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; }
-.bar > span { position: absolute; inset: 0 auto 0 0; background: var(--series-1); border-radius: 4px; }
-.status { display: inline-flex; align-items: center; gap: 4px; }
-.status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-.status.ok { color: var(--good); } .status.cancelled, .status.shutdown, .status.rejected { color: var(--warn); } .status.error { color: var(--bad); }
-.status span { color: var(--text-primary); }
-.phase { font-size: 12px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); }
-.reasons { display: grid; grid-template-columns: max-content 1fr max-content max-content; gap: 6px 12px; align-items: center; font-variant-numeric: tabular-nums; }
-.reasons .track { height: 10px; background: var(--grid); border-radius: 4px; overflow: hidden; }
-.reasons .track span { display: block; height: 100%; background: var(--series-1); border-radius: 0 4px 4px 0; }
-.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
-a { color: var(--series-1); }
-.err { color: var(--bad); }
+th, td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { font-weight: 600; color: var(--ink-2); font-size: 12.5px; border-bottom-color: var(--line); background: var(--card); }
+th:first-child, td:first-child { padding-left: 0; } th:last-child, td:last-child { padding-right: 0; }
+.l { text-align: left; } td.words { white-space: normal; } td.wrap { white-space: normal; min-width: 14em; }
+thead th { white-space: normal; vertical-align: bottom; } /* only where there is no room */
+tbody th { font-weight: 400; color: var(--ink); font-size: 13px; border-bottom-color: var(--grid); }
+table.slim th, table.slim td { padding-left: 6px; padding-right: 6px; } table.slim .meter { width: 48px; } table.slim .name { max-width: 18ch; }
+table.slim :is(th, td):first-child { padding-left: 0; } table.slim :is(th, td):last-child { padding-right: 0; }
+.scroll { overflow: auto; } .tall { max-height: 560px; } .tall thead th { position: sticky; top: 0; z-index: 1; }
+tr.idle td { color: var(--ink-2); } tr.open > * { border-bottom-color: transparent; background: var(--hover); }
+.name { display: inline-block; max-width: 22ch; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+.brief { display: inline-block; max-width: 18ch; white-space: normal; vertical-align: top; }
+
+/* Phases: a swatch, and the same fills in bars. */
+.sw { display: inline-block; width: 11px; height: 11px; border-radius: 2px; vertical-align: -1px; margin-right: 6px; flex: none; }
+.p-wait { background: repeating-linear-gradient(135deg, var(--wait) 0 2.5px, var(--card) 2.5px 5px); box-shadow: inset 0 0 0 1px var(--wait); }
+.p-queue { background: repeating-linear-gradient(45deg, var(--wait) 0 2.5px, var(--card) 2.5px 5px); box-shadow: inset 0 0 0 1px var(--wait); }
+.p-away { background: repeating-linear-gradient(90deg, var(--wait) 0 2px, var(--card) 2px 4px); box-shadow: inset 0 0 0 1px var(--wait); }
+.p-setup { background: var(--setup); } .p-prefill { background: var(--prefill); } .p-decode { background: var(--decode); } .p-rest { background: var(--rest); }
+.p-prefill-w { background: repeating-linear-gradient(135deg, var(--prefill) 0 2.5px, var(--card) 2.5px 5px); box-shadow: inset 0 0 0 1px var(--prefill); }
+.p-decode-w { background: repeating-linear-gradient(135deg, var(--decode) 0 2.5px, var(--card) 2.5px 5px); box-shadow: inset 0 0 0 1px var(--decode); }
+.p-free { background: var(--grid); }
+.bar-parts { display: flex; gap: 2px; height: 22px; } .bar-parts > span { min-width: 1px; border-radius: 3px; flex-basis: 0; }
+.bar-parts.thin { height: 8px; width: 110px; gap: 1px; display: inline-flex; vertical-align: middle; } .bar-parts.thin > span { border-radius: 1px; }
+.parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 2px 20px; margin-top: 8px; font-size: 13px; list-style: none; }
+.parts li { display: flex; align-items: baseline; } .parts b { font-weight: 600; margin-left: auto; padding-left: 10px; font-variant-numeric: tabular-nums; }
+.legend { display: flex; flex-wrap: wrap; gap: 2px 16px; font-size: 12.5px; color: var(--ink-2); }
+.meter { display: inline-block; width: 64px; height: 8px; border-radius: 2px; background: var(--grid); box-shadow: inset 0 0 0 1px var(--control); overflow: hidden; vertical-align: middle; margin-right: 6px; }
+.meter > span { display: block; height: 100%; background: var(--ink-2); }
+
+.chart { position: relative; } .chart svg, #timeline svg { display: block; }
+.chart .head { margin-bottom: 4px; } .chart .plot { height: 168px; } .chart .plot:has(table) { overflow: auto; }
+.axis { fill: var(--ink-2); font: 11.5px var(--sans); font-variant-numeric: tabular-nums; }
+.gridline { stroke: var(--grid); } .base { stroke: var(--control); }
+.line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; } .area { opacity: .12; }
+/* What a line counts: a phase in its colour, anything else in none. */
+.c-decode { --c: var(--decode); } .c-prefill { --c: var(--prefill); } .c-wait { --c: var(--wait); } .c-count { --c: var(--ink-2); }
+.line { stroke: var(--c); } .line.c-wait { stroke-dasharray: 5 3; } .area, .dot { fill: var(--c); }
+.dot { stroke: var(--card); stroke-width: 2; } .cross { stroke: var(--ink-2); stroke-dasharray: 3 3; }
+.key { display: inline-block; width: 16px; height: 0; border-top: 2px solid var(--c); vertical-align: 4px; margin-right: 6px; } .key.c-wait { border-top-style: dashed; }
+svg:focus-visible { outline: 2px solid var(--focus); }
+#timeline { overflow-x: auto; } .t-setup { fill: var(--setup); } .t-prefill { fill: var(--prefill); } .t-decode { fill: var(--decode); } .t-lane { fill: var(--page); } .t-gap { fill: var(--card); } .t-bad { fill: var(--bad); }
+.t-hit { fill: none; pointer-events: all; cursor: pointer; } .t-on { fill: none; stroke: var(--ink); stroke-width: 2; } .t-queue { fill: var(--wait); }
+.h-line { stroke-width: 2.5; } .h-wait { stroke: var(--wait); } .h-decode { stroke: var(--decode); } .h-bg { fill: var(--card); }
+.tip { position: fixed; pointer-events: none; background: var(--card); border: 1px solid var(--control); border-radius: 5px; padding: 6px 9px; font-size: 12.5px; max-width: 320px; z-index: 30; box-shadow: 0 2px 6px rgb(0 0 0 / .18); }
+.tip b { font-weight: 600; } .tip div { display: flex; justify-content: space-between; gap: 14px; }
+
+.filters { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-bottom: 8px; } .filters label { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; color: var(--ink-2); }
+.detail { padding: 4px 0 14px; white-space: normal; text-align: left; } .detail .why { font-size: 14px; max-width: 78ch; margin-bottom: 10px; }
+.facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(210px, 100%), 1fr)); gap: 6px 20px; margin: 12px 0 8px; } .facts dt { font-size: 12.5px; color: var(--ink-2); } .facts dd { overflow-wrap: anywhere; }
+.advice { list-style: none; display: grid; gap: 12px; } .advice li { max-width: 92ch; } .advice p { margin-top: 2px; }
+.settings { columns: 2 380px; column-gap: 28px; } .settings div { break-inside: avoid; display: flex; gap: 10px; justify-content: space-between; border-bottom: 1px solid var(--grid); padding: 3px 0; font-size: 13px; } .settings dd { text-align: right; overflow-wrap: anywhere; }
+details > summary { cursor: pointer; } .links { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 12px; font-size: 13px; }
+dialog { border: 1px solid var(--control); border-radius: 8px; background: var(--card); color: var(--ink); max-width: 460px; padding: 18px 20px; } dialog::backdrop { background: rgb(0 0 0 / .4); }
+dialog p { margin: 8px 0 12px; } dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; } dialog input { width: 100%; margin-top: 4px; }
+.stale { opacity: .55; }
+/* The server does not answer: what is left is no picture of now. */
+.old > section { border-style: dashed; } .old :is(svg, .bar-parts, .meter, .sw, .chip) { filter: grayscale(1); }
+.notice { background: var(--warn-bg); color: var(--warn); border-radius: 6px; padding: 8px 12px; font-size: 13px; }
+
+/* On a small screen only the first line stays in view. */
+@media (max-width: 760px), (max-height: 500px) {
+  .top { display: contents; }
+  .top > .bar { background: var(--card); padding: 8px 12px 0; }
+  .top > .state { position: sticky; top: 0; z-index: 10; background: var(--card); padding: 6px 12px; margin: 0; border-bottom: 1px solid var(--line); }
+  nav { display: none; }
+}
+@media (max-width: 1240px) { .mid { display: none; } }
+@media (max-width: 760px) {
+  main { padding: 10px 8px 32px; gap: 10px; } main > section { padding: 10px 12px 12px; } .answers { margin: 0 -12px; }
+  .answer { padding: 0 12px; border-left: 0; margin-left: 0; } .answer + .answer { border-top: 1px solid var(--line); padding-top: 10px; }
+  .bar .controls { margin-left: 0; }
+  button, select, input { min-height: 36px; }
+}
+@media (max-width: 560px) {
+  /* Each row becomes a block of labelled values. */
+  table.stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  table.stack, table.stack tbody, table.stack tr { display: block; }
+  table.stack tr { border-bottom: 1px solid var(--line); padding: 6px 0; } table.stack td, table.stack tbody th { display: flex; justify-content: space-between; gap: 12px; border: 0; padding: 2px 0; white-space: normal; text-align: right; }
+  table.stack td::before, table.stack tbody th::before { content: attr(data-label); color: var(--ink-2); text-align: left; flex: none; } table.stack td:empty, table.stack .wide { display: none; }
+  table.stack td.full { display: block; } table.stack td.full::before { content: none; }
+  #percentiles th { white-space: normal; } #percentiles td { padding-left: 5px; padding-right: 5px; } #percentiles td:last-child { padding-right: 0; }
+  #memory th { white-space: normal; } #memory td { min-width: 0; }
+  .tall { max-height: none; } .brief { max-width: none; }
+  /* The slots stay one line each, without the last two columns. */
+  table.slim th, table.slim td { padding: 5px 5px; white-space: normal; } table.slim :is(th, td):nth-child(n+6), table.slim .meter { display: none; } table.slim .name { max-width: 14ch; }
+}
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+@media (forced-colors: active) { .sw, .bar-parts > span, .meter > span, .key { forced-color-adjust: none; } }
 </style>
+<script>
+  // Before anything is painted.
+  try { const theme = localStorage.getItem('citron-theme'); if (theme) document.documentElement.dataset.theme = theme; } catch (e) { /* no storage */ }
+</script>
 </head>
 <body>
-<header>
-  <h1>Citron</h1>
-  <span class="meta" id="model"></span>
-  <span class="meta" id="uptime"></span>
-  <span class="spacer"></span>
-  <div class="windows" role="group" aria-label="Time window">
-    <button data-min="15">15 min</button><button data-min="60">1 h</button><button data-min="360">6 h</button><button data-min="1440">24 h</button>
+<a class="skip" href="#now">Skip to the slots</a>
+<header class="top" id="top">
+  <div class="bar">
+    <h1>Citron</h1>
+    <span class="muted" id="model"></span>
+    <span class="muted num" id="uptime"></span>
+    <div class="controls">
+      <div class="group" role="group" aria-label="Time window" id="windows">
+        <button type="button" data-min="15">15 min</button><button type="button" data-min="60">1 h</button><button type="button" data-min="360">6 h</button><button type="button" data-min="1440">24 h</button>
+      </div>
+      <button type="button" id="pause" aria-pressed="false">Pause updates</button>
+      <div class="group" role="group" aria-label="Colours" id="themes">
+        <button type="button" data-theme="">Auto</button><button type="button" data-theme="light">Light</button><button type="button" data-theme="dark">Dark</button>
+      </div>
+    </div>
   </div>
-  <span class="meta" id="updated"></span>
+  <p class="state" id="state"><span class="word" id="word">Connecting</span> <span id="sentence"></span></p>
+  <p class="hidden" role="status" id="announce"></p>
+  <nav aria-label="Sections"><a href="#now">Now</a><a href="#time">Timeline</a><a href="#speed">Speed</a><a href="#cache">Cache</a><a href="#requests">Requests</a><a href="#conversations">Conversations</a><a href="#hardware">Hardware and memory</a><a href="#advice">Advice</a><a href="#settings">Settings</a></nav>
 </header>
-<main>
-  <section class="tiles" id="tiles"></section>
-
-  <section class="card">
-    <h2>Running now</h2>
-    <div class="scroll"><table id="live"></table></div>
+<main id="main">
+  <p class="notice" id="notice" role="status" hidden></p>
+  <section aria-label="In short">
+    <div class="answers" id="answers"></div>
   </section>
 
-  <section class="charts" id="charts"></section>
-
-  <section class="two">
-    <div class="card">
-      <h2>Prompt cache, by outcome</h2>
-      <div class="reasons" id="reasons"></div>
-    </div>
-    <div class="card">
-      <h2>Window totals</h2>
-      <table id="totals"></table>
+  <section id="now" aria-labelledby="now-h">
+    <div class="head"><h2 id="now-h">Now</h2><span class="sub" id="now-sub"></span></div>
+    <div class="two" id="gpus"></div>
+    <div id="waiting" hidden>
+      <div class="head" style="margin:14px 0 2px"><h3 id="waiting-h"></h3></div>
+      <div class="scroll"><table class="stack"><thead><tr><th scope="col" class="l">Conversation</th><th scope="col" class="l">Request</th><th scope="col">Prompt tokens</th><th scope="col">Waits for</th></tr></thead><tbody id="waiting-rows"></tbody></table></div>
     </div>
   </section>
 
-  <section class="card">
-    <h2>Finished requests <span class="muted" id="recent-note" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
-    <div class="scroll"><table id="recent"></table></div>
-    <p class="meta" id="logfiles"></p>
+  <section id="time" aria-labelledby="time-h">
+    <div class="head"><h2 id="time-h">Timeline</h2><span class="sub" id="time-sub"></span>
+      <div class="end">
+        <div class="group" role="group" aria-label="Length of the timeline" id="spans"><button type="button" data-sec="180">3 min</button><button type="button" data-sec="600">10 min</button><button type="button" data-sec="1800">30 min</button><button type="button" data-sec="3600">1 h</button></div>
+        <button type="button" id="time-table" aria-pressed="false">Table</button>
+      </div>
+    </div>
+    <div class="legend" id="time-legend"></div>
+    <div id="timeline" style="margin-top:8px"></div>
+  </section>
+
+  <section id="speed" aria-labelledby="speed-h">
+    <div class="head"><h2 id="speed-h">Speed</h2><span class="sub" data-window></span><span class="sub" data-asof="at"></span></div>
+    <div class="two">
+      <div><h3>How long requests take</h3>
+        <div class="scroll"><table><thead><tr><th scope="col" class="l">Finished requests</th><th scope="col">half within</th><th scope="col">90%</th><th scope="col">95%</th><th scope="col">longest</th></tr></thead><tbody id="percentiles"></tbody></table></div>
+      </div>
+      <div><h3>Where request time went</h3>
+        <p class="sub" style="margin-bottom:8px">Of all requests together. Hatched parts are waits; requests overlap, so this is not GPU time.</p>
+        <div id="share"></div>
+      </div>
+    </div>
+    <div class="three" id="charts" style="margin-top:18px"></div>
+    <div style="margin-top:18px"><h3>What each GPU did</h3>
+      <p class="sub" style="margin-bottom:4px">Time of the card itself. Only the requests that share a decode step make it faster, not how busy it is.</p>
+      <div class="scroll"><table class="stack"><thead><tr><th scope="col" class="l">GPU</th><th scope="col" class="l">Its time</th><th scope="col">Prefill</th><th scope="col" class="mid">Restoring</th><th scope="col">Decode, shared</th><th scope="col" class="mid">Decode, alone</th><th scope="col" class="mid">Between steps</th><th scope="col">Idle</th><th scope="col">Requests per step</th><th scope="col">Slot time used</th><th scope="col">All slots taken</th></tr></thead><tbody id="cards"></tbody></table></div>
+    </div>
+  </section>
+
+  <section id="cache" aria-labelledby="cache-h">
+    <div class="head"><h2 id="cache-h">Prompt cache</h2><span class="sub" id="cache-sub"></span><span class="sub" data-asof="at"></span></div>
+    <div class="scroll"><table class="stack"><thead><tr><th scope="col" class="l">What changed</th><th scope="col" class="l">Where in the prompt</th><th scope="col">Requests</th><th scope="col">Tokens lost</th><th scope="col">Share</th><th scope="col" class="l">Conversations</th></tr></thead><tbody id="misses"></tbody></table></div>
+    <p class="sub" style="margin-top:8px">Tokens lost were computed again, though the cache would have served them if nothing had changed.</p>
+  </section>
+
+  <section id="requests" aria-labelledby="requests-h">
+    <div class="head"><h2 id="requests-h">Requests</h2><span class="sub" id="requests-sub"></span></div>
+    <div class="filters" role="group" aria-label="Filters">
+      <label>Status <select id="f-status"><option value="">any</option><option value="ok">finished</option><option value="length">cut off by its limit</option><option value="refused">refused</option><option value="cancelled">cancelled</option><option value="error">failed</option><option value="reset">reset</option><option value="shutdown">shutdown</option></select></label>
+      <label id="f-gpu-label" hidden>GPU <select id="f-gpu"><option value="">any</option></select></label>
+      <label>Cache miss <select id="f-cause"><option value="">any</option></select></label>
+      <label>Conversation <input id="f-key" type="search" size="16" placeholder="key, label or ID"></label>
+      <label><input id="f-slow" type="checkbox" style="min-height:0"> slowest tenth</label>
+      <button type="button" id="f-clear" hidden>Clear filters</button>
+    </div>
+    <div class="scroll tall"><table class="stack"><thead><tr><th scope="col" class="l">Ended</th><th scope="col" class="l">Status</th><th scope="col" class="l mid">Ran on</th><th scope="col" class="l">Conversation</th><th scope="col" class="mid">Prompt</th><th scope="col">Cached</th><th scope="col" class="l">Cache</th><th scope="col">First token</th><th scope="col" class="mid">Reply</th><th scope="col" class="mid">Tokens/s</th><th scope="col">Total</th><th scope="col" class="l">Where it went</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <p class="sub" id="rows-note" style="margin-top:8px"></p>
+  </section>
+
+  <section id="conversations" aria-labelledby="conversations-h">
+    <div class="head"><h2 id="conversations-h">Conversations</h2><span class="sub" id="conversations-sub"></span><span class="sub" data-asof="at"></span>
+      <div class="end"><div class="group" role="group" aria-label="Group by" id="by" hidden><button type="button" data-by="keys">By key</button><button type="button" data-by="labels">By label</button></div></div>
+    </div>
+    <div class="scroll tall"><table class="stack"><thead><tr><th scope="col" class="l">Name</th><th scope="col">Requests</th><th scope="col" class="mid">Prompt tokens</th><th scope="col">Cached</th><th scope="col">Lost</th><th scope="col" class="l">Main cause</th><th scope="col">First token, half within</th><th scope="col">95%</th><th scope="col">Waiting for others</th><th scope="col" class="mid">Reply tokens</th><th scope="col" class="mid">Reasoning</th><th scope="col" class="mid">Cut off</th></tr></thead><tbody id="groups"></tbody></table></div>
+  </section>
+
+  <section id="hardware" aria-labelledby="hardware-h">
+    <div class="head"><h2 id="hardware-h">Hardware and memory</h2><span class="sub" data-asof="now"></span></div>
+      <div><div class="scroll"><table class="stack"><thead><tr><th scope="col" class="l">GPU</th><th scope="col">Memory</th><th scope="col">Hottest sensor</th><th scope="col">Power</th><th scope="col">Fan</th><th scope="col">Clock</th><th scope="col">PCIe link</th><th scope="col">Activity</th></tr></thead><tbody id="sensors"></tbody></table></div>
+        <p class="sub" id="sensors-note" style="margin-top:8px"></p></div>
+      <div class="scroll" style="margin-top:12px;max-width:760px"><table><tbody id="memory"></tbody></table></div>
+  </section>
+
+  <section id="advice" aria-labelledby="advice-h">
+    <div class="head"><h2 id="advice-h">Advice</h2><span class="sub">From the numbers of this window. Nothing is changed for you.</span><span class="sub" data-asof="now"></span></div>
+    <ul class="advice" id="advice-list"></ul>
+  </section>
+
+  <section id="settings" aria-labelledby="settings-h">
+    <details id="settings-box"><summary><h2 id="settings-h" style="display:inline">Settings</h2> <span class="sub">What this server was started with. Change it with flags or a config file.</span></summary><div id="settings-body" style="margin-top:10px"></div></details>
+    <div class="links" id="links"></div>
   </section>
 </main>
-<div class="tip" id="tip"></div>
+<p class="hidden" aria-live="polite" id="say"></p>
+<div class="tip" id="tip" hidden></div>
+<dialog id="ask" aria-labelledby="ask-h"><h2 id="ask-h"></h2><p id="ask-text"></p><label id="ask-token-label" hidden>Admin token<input id="ask-token" type="password" autocomplete="off"></label><p class="bad" id="ask-error" role="alert"></p><div class="row"><button type="button" id="ask-no">Cancel</button><button type="button" id="ask-yes">Continue</button></div></dialog>
 <script>
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
-  let minutes = Number(new URLSearchParams(location.search).get('minutes')) || 60;
-  let timer = null;
 
-  const el = (tag, attrs = {}, ...kids) => {
-    const node = document.createElement(tag);
+  // --- building and updating nodes. Text only ever goes in as text: keys,
+  // labels and model names come from clients.
+  const SVG = 'http://www.w3.org/2000/svg';
+  const fill = (node, attrs, kids) => {
     for (const [k, v] of Object.entries(attrs)) {
-      if (k === 'class') node.className = v; else if (k === 'style') node.style.cssText = v; else node.setAttribute(k, v);
+      if (v == null || v === false) continue;
+      if (k === 'on') for (const [event, f] of Object.entries(v)) node.addEventListener(event, f);
+      else if (k === 'style') node.style.cssText = v;
+      else node.setAttribute(k, v === true ? '' : v);
     }
-    for (const kid of kids) if (kid != null) node.append(kid instanceof Node ? kid : String(kid));
+    for (const kid of kids.flat()) if (kid != null && kid !== false) node.append(kid.nodeType ? kid : String(kid));
     return node;
   };
-  const svgEl = (tag, attrs = {}) => {
-    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
-    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
-    return node;
-  };
+  const el = (tag, attrs = {}, ...kids) => fill(document.createElement(tag), attrs, kids);
+  const svg = (tag, attrs = {}, ...kids) => fill(document.createElementNS(SVG, tag), attrs, kids);
+  const text = (node, value) => { value = value == null ? '' : String(value); if (node.textContent !== value) node.textContent = value; };
+  const show = (node, on) => { if (node.hidden === on) node.hidden = !on; };
+
+  // Make parent's children the rows of items, in order. A row stays the same
+  // node as long as its item is there, so that focus and selection survive;
+  // cells() gives what is in it, and a cell changes only if that does. wide,
+  // mid: the columns that a phone and a narrow window leave out.
+  function rows(parent, items, key, cells, options = {}) {
+    const old = parent.kept || new Map(), kept = new Map();
+    let next = parent.firstChild;
+    for (const item of items) {
+      const name = key(item);
+      const row = old.get(name) || {node: el('tr'), cells: [], sign: []};
+      kept.set(name, row);
+      old.delete(name);
+      if (options.row) options.row(row.node, item);
+      cells(item).forEach((cell, i) => {
+        const {value, sign = String(value), ...attrs} = cell && cell.value !== undefined ? cell : {value: cell};
+        if (!row.cells[i]) {
+          const label = options.labels && options.labels[i];
+          row.cells[i] = el(attrs.tag || 'td', {'data-label': label, scope: attrs.tag === 'th' ? 'row' : null, colspan: attrs.span});
+          row.node.append(row.cells[i]);
+        }
+        const look = [attrs.class, options.wide && options.wide.includes(i) && 'wide', options.mid && options.mid.includes(i) && 'mid'].filter(Boolean).join(' '), now = sign + '|' + look;
+        if (row.sign[i] === now) return;
+        row.sign[i] = now;
+        row.cells[i].className = look;
+        if (attrs.title) row.cells[i].setAttribute('title', attrs.title); else row.cells[i].removeAttribute('title');
+        row.cells[i].replaceChildren(...[value].flat().filter(v => v != null && v !== '').map(v => v.nodeType ? v : String(v)));
+      });
+      for (const node of [row.node, ...(options.after ? options.after(item) : [])]) {
+        if (node === next) next = next.nextSibling; else parent.insertBefore(node, next);
+      }
+    }
+    while (next) { const gone = next; next = next.nextSibling; gone.remove(); }
+    parent.kept = kept;
+    return kept;
+  }
+  // Put what make() gives into node, unless it is drawn for the same data already.
+  const redraw = (node, data, make) => { const sign = JSON.stringify(data); if (node.sign === sign) return; node.sign = sign; node.replaceChildren(...make()); };
+  const none = (parent, columns, words) => { parent.kept = null; parent.replaceChildren(el('tr', {}, el('td', {colspan: columns, class: 'l muted full'}, words))); };
+
+  // --- numbers and names
   const num = (v, d = 0) => v == null || Number.isNaN(v) ? '–' : Number(v).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d});
-  const pct = (v, d = 1) => v == null ? '–' : (100 * v).toFixed(d) + '%';
-  const secs = (ms) => ms == null ? '–' : ms < 1000 ? Math.round(ms) + ' ms' : ms < 60000 ? (ms / 1000).toFixed(1) + ' s' : (ms / 60000).toFixed(1) + ' min';
-  const big = (n) => n == null ? '–' : n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(1) + 'K' : num(n);
-  const clock = (t) => new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
-  const label = (s) => String(s || '').replace(/_/g, ' ');
+  const pct = (v, d) => v == null ? '–' : (100 * v).toFixed(d ?? (v > 0 && v < 0.1 ? 1 : 0)) + '%';
+  const secs = (ms) => ms == null ? '–' : ms < 1000 ? Math.round(ms) + ' ms' : ms < 60000 ? (ms / 1000).toFixed(1) + ' s' : ms < 3600000 ? (ms / 60000).toFixed(1) + ' min' : span(ms / 1000);
+  const span = (s) => s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : s < 172800 ? (s / 3600).toFixed(1).replace('.0', '') + ' h' : (s / 86400).toFixed(1).replace('.0', '') + ' days';
+  const big = (n) => n == null ? '–' : n >= 1e6 ? (n / 1e6).toFixed(n < 1e7 ? 2 : 1) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(n < 1e5 ? 1 : 0) + 'K' : num(n);
+  const gib = (b, d = 1) => b == null ? '–' : (b / 2 ** 30).toFixed(d) + ' GiB';
+  const clock = (t, s = true) => new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', ...(s ? {second: '2-digit'} : {})});
+  const plural = (n, one, many = one + 's') => `${num(n)} ${n === 1 ? one : many}`;
+  const words = (s) => String(s || '').replace(/_/g, ' ');
+  const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+  const low = (s) => s.charAt(0).toLowerCase() + s.slice(1);
+  const list = (a) => a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1];
 
-  for (const b of document.querySelectorAll('.windows button')) {
-    b.addEventListener('click', () => { minutes = Number(b.dataset.min); history.replaceState(null, '', '?minutes=' + minutes); refresh(); });
+  // The terms of a request's time, in order: name, fill, and whether it waited.
+  const TERMS = {
+    parse: ['Receiving and tokenizing', 'p-rest'], queue: ['Waiting for a slot', 'p-queue', true], lost: ['Lost on a GPU that failed', 'p-away', true],
+    move: ['Waiting to leave another GPU', 'p-away', true], gpu_wait: ['Waiting for the GPU', 'p-wait', true], setup: ['Restoring the conversation', 'p-setup'],
+    prefill_own: ['Prefill', 'p-prefill'], prefill_blocked: ['Waiting during prefill', 'p-prefill-w', true],
+    decode_own: ['Decode', 'p-decode'], decode_blocked: ['Waiting during decode', 'p-decode-w', true], tail: ['Finishing', 'p-rest'],
+  };
+  const PHASES = {
+    queued: ['waiting for a slot', 'p-queue'], moving: ['waiting to leave another GPU', 'p-away'], waiting_gpu: ['waiting for the GPU', 'p-wait'],
+    restoring: ['restoring', 'p-setup'], prefill: ['prefill', 'p-prefill'], decode: ['decode', 'p-decode'],
+  };
+  // cache_cause: short, and as a sentence about one request.
+  const CAUSES = {
+    reply_resent_differently: ['Reply came back changed', 'an earlier reply came back in another form than it was sent'],
+    earlier_text_changed: ['Earlier message changed', 'an earlier message changed'],
+    system_changed: ['System prompt changed', 'the system prompt changed'], tools_changed: ['Tool list changed', 'the tool list changed'],
+    effort_changed: ['Reasoning effort changed', 'the reasoning effort changed'], new_branch: ['Another conversation under the same key', 'its key was used for another conversation'],
+    new_key: ['New conversation', 'nothing was cached under its key yet'], evicted: ['Dropped from the cache', 'its history had been dropped for room, or was lost with its GPU'],
+    key_busy: ['Key was in use', 'another request was using the same key'],
+  };
+  const REFUSALS = {
+    queue_full: 'every slot was in use and the queue was full', loop_busy: 'every GPU already ran a request with several passes', unavailable: 'no GPU could take it',
+    shutting_down: 'the server was shutting down', context_length_exceeded: 'its prompt is longer than a slot', loop_context_exceeded: 'its prompt is longer than a looped request may be',
+    unauthorized: 'the key was missing or wrong', host_not_allowed: 'it asked for a host name that is not the server\'s', model_not_found: 'it asked for a model that is not served',
+    invalid_request: 'the server could not make sense of it', unsupported_parameter: 'it asked for something the server cannot do', request_too_large: 'its body was too large',
+  };
+  const cause = (r) => r.cache_cause && r.cache_cause !== 'none' ? (CAUSES[r.cache_cause] || [cap(words(r.cache_cause))])[0] : null;
+  const place = (p) => {
+    if (!p || !p.role) return '';
+    const what = {header: 'line that names the effort', tools: 'tool list', system: 'system prompt', assistant: p.tool ? `call of ${p.tool}` : 'assistant message',
+      tool: p.tool ? `result of ${p.tool}` : 'tool result', reply: 'open turn'}[p.role] || `${p.role} message`;
+    return p.index && p.of ? `${what}, message ${p.index} of ${p.of}` : what;
+  };
+  const swatch = (name) => el('span', {class: 'sw ' + name, 'aria-hidden': 'true'});
+  // What people know a request by: its label if it has one, and its key.
+  const name = (r) => r.label ? [el('span', {class: 'name', title: r.label}, r.label)] : [r.key ? el('span', {class: 'name mono', title: r.key}, r.key) : el('span', {class: 'muted'}, 'no key')];
+
+  // --- what the numbers mean, in words
+
+  // Of GET /stats/now: [word, tone, sentence].
+  function status(d) {
+    const gpus = d.gpus, serving = gpus.filter(g => g.state === 'ready'), out = gpus.filter(g => !['ready', 'loading'].includes(g.state));
+    const slots = serving.reduce((n, g) => n + g.slots, 0), busy = serving.reduce((n, g) => n + g.busy, 0), running = gpus.reduce((n, g) => n + g.busy, 0), waiting = d.queue.waiting;
+    const load = `${busy} of ${plural(slots, 'slot')} in use` + (waiting ? `, ${waiting} waiting${d.queue.oldest_ms ? ` (the first for ${secs(d.queue.oldest_ms)})` : ''}` : ', nothing waits');
+    const hour = d.last_hour, refused = hour && hour.refused ? ` ${plural(hour.refused, 'request')} refused in the last ${hour.seconds >= 3500 ? 'hour' : span(hour.seconds)}.` : '';
+    const gone = out.map(g => g.state === 'failed' ? `${g.label} failed${g.error ? `: ${g.error}` : ''}` : g.state === 'drained' ? `${g.label} is out of service` : `${g.label} is being drained${g.busy ? ` (${plural(g.busy, 'request')} left)` : ''}`).join('; ');
+    const loading = gpus.filter(g => g.state === 'loading').map(g => g.label);
+    const alone = serving.length ? ` ${list(serving.map(g => g.label))} ${serving.length > 1 ? 'serve' : 'serves'}: ${load}.${refused}` : '';
+    if (d.health === 'stopping') return ['Stopping', 'warn', `The server is shutting down. ${running ? `It lets ${plural(running, 'request')} finish first` : 'Nothing runs any more'}; new requests are refused.`];
+    if (d.health === 'failed') return ['Down', 'bad', `No GPU serves, so every request is refused. ${gone}. The server tries again by itself.`];
+    if (d.health === 'drained') return ['Out of service', 'bad', 'Every GPU was drained, so every request is refused. Resume one below.'];
+    if (d.health === 'degraded') return ['Degraded', 'warn', `${gone}${loading.length ? `, ${list(loading)} loads` : ''}.${alone || ' Requests wait.'}`];
+    if (d.health === 'loading') return ['Loading', 'warn', `${list(loading)} ${loading.length > 1 ? 'load' : 'loads'} the model.${alone || ' Requests wait until it is ready.'}`];
+    // One that waits for a moment is no news. Two seconds are, or five of waiting in the last minute.
+    const minute = d.last_minute || {}, kept = d.queue.reserved || 0;
+    const crowded = (waiting && d.queue.oldest_ms > 2000) || (minute.queue_seconds > 5 && (waiting || busy >= slots - kept));
+    if (crowded && waiting && busy < slots && slots - busy <= kept) return ['Full', 'warn', `${load}. The free ${slots - busy === 1 ? 'one is' : 'ones are'} kept for requests of high priority.${refused}`];
+    if (crowded && waiting && busy < slots) return ['Full', 'warn', `${load}. Those that wait need a larger slot than the free ones, or a place for several passes.${refused}`];
+    if (crowded && waiting) return ['Full', 'warn', `${load}.${refused}`];
+    if (busy >= slots && (crowded || minute.all_full_share >= 0.5)) return ['Full', 'warn', `Every slot is in use: the next request waits.${refused}`];
+    if (crowded) return ['Full', 'warn', `${load}: every slot but ${kept === 1 ? 'the one' : 'those'} for requests of high priority.${refused}`];
+    return ['Healthy', 'good', `${load}.${refused || (hour && hour.seconds >= 3500 ? ' Nothing refused in the last hour.' : '')}`];
   }
 
-  function tiles(d) {
-    const s = d.summary, c = d.current;
-    const list = [
-      ['Running now', `${c.busy} / ${c.slots}`, `${c.queued} queued` + (c.gpus.length > 1 ? ' · ' + c.gpus.map(g => `${g.label} ${g.busy}/${g.slots}`).join(', ') : '')],
-      ['Requests', num(s.requests), `${num(s.ok)} completed` + (s.requests > s.ok ? `, ${s.requests - s.ok} not` : '')],
-      ['Cache hit (tokens)', pct(s.cache_hit_rate), `${big(s.cached_tokens)} of ${big(s.prompt_tokens)} prompt tokens`],
-      ['Prefill speed', s.prefill_per_second == null ? '–' : num(s.prefill_per_second) + ' tok/s', `${big(s.prefill_tokens)} tokens in ${num(s.prefill_seconds)} s`],
-      ['Decode speed / request', s.decode_per_second ? num(s.decode_per_second.p50, 1) + ' tok/s' : '–', s.decode_per_second ? `median; p10 ${num(s.decode_per_second.p10, 1)}, p90 ${num(s.decode_per_second.p90, 1)}` : 'no replies yet'],
-      ['Generated', num(s.generated_per_second, 1) + ' tok/s', `${big(s.generated_tokens)} tokens, ${pct(s.generated_tokens ? s.reasoning_tokens / s.generated_tokens : null, 0)} reasoning`],
-      ['Time to first token', s.first_token_ms ? secs(s.first_token_ms.p50) : '–', s.first_token_ms ? `median; p95 ${secs(s.first_token_ms.p95)}, queue p95 ${secs(s.queue_ms.p95)}` : ''],
-    ];
-    if (s.draft_acceptance != null) list.push(['Draft acceptance', pct(s.draft_acceptance), 'accepted / proposed']);
-    $('tiles').replaceChildren(...list.map(([l, v, sub]) => el('div', {class: 'card tile'}, el('div', {class: 'label'}, l), el('div', {class: 'value'}, v), el('div', {class: 'sub'}, sub))));
+  // The milliseconds of each of TERMS, or null for a record without them.
+  function terms(r) {
+    if (!r.v || r.prefill_ms == null) return null;
+    const lost = r.lost_ms || 0, read = Math.min(r.prefill_own_ms ?? r.prefill_ms, r.prefill_ms), wrote = Math.min(r.decode_own_ms ?? r.decode_ms, r.decode_ms);
+    return {parse: r.parse_ms || 0, queue: Math.max((r.queue_ms || 0) - lost, 0), lost, move: r.move_ms || 0, gpu_wait: r.gpu_wait_ms || 0, setup: r.setup_ms || 0,
+      prefill_own: read, prefill_blocked: r.prefill_ms - read, decode_own: wrote, decode_blocked: r.decode_ms - wrote, tail: r.tail_ms || 0};
   }
 
-  function live(d) {
-    const head = el('tr', {}, ...['Request', 'GPU', 'Key', 'Phase', 'Prompt', 'Cached', 'Prefill', 'Prefill tok/s', 'Generated', 'Decode tok/s', 'Age'].map((h, i) => el('th', i < 4 ? {class: 'l'} : {}, h)));
-    const rows = d.live.map(r => {
-      let phase = el('span', {class: 'phase'}, r.phase);
-      let prefill = '–';
-      if (r.phase === 'prefill' && r.prompt_tokens) {
-        const share = Math.min(1, r.processed / r.prompt_tokens);
-        prefill = el('span', {}, el('span', {class: 'bar', title: pct(share)}, el('span', {style: `width:${(100 * share).toFixed(1)}%`})), ' ', pct(share, 0));
-      } else if (r.phase === 'decode') prefill = secs(r.prefill_ms);
-      return el('tr', {},
-        el('td', {class: 'mono'}, (r.id || '').slice(-8)), el('td', {class: 'l'}, r.gpu || '–'), el('td', {class: 'l mono'}, r.key || '–'),
-        el('td', {class: 'l'}, phase), el('td', {}, num(r.prompt_tokens)), el('td', {}, r.cached_tokens == null ? '–' : num(r.cached_tokens)),
-        el('td', {}, prefill), el('td', {}, r.prefill_per_second ? num(r.prefill_per_second) : '–'),
-        el('td', {}, r.generated == null ? '–' : num(r.generated)), el('td', {}, r.decode_per_second ? num(r.decode_per_second, 1) : '–'),
-        el('td', {}, secs(r.age_ms)));
-    });
-    $('live').replaceChildren(head, ...(rows.length ? rows : [el('tr', {}, el('td', {colspan: 11, class: 'empty'}, 'Idle: no requests running.'))]));
+  // Why one request took as long as it did, in sentences.
+  function why(r) {
+    const out = [];
+    if (r.status === 'refused') return [`Refused (HTTP ${r.http}): ${REFUSALS[r.refusal] || words(r.refusal)}.`];
+    const took = {ok: 'Took', cancelled: 'The client went away after', error: 'Failed after', reset: 'Ended with its GPU, reset by another request\'s failure, after', shutdown: 'Cut off by the shutdown after'}[r.status] || 'Ran for';
+    const t = terms(r);
+    if (!t) return [`${took} ${secs(r.duration_ms)}. An older server wrote this record, which did not note where the time went.`];
+    const waits = Object.keys(TERMS).filter(k => TERMS[k][2]), waited = waits.reduce((sum, k) => sum + t[k], 0);
+    let first = `${took} ${secs(r.duration_ms)}`;
+    if (waited > 0.15 * r.duration_ms && waited > 200) {
+      const most = waits.reduce((a, k) => t[k] > t[a] ? k : a), others = {prompts: r.blocked_prefill_ms || 0, replies: r.blocked_decode_ms || 0, conversations: r.blocked_setup_ms || 0};
+      const what = Object.keys(others).reduce((a, k) => others[k] > others[a] ? k : a);
+      const reason = {queue: 'for a free slot', lost: 'on a run that was lost when its GPU failed', move: 'for another GPU to hand over its conversation', gpu_wait: 'for the GPU to finish what it was doing for others'}[most]
+        || {prompts: 'while the GPU read the prompts of others', replies: 'while the GPU wrote the replies of others', conversations: 'while the GPU restored the conversations of others'}[what];
+      first += `, of which ${secs(waited)} (${pct(waited / r.duration_ms)}) was waiting, mostly ${reason}`;
+    } else {
+      const own = ['setup', 'prefill_own', 'decode_own', 'parse'].reduce((a, k) => t[k] > t[a] ? k : a);
+      first += `, ${waited > 0.04 * r.duration_ms ? 'little' : 'almost none'} of it waiting. Most went to ` + {setup: 'restoring its conversation', prefill_own: `reading ${num(r.prefill_tokens)} prompt tokens`,
+        decode_own: `writing ${num(r.generated_tokens)} tokens${r.decode_per_second ? ` at ${num(r.decode_per_second)} a second` : ''}`, parse: 'receiving and tokenizing it'}[own];
+    }
+    out.push(first + '.');
+    if (r.stall_n) out.push(`The reply stood still ${r.stall_n === 1 ? 'once' : r.stall_n + ' times'}, for ${secs(r.stalled_ms)} in all.`);
+    if (r.requeued) out.push('It lost its GPU before any output and ran again.');
+    const share = r.prompt_tokens ? r.cached_tokens / r.prompt_tokens : null;
+    if (r.cache_lost_tokens) out.push(`The cache could have served ${big(r.cache_lost_tokens)} more tokens, but ${(CAUSES[r.cache_cause] || ['', words(r.cache_cause)])[1]}${place(r.cache_part) ? ` (${place(r.cache_part)})` : ''}.`);
+    else if (r.cache_cause === 'new_key') out.push('Nothing was cached under its key yet.');
+    else if (share != null) out.push(`The cache served ${pct(share)} of its prompt.`);
+    if (r.finish_reason === 'length') out.push(`The reply was cut off by ${r.deadline ? 'the server\'s time limit' : 'its token limit'}.`);
+    if (r.budget_ended) out.push('A budget ended its reasoning.');
+    return out;
+  }
+
+  // Requests refused in the window, by its own count and by what the first line
+  // says now: they must not tell two stories.
+  function refusals(w, d) {
+    const counted = Object.entries(w.refused).filter(([k]) => !['unauthorized', 'host_not_allowed'].includes(k)).reduce((n, [, v]) => n + v, 0);
+    const hour = d && d.last_hour, minute = d && d.last_minute;
+    if (!hour) return counted;
+    if (w.minutes === 60 && hour.seconds >= 3500) return hour.refused;
+    return Math.max(counted, w.minutes * 60 >= hour.seconds ? hour.refused : minute ? minute.refused : 0);
+  }
+
+  // The four questions, from GET /stats/window and /stats/now: [question,
+  // figure, sentence, section, whether the figure is words]. What the server
+  // does at this moment comes first, and nothing here says otherwise.
+  function answers(w, d) {
+    const s = w.summary, full = w.saturation, refused = refusals(w, d), [word] = d ? status(d) : ['Healthy'];
+    const serving = d ? d.gpus.filter(g => g.state === 'ready').map(g => g.label) : [], waiting = d ? d.queue.waiting : 0;
+    const down = ['Down', 'Out of service'].includes(word), old = (at) => aged(at, d) ? ` As of ${clock(at)}.` : '';
+    const moment = down ? 'No GPU serves now, so every request is refused.' : word === 'Stopping' ? 'New requests are refused now.' : !serving.length && d ? 'No GPU is ready yet.'
+      : word === 'Full' ? (waiting ? `${plural(waiting, 'request')} ${waiting === 1 ? 'waits' : 'wait'} now.` : 'No slot is free now.') : word === 'Degraded' ? `Only ${list(serving)} ${serving.length > 1 ? 'serve' : 'serves'} now${waiting ? `, and ${plural(waiting, 'request')} ${waiting === 1 ? 'waits' : 'wait'}` : ''}.` : '';
+    const taken = full.gpus.filter(g => g.full_share != null), fullest = taken.reduce((a, g) => !a || g.full_share > a.full_share ? g : a, null);
+    const lately = d && d.last_minute && Math.max(...(d.last_minute.full_share || [0])) >= 0.005;
+    const used = full.busy_share == null ? 'No reading of the slots yet: the first one comes within a minute.'
+      : `In ${covered(w)} ${pct(full.busy_share)} of slot time was used${taken.length > 1 ? ` (${taken.map(g => `${g.gpu} ${pct(g.busy_share)}`).join(', ')})` : ''}.` +
+        (fullest && fullest.full_share >= 0.005 ? ` ${taken.length > 1 ? `On ${fullest.gpu} all` : 'All'} slots were taken ${pct(fullest.full_share)} of the time.` : fullest && !full.reserved && !lately && word === 'Healthy' ? ' A slot was always free.' : '') +
+        (full.reserved ? ` ${plural(full.reserved, 'slot')} ${full.reserved === 1 ? 'is' : 'are'} kept for high priority; ${num(full.queue_mean, 1)} other requests waited on average.` : '');
+    const turned = refused ? `${plural(refused, 'request')} refused.` : down || word === 'Stopping' ? '' : 'Nothing was refused.';
+    const out = [['Is it full?', word === 'Full' ? 'Full now' : down ? 'Not serving' : full.busy_share == null ? '–' : `${pct(full.busy_share)} used`, [moment, used, turned].filter(Boolean).join(' '), 'speed']];
+
+    const slow = w.slow_first_tokens;
+    let where = 'Requests with records of where their time went will tell.';
+    if (slow) {
+      const waits = Object.keys(slow.share).filter(k => TERMS[k][2]), waited = waits.reduce((n, k) => n + slow.share[k], 0);
+      const most = Object.keys(slow.share).reduce((a, k) => slow.share[k] > slow.share[a] ? k : a);
+      where = `The slowest 5% took ${secs(slow.ttft_ms)} or more to the first token: ${waited >= 0.5 ? `${pct(waited)} of that was waiting, mostly ${low(TERMS[waits.reduce((a, k) => slow.share[k] > slow.share[a] ? k : a)][0]).replace('waiting ', '')}`
+        : `${pct(slow.share[most])} of that was ${low(TERMS[most][0])}`}.`;
+    }
+    out.push(['Why are requests slow?', s.first_token_ms ? `${secs(s.first_token_ms.p50)} to first token` : '–', (s.first_token_ms ? where : `No finished requests in ${covered(w)}.`) + old(w.at), 'speed']);
+
+    const worst = w.misses.find(m => m.lost_tokens > 0);
+    out.push(['Why does the cache miss?', s.cache_hit_rate == null ? '–' : `${pct(s.cache_hit_rate)} hit`,
+      (s.cache_hit_rate == null ? `No finished requests in ${covered(w)}.` : worst
+        ? `Mostly: ${low((CAUSES[worst.cause] || [words(worst.cause)])[0])}. ${plural(worst.requests, 'request')} computed ${big(worst.lost_tokens)} tokens again.`
+        : 'What missed was new: nothing that the cache held was lost.') + old(w.at), 'cache']);
+
+    // What is wrong at this moment comes before what the window suggests.
+    const a = w.advice, items = a.items.filter(i => i.id !== 'idle' || word === 'Healthy'), top = items[0], broken = d ? d.gpus.filter(g => ['failed', 'drained'].includes(g.state)).map(g => g.label) : [];
+    out.push(broken.length ? ['What should I change?', `Bring back ${list(broken)}`, `${broken.length > 1 ? 'They are' : 'It is'} out of service, and the requests have fewer slots. ${d.admin ? 'The button is under Now.' : 'Whoever may use /admin can do that.'}${top ? ` Then: ${low(top.title)}.` : ''}`, 'now', true]
+      : ['What should I change?', top ? top.title : a.requests < a.needed ? 'Too early to say' : 'Nothing stands out',
+        (top ? `${top.try}${items.length > 1 ? ` (${items.length - 1} more below.)` : ''}` : a.requests < a.needed ? `Advice needs ${a.needed} finished requests; there are ${a.requests}.` : `No rule found anything worth changing in ${covered(w)}.`) + old(w.now), 'advice', true]);
+    return out;
+  }
+  // Whether something that the server counted then is not of now any more. d: GET /stats/now.
+  const aged = (at, d = now) => !!d && at != null && d.now - at > 15;
+  const covered = (w) => w.covered_seconds < 0.95 * w.minutes * 60 ? `the ${span(w.covered_seconds)} on record` : lastly(w.minutes);
+  const lastly = (minutes) => ({15: 'the last 15 minutes', 60: 'the last hour', 360: 'the last 6 hours', 1440: 'the last 24 hours'}[minutes] || `the last ${span(minutes * 60)}`);
+
+  // --- the state of the page, kept in its address
+  const query = new URLSearchParams(location.search);
+  const state = {minutes: Number(query.get('minutes')) || 60, seconds: Number(query.get('timeline')) || (innerWidth < 560 ? 180 : 600), by: query.get('by') || 'keys', open: query.get('open') || null,
+    filters: {status: query.get('status') || '', gpu: query.get('gpu') || '', cause: query.get('cause') || '', key: query.get('key') || '', slow: query.get('slow') === '1'}};
+  let now = null, sums = null, time = null, paused = false, records = [], seen = null, admin = null;
+
+  function remember() {
+    const q = new URLSearchParams(), f = state.filters;
+    if (state.minutes !== 60) q.set('minutes', state.minutes);
+    if (query.get('timeline') || state.chosen) q.set('timeline', state.seconds);
+    if (state.by !== 'keys') q.set('by', state.by);
+    for (const k of ['status', 'gpu', 'cause', 'key']) if (f[k]) q.set(k, f[k]);
+    if (f.slow) q.set('slow', '1');
+    if (state.open) q.set('open', state.open);
+    const search = q.toString();
+    history.replaceState(null, '', location.pathname + (search ? '?' + search : '') + location.hash);
+  }
+
+  // For screen readers: at most one sentence a second.
+  let said = 0, saying = null;
+  function say(sentence) {
+    clearTimeout(saying);
+    saying = setTimeout(() => { said = Date.now(); text($('say'), sentence); }, Math.max(0, said + 1000 - Date.now()));
   }
 
   const tip = $('tip');
-  function chart(title, values, opts) {
-    const {start, seconds} = opts;
-    const fmt = opts.fmt || ((v) => num(v, 1));
-    const card = el('div', {class: 'card chart'}, el('h2', {}, title));
-    const present = values.filter(v => v != null);
-    const latest = [...values].reverse().find(v => v != null);
-    card.append(el('div', {class: 'now'}, present.length ? `latest ${fmt(latest)} · peak ${fmt(Math.max(...present))}` : 'no data in this window'));
-    const W = 600, H = 180, L = 44, R = 8, T = 8, B = 22;
-    const svg = svgEl('svg', {viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', role: 'img', 'aria-label': title});
-    let max = opts.max ?? Math.max(1e-9, ...present);
-    if (opts.max == null) {
-      // Four gridlines at a round step: 1, 2, 2.5 or 5 times a power of ten.
-      const raw = max / 4, p = Math.pow(10, Math.floor(Math.log10(raw)));
-      const step = [1, 2, 2.5, 5, 10].map(m => m * p).find(s => s >= raw);
-      max = step * 4;
-    }
-    const x = (i) => L + (W - L - R) * (i + 0.5) / values.length;
-    const y = (v) => T + (H - T - B) * (1 - v / max);
-    for (let k = 0; k <= 4; k++) {
-      const v = max * k / 4, yy = y(v);
-      svg.append(svgEl('line', {class: 'gridline', x1: L, x2: W - R, y1: yy, y2: yy}));
-      const t = svgEl('text', {class: 'axis', x: L - 6, y: yy + 4, 'text-anchor': 'end'}); t.textContent = opts.axis ? opts.axis(v) : big(v); svg.append(t);
-    }
-    for (const k of [0, Math.floor(values.length / 2), values.length - 1]) {
-      const t = svgEl('text', {class: 'axis', x: x(k), y: H - 6, 'text-anchor': k === 0 ? 'start' : k === values.length - 1 ? 'end' : 'middle'});
-      t.textContent = new Date((start + seconds * (k + (k === values.length - 1 ? 1 : 0))) * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
-      svg.append(t);
-    }
-    // Lines break where a bucket has no value.
-    let path = '', area = '', run = [];
-    const flush = () => {
-      if (!run.length) return;
-      path += run.map(([i, v], j) => `${j ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join('');
-      area += `M${x(run[0][0]).toFixed(1)},${y(0)}` + run.map(([i, v]) => `L${x(i).toFixed(1)},${y(v).toFixed(1)}`).join('') + `L${x(run[run.length - 1][0]).toFixed(1)},${y(0)}Z`;
-      run = [];
-    };
-    values.forEach((v, i) => v == null ? flush() : run.push([i, v])); flush();
-    svg.append(svgEl('path', {class: 'area', d: area}), svgEl('path', {class: 'line', d: path, 'vector-effect': 'non-scaling-stroke'}));
-    const cross = svgEl('line', {class: 'cross', y1: T, y2: H - B, visibility: 'hidden', 'vector-effect': 'non-scaling-stroke'});
-    svg.append(cross);
-    const hit = svgEl('rect', {x: L, y: 0, width: W - L - R, height: H, fill: 'transparent'});
-    hit.addEventListener('mousemove', (e) => {
-      const box = svg.getBoundingClientRect();
-      const i = Math.max(0, Math.min(values.length - 1, Math.floor(((e.clientX - box.left) / box.width * W - L) / (W - L - R) * values.length)));
-      cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
-      const from = new Date((start + seconds * i) * 1000), to = new Date((start + seconds * (i + 1)) * 1000);
-      const hm = (dt) => dt.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
-      tip.textContent = `${hm(from)}–${hm(to)}: ${values[i] == null ? 'no data' : fmt(values[i])}`;
-      tip.style.display = 'block'; tip.style.left = (e.clientX + 12) + 'px'; tip.style.top = (e.clientY - 28) + 'px';
-    });
-    hit.addEventListener('mouseleave', () => { tip.style.display = 'none'; cross.setAttribute('visibility', 'hidden'); });
-    svg.append(hit);
-    card.append(svg);
+  function hover(x, y, title, lines) {
+    tip.replaceChildren(el('b', {}, title), ...lines.map(([k, v, mark]) => el('div', {}, el('span', {}, mark || null, k), el('b', {class: 'num'}, v))));
+    tip.hidden = false;
+    const box = tip.getBoundingClientRect();
+    tip.style.left = Math.max(4, Math.min(x + 14, innerWidth - box.width - 6)) + 'px';
+    tip.style.top = Math.max(4, y - box.height - 12 < 4 ? y + 18 : y - box.height - 12) + 'px';
+  }
+  const unhover = () => { tip.hidden = true; };
+
+  // --- pieces
+  // parts: [[name, value, fill], ...]: a bar with one block for each.
+  function parts(values, thin) {
+    const total = values.reduce((n, [, v]) => n + v, 0);
+    return el('span', {class: 'bar-parts' + (thin ? ' thin' : ''), role: 'img', 'aria-label': values.filter(([, v]) => v / total >= 0.005).map(([k, v]) => `${k} ${pct(v / total)}`).join(', ')},
+      values.filter(([, v]) => v / total >= 0.002).map(([k, v, look]) => el('span', {class: look, style: `flex-grow:${(v / total).toFixed(4)}`, title: `${k}: ${pct(v / total)}`})));
+  }
+  const termParts = (t) => Object.keys(TERMS).filter(k => t[k] > 0).map(k => [TERMS[k][0], t[k], TERMS[k][1]]);
+  const meter = (share, label) => el('span', {class: 'meter', role: 'img', 'aria-label': label}, el('span', {style: `width:${(100 * Math.min(1, share)).toFixed(1)}%`}));
+
+  // --- now
+  let announced = '', announcedAt = 0;
+  function renderStatus() {
+    const [word, tone, sentence] = status(now);
+    text($('word'), word);
+    $('word').className = 'word ' + tone;
+    text($('sentence'), sentence);
+    text($('model'), now.model);
+    text($('uptime'), 'up ' + span(now.uptime_s));
+    const title = `${now.queue.waiting ? `(${now.queue.waiting}) ` : ''}${word} | Citron`;
+    if (document.title !== title) document.title = title;
+    // The numbers change every second: say them when the word does, or after a while.
+    if (word !== announced || Date.now() - announcedAt > 60000) { announced = word; announcedAt = Date.now(); text($('announce'), `${word}. ${sentence}`); }
+  }
+
+  const TONES = {ready: 'good', loading: 'warn', draining: 'warn', drained: 'warn', failed: 'bad'};
+  const STATES = {ready: 'serving', loading: 'loading', draining: 'draining', drained: 'out of service', failed: 'failed'};
+  const SLOT_LABELS = ['Slot', 'Conversation', 'Doing', 'Tokens', 'Tokens/s', 'Kept waiting', 'Age'];
+  const cards = new Map();
+
+  function gpuCard(g) {
+    const card = {node: el('div'), title: el('h3', {}, g.label), state: el('span', {class: 'chip'}), slots: el('span', {class: 'num'}), hw: el('span', {class: 'sub num'}), error: el('p', {class: 'bad'}), button: el('button', {type: 'button'}), body: el('tbody')};
+    card.table = el('div', {class: 'scroll'}, el('table', {class: 'slim'}, el('caption', {class: 'hidden'}, `Slots of ${g.label}`), el('thead', {}, el('tr', {}, SLOT_LABELS.map((h, i) => el('th', {scope: 'col', class: i < 3 ? 'l' : ''}, h)))), card.body));
+    card.button.addEventListener('click', () => askGpu(card.gpu));
+    card.node.append(el('div', {class: 'gpu-head'}, card.title, card.state, card.slots, card.hw, el('span', {class: 'end'}, card.button)), card.error, card.table);
     return card;
   }
 
-  function charts(d) {
-    const s = d.series, o = {start: s.start, seconds: s.seconds};
-    $('charts').replaceChildren(
-      chart('Generated tokens per second (all requests)', s.generated_per_second, {...o, fmt: v => num(v, 1) + ' tok/s'}),
-      chart('Prefill tokens per second (all requests)', s.prefill_per_second, {...o, fmt: v => num(v, 0) + ' tok/s'}),
-      chart('Prompt cache hit rate (tokens)', s.cache_hit_rate, {...o, max: 1, fmt: v => pct(v), axis: v => pct(v, 0)}),
-      chart('Busy slots (minute snapshots)', s.busy_slots, {...o, max: Math.max(1, d.current.slots), fmt: v => num(v, 1) + ' busy', axis: v => num(v, 0)}),
-      chart('Requests finished per bucket', s.requests, {...o, fmt: v => num(v) + ' requests'}),
-    );
+  const sensors = (hw) => !hw ? '' : [hottest(hw) && `${hottest(hw)[1]} °C`, hw.power_w != null && `${hw.power_w} W`, hw.vram_used != null && gib(hw.vram_used), hw.link_width && hw.link_width < (hw.link_width_max || 0) && `PCIe x${hw.link_width}`].filter(Boolean).join(', ');
+  // The sensor nearest to its limit, or the hottest where none is known.
+  function hottest(hw) {
+    const temps = Object.entries(hw.temp_c || {}), limit = hw.temp_crit_c || {};
+    return temps.sort((a, b) => b[1] / (limit[b[0]] || 200) - a[1] / (limit[a[0]] || 200) || b[1] - a[1])[0];
   }
 
-  function reasons(d) {
-    const s = d.summary, entries = Object.entries(s.reasons).sort((a, b) => b[1] - a[1]);
-    const total = entries.reduce((a, [, n]) => a + n, 0);
-    const kids = [el('span', {class: 'muted'}, 'Outcome'), el('span'), el('span', {class: 'muted'}, 'Requests'), el('span', {class: 'muted'}, 'Tokens computed')];
-    for (const [reason, n] of entries) {
-      kids.push(el('span', {}, label(reason)), el('div', {class: 'track'}, el('span', {style: `width:${(100 * n / total).toFixed(1)}%`})),
-                el('span', {}, `${num(n)} (${pct(n / total, 0)})`), el('span', {}, big(s.reason_tokens[reason] || 0)));
+  function doing(r) {
+    const [what, look] = PHASES[r.phase] || [words(r.phase), 'p-rest'];
+    const more = r.phase === 'prefill' && r.prompt_tokens ? ` ${pct(r.processed / r.prompt_tokens, 0)}` : r.phase === 'decode' ? ` ${num(r.generated)}` : ` ${secs(r.phase_ms)}`;
+    return {value: [swatch(look), what + more, r.loop_passes > 1 ? `, ${r.loop_passes} passes` : ''], sign: what + more, class: 'l'};
+  }
+
+  function slotCells(row, g) {
+    const r = row.live, capacity = g.n_ctx;
+    if (!r) {
+      const kept = row.tokens;
+      return [row.slot, {value: kept ? [el('span', {class: 'name mono', title: row.key}, row.key || 'no key')] : '–', sign: kept ? row.key : '', class: 'l'}, {value: row.busy ? 'finishing' : kept ? 'idle' : 'empty', class: 'l', title: kept && !row.busy ? 'The slot keeps this conversation until another needs it' : ''},
+        {value: kept ? [meter(kept / capacity, `${pct(kept / capacity)} of the slot`), big(kept)] : '–', sign: kept}, '–', '–', '–'];
     }
-    $('reasons').replaceChildren(...(entries.length ? kids : [el('span', {class: 'empty'}, 'No requests in this window.')]));
+    const held = r.processed != null ? r.processed + (r.generated || 0) : r.prompt_tokens;
+    return [row.slot ?? '…', {value: [...name(r), r.priority && r.priority !== 'normal' ? ` ${r.priority} priority` : ''], sign: r.id, class: 'l', title: `${r.id}${r.key ? `, key ${r.key}` : ''}`}, doing(r),
+      {value: [meter(held / capacity, `${pct(held / capacity)} of the slot`), big(held)], sign: held}, r.decode_per_second && r.phase === 'decode' ? num(r.decode_per_second) : '–', r.blocked_ms ? secs(r.blocked_ms) : '–', secs(r.age_ms)];
   }
 
-  function totals(d) {
-    const s = d.summary;
-    const p = (q) => q ? `${secs(q.p50)} / ${secs(q.p95)} / ${secs(q.max)}` : '–';
-    const rows = [
-      ['Requests by status', Object.entries(s.statuses).map(([k, n]) => `${k} ${n}`).join(', ') || '–'],
-      ['Finish reasons', Object.entries(s.finish_reasons).map(([k, n]) => `${k} ${n}`).join(', ') || '–'],
-      ['Cache paths', Object.entries(s.paths).map(([k, n]) => `${k} ${n}`).join(', ') || '–'],
-      ['Whole prompt from cache', `${num(s.full_hits)} of ${num(s.ok)} requests`],
-      ['Queue wait p50 / p95 / max', p(s.queue_ms)],
-      ['First token p50 / p95 / max', p(s.first_token_ms)],
-      ['Request time p50 / p95 / max', p(s.duration_ms)],
-      ['GPU time prefill / decode', `${num(s.prefill_seconds)} s / ${num(s.decode_seconds)} s`],
-      ['Cache store', d.current.store_bytes == null ? '–' : `${(d.current.store_bytes / 2 ** 30).toFixed(1)} GiB of ${d.current.store_budget_bytes ? (d.current.store_budget_bytes / 2 ** 30).toFixed(1) : '–'} GiB, ${num(d.current.store_entries)} entries`],
-      ['Host memory available', d.current.host_available_bytes == null ? '–' : (d.current.host_available_bytes / 2 ** 30).toFixed(1) + ' GiB'],
+  function renderNow() {
+    const box = $('gpus');
+    for (const g of now.gpus) {
+      let card = cards.get(g.gpu);
+      if (!card) { card = gpuCard(g); cards.set(g.gpu, card); box.append(card.node); }
+      card.gpu = g;
+      text(card.state, STATES[g.state] || g.state);
+      card.state.className = 'chip ' + (TONES[g.state] || '');
+      text(card.slots, `${g.busy} of ${g.slots} slots in use`);
+      text(card.hw, sensors(g.hw));
+      text(card.error, g.error || '');
+      show(card.error, !!g.error);
+      show(card.table, g.busy > 0 || ['ready', 'draining'].includes(g.state));
+      show(card.button, !!now.admin);
+      text(card.button, {ready: 'Drain', loading: 'Drain'}[g.state] || (g.state === 'failed' ? 'Try again' : 'Resume'));
+      card.button.setAttribute('aria-label', `${card.button.textContent} ${g.label}`);
+      const mine = now.live.filter(r => r.phase !== 'queued' && (r.gpu || now.gpus[0].label) === g.label), at = new Map(mine.map(r => [r.slot, r]));
+      const slots = g.slot_list.map(s => ({...s, live: at.get(s.slot)}));
+      // Those that hold a slot but do not know yet which.
+      const early = mine.filter(r => r.slot == null).map(r => ({live: r}));
+      rows(card.body, [...slots, ...early], s => s.slot != null ? 's' + s.slot : s.live.id, s => slotCells(s, g), {labels: SLOT_LABELS, row: (node, s) => { node.className = s.live ? '' : 'idle'; }});
+    }
+    const m = now.last_minute;
+    text($('now-sub'), m && m.seconds >= 5 ? `In the last ${m.seconds >= 55 ? 'minute' : span(m.seconds)}: ${num(m.generated_per_second)} tokens/s written; slots used: ${now.gpus.map((g, i) => `${now.gpus.length > 1 ? g.label + ' ' : ''}${g.state === 'ready' ? pct(m.busy_share[i], 0) : STATES[g.state] || g.state}`).join(', ')}.${now.loops ? ` Requests with several passes: ${now.loops.busy} of ${now.loops.slots} places taken${now.loops.queued ? `, ${now.loops.queued} waiting` : ''}.` : ''}` : '');
+    const waiting = now.live.filter(r => r.phase === 'queued');
+    show($('waiting'), waiting.length > 0);
+    text($('waiting-h'), `${plural(waiting.length, 'request')} waiting for a slot (${now.queue.depth} may)`);
+    rows($('waiting-rows'), waiting, r => r.id, r => [{value: [...name(r), r.priority && r.priority !== 'normal' ? ` ${r.priority} priority` : ''], sign: r.id, class: 'l'}, {value: r.id.slice(-8), class: 'l mono', title: r.id}, num(r.prompt_tokens), secs(r.phase_ms)],
+      {labels: ['Conversation', 'Request', 'Prompt tokens', 'Waits for']});
+  }
+
+  // --- charts. Drawn at the size they have, so that text is never stretched.
+  const charts = new Map();
+  // Names for the ticks of an axis up to max: one style for all of them.
+  const compact = (max) => (v) => max < 1e4 ? num(v) : v === 0 ? '0' : max < 1e6 ? (v / 1e3).toFixed(v % 1e3 ? 1 : 0) + 'K' : (v / 1e6).toFixed(v % 1e6 ? 1 : 0) + 'M';
+  const nice = (max, whole) => {
+    if (!(max > 1e-6)) return 1;
+    // Four steps of 1, 2, 2.5 or 5 times a power of ten; whole ones for things that are counted.
+    const raw = max / 4, p = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 2.5, 5, 10].map(m => m * p).find(s => s >= raw - 1e-12 && (!whole || Number.isInteger(s))) || Math.ceil(raw);
+    return whole ? Math.max(1, step) : step;
+  };
+
+  // spec: {id, title, fmt, axis, max, whole, series: [{name, look, values}]}.
+  // look: decode, prefill or wait for what is of that phase, else count.
+  function chart(spec, start, seconds, until) {
+    let c = charts.get(spec.id);
+    if (!c) {
+      c = {node: el('div', {class: 'chart'}), sub: el('span', {class: 'sub num'}), plot: el('div', {class: 'plot'}), legend: el('div', {class: 'legend'}), table: false, at: null};
+      c.button = el('button', {type: 'button', 'aria-pressed': 'false', 'aria-label': `Table: ${spec.title}`, on: {click: () => { c.table = !c.table; c.button.setAttribute('aria-pressed', String(c.table)); draw(c); }}}, 'Table');
+      c.node.append(el('div', {class: 'head'}, el('h3', {}, spec.title), c.sub, el('span', {class: 'end'}, c.button)), c.legend, c.plot);
+      charts.set(spec.id, c);
+      $('charts').append(c.node);
+      if (sizes) sizes.observe(c.plot);
+      if (spec.series.length > 1) c.legend.append(...spec.series.map(s => el('span', {}, el('span', {class: `key c-${s.look}`, 'aria-hidden': 'true'}), s.name)));
+    }
+    Object.assign(c, {spec, start, seconds, until});
+    const values = spec.series[0].values, present = values.filter(v => v != null);
+    text(c.sub, present.length ? `highest ${spec.fmt(Math.max(...present))}` : 'nothing in this window');
+    draw(c);
+  }
+
+  function draw(c) {
+    const {spec, start, seconds} = c, n = spec.series[0].values.length;
+    // The last point is still going on, unless the numbers are old.
+    c.old = aged(c.until);
+    const end = c.old ? clock(c.until) : 'now';
+    const from = (i) => clock(start + seconds * i, seconds < 60), when = (i) => `${from(i)} to ${i === n - 1 ? end : from(i + 1)}`;
+    if (c.table) {
+      // Made once: whoever reads it stays where they are.
+      if (!c.body) {
+        c.svg = null; c.body = el('tbody');
+        c.plot.replaceChildren(el('table', {}, el('caption', {class: 'hidden'}, spec.title), el('thead', {}, el('tr', {}, el('th', {scope: 'col', class: 'l'}, 'Time'), spec.series.map(s => el('th', {scope: 'col'}, s.name)))), c.body));
+      }
+      return void rows(c.body, Array.from({length: n}, (_, k) => n - 1 - k), i => (start + seconds * i).toFixed(1), i => [{value: when(i), class: 'l', tag: 'th'}, ...spec.series.map(s => s.values[i] == null ? '–' : spec.fmt(s.values[i]))]);
+    }
+    c.body = null;
+    const W = Math.max(220, c.plot.clientWidth || 400), H = 168, L = 42, R = 10, T = 8, B = 22;
+    const all = spec.series.flatMap(s => s.values).filter(v => v != null);
+    const step = spec.max ? spec.max / 4 : nice(Math.max(1e-9, ...all), spec.whole), most = spec.max || step * Math.max(1, Math.ceil(Math.max(...all, 0) / step - 1e-9));
+    const x = (i) => L + (W - L - R) * (i + 0.5) / n, y = (v) => T + (H - T - B) * (1 - v / most);
+    const plot = svg('svg', {width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img', tabindex: '0', 'aria-label': `${spec.title}. ${c.sub.textContent}. Arrow keys read the points.`});
+    const steps = spec.max && spec.whole ? wholeTicks(spec.max) : Array.from({length: Math.round(most / step) + 1}, (_, k) => k * step);
+    for (const v of steps) plot.append(svg('line', {class: v ? 'gridline' : 'base', x1: L, x2: W - R, y1: y(v), y2: y(v)}), svg('text', {class: 'axis', x: L - 6, y: y(v) + 4, 'text-anchor': 'end'}, (spec.axis || compact(most))(v)));
+    for (const k of W < 330 ? [0, n - 1] : [0, Math.floor(n / 2), n - 1]) plot.append(svg('text', {class: 'axis', x: x(k), y: H - 5, 'text-anchor': k === 0 ? 'start' : k === n - 1 ? 'end' : 'middle'}, k === n - 1 ? end : clock(start + seconds * k, false)));
+    for (const s of spec.series) {
+      // Lines break where there is no value; one alone is a dot.
+      const runs = [];
+      s.values.forEach((v, i) => { if (v == null) return; if (i && s.values[i - 1] != null) runs[runs.length - 1].push(i); else runs.push([i]); });
+      const line = runs.map(run => run.map((i, j) => `${j ? 'L' : 'M'}${x(i).toFixed(1)},${y(s.values[i]).toFixed(1)}`).join('')).join('');
+      if (s === spec.series[0]) plot.append(svg('path', {class: `area c-${s.look}`, d: runs.filter(run => run.length > 1).map(run => `M${x(run[0]).toFixed(1)},${y(0)}` + run.map(i => `L${x(i).toFixed(1)},${y(s.values[i]).toFixed(1)}`).join('') + `L${x(run[run.length - 1]).toFixed(1)},${y(0)}Z`).join('')}));
+      plot.append(svg('path', {class: `line c-${s.look}`, d: line}));
+      for (const run of runs) if (run.length === 1) plot.append(svg('circle', {class: `dot c-${s.look}`, cx: x(run[0]), cy: y(s.values[run[0]]), r: 4}));
+    }
+    const cross = svg('line', {class: 'cross', y1: T, y2: H - B, x1: 0, x2: 0, visibility: 'hidden'});
+    plot.append(cross);
+    const read = (i, px, py) => {
+      c.at = i;
+      cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
+      const lines = spec.series.map(s => [s.name, s.values[i] == null ? 'no data' : spec.fmt(s.values[i]), spec.series.length > 1 ? el('span', {class: `key c-${s.look}`}) : null]);
+      hover(px, py, when(i), lines);
+      return `${when(i)}: ${lines.map(([k, v]) => `${k} ${v}`).join(', ')}`;
+    };
+    const leave = () => { c.at = null; unhover(); cross.setAttribute('visibility', 'hidden'); };
+    const point = (e) => { const box = plot.getBoundingClientRect(); read(Math.max(0, Math.min(n - 1, Math.floor((e.clientX - box.left - L) / (W - L - R) * n))), e.clientX, e.clientY); };
+    const by = (i) => { const box = plot.getBoundingClientRect(); say(read(i, box.left + x(i), box.top + 30)); };
+    fill(plot, {on: {pointermove: point, pointerdown: point, pointerleave: leave, blur: leave, keydown: (e) => {
+      const to = {ArrowLeft: (c.at ?? n) - 1, ArrowRight: (c.at ?? n - 2) + 1, Home: 0, End: n - 1}[e.key];
+      if (to == null) return e.key === 'Escape' ? leave() : undefined;
+      e.preventDefault(); by(Math.max(0, Math.min(n - 1, to)));
+    }}}, []);
+    const focused = c.svg && document.activeElement === c.svg, at = c.at;
+    c.svg = plot;
+    c.plot.replaceChildren(plot);
+    if (focused) { plot.focus({preventScroll: true}); if (at != null) by(at); }
+  }
+  // Ticks for a chart whose top is a count, such as 8 slots.
+  const wholeTicks = (max) => { const step = Math.max(1, Math.ceil(max / 4)); const out = []; for (let v = 0; v < max; v += step) out.push(v); return [...out.filter(v => max - v >= step * 0.75 || v === 0), max]; };
+
+  // --- the window
+  // Every second, since the first of them speaks of now, and into the nodes
+  // that are there: a link in them may have the focus.
+  const answered = [];
+  function renderAnswers() {
+    if (!sums) return;
+    answers(sums, now).forEach(([question, figure, sentence, section, long], i) => {
+      let a = answered[i];
+      if (!a) {
+        a = answered[i] = {figure: el('p'), sentence: el('span'), link: el('a', {'aria-label': `Details: ${question}`}, 'Details')};
+        $('answers').append(el('div', {class: 'answer'}, el('h2', {}, question), a.figure, el('p', {}, a.sentence, ' ', a.link)));
+      }
+      text(a.figure, figure); a.figure.className = 'figure' + (long ? ' words' : '');
+      text(a.sentence, sentence);
+      a.link.setAttribute('href', '#' + section);
+    });
+    // Where a number is not of now, it says of when it is.
+    for (const node of document.querySelectorAll('[data-asof]')) { const at = sums[node.dataset.asof]; text(node, aged(at) ? `as of ${clock(at)}` : ''); }
+    for (const c of charts.values()) if (c.old !== aged(c.until)) draw(c);
+  }
+
+  function renderWindow() {
+    const w = sums, s = w.summary, sat = w.saturation;
+    for (const node of document.querySelectorAll('[data-window]')) text(node, `${plural(s.requests, 'request')} in ${covered(w)}`);
+    renderAnswers();
+
+    const d = s.decode_per_second, times = [['To the first token', s.first_token_ms], ['To the first token of the answer', s.first_content_ms], ['In all', s.duration_ms], ['Waiting for a slot', s.queue_ms],
+      ['Reply, tokens per second', d ? `${num(d.p50)} in the middle, ${num(d.p10)} for the slowest tenth, ${num(d.p90)} for the fastest` : '–'],
+      ['All replies together', `${num(s.generated_per_second)} tokens per second, ${s.generated_tokens ? pct(s.reasoning_tokens / s.generated_tokens, 0) : '–'} of them reasoning`]];
+    rows($('percentiles'), times, r => r[0], ([label, q]) => [{value: label, class: 'l', tag: 'th'}, ...(typeof q === 'string' ? [{value: q, span: 4, class: 'words'}] : ['p50', 'p90', 'p95', 'max'].map(k => q ? secs(q[k]) : '–'))]);
+
+    const share = w.time_share;
+    redraw($('share'), [share, !!s.requests], () => (share ? [parts(termParts(share)), el('ul', {class: 'parts'}, Object.keys(TERMS).filter(k => share[k] >= 0.0005 || !['lost', 'move'].includes(k)).map(k => el('li', {}, swatch(TERMS[k][1]), TERMS[k][0], el('b', {}, pct(share[k])))))]
+      : [el('p', {class: 'muted'}, s.requests ? 'The records of this window are of an older server, which did not note it.' : 'No finished requests in this window.')]));
+
+    const c = w.series, tokens = (v) => num(v) + ' tokens/s', slots = w.saturation.gpus.reduce((n, g) => n + g.slots, 0);
+    const top = Math.max(slots, ...c.queued.filter(v => v != null));
+    for (const spec of [
+      {id: 'generated', title: 'Tokens written', fmt: tokens, series: [{name: 'Tokens per second', look: 'decode', values: c.generated_per_second}]},
+      {id: 'prefill', title: 'Prompt tokens computed', fmt: tokens, series: [{name: 'Tokens per second', look: 'prefill', values: c.prefill_per_second}]},
+      {id: 'slots', title: 'Slots in use, requests waiting', fmt: v => num(v, 1), max: top <= slots ? slots : null, whole: true, axis: v => num(v), series: [{name: 'Slots in use', look: 'count', values: c.busy_slots}, {name: 'Waiting', look: 'wait', values: c.queued}]},
+      {id: 'hits', title: 'Prompt tokens from the cache', fmt: v => pct(v, 1), max: 1, axis: v => pct(v, 0), series: [{name: 'Share', look: 'count', values: c.cache_hit_rate}]},
+      {id: 'finished', title: 'Requests finished', fmt: v => num(v), whole: true, axis: v => num(v), series: [{name: `In ${span(c.seconds)}`, look: 'count', values: c.requests}]},
+    ]) chart(spec, c.start, c.seconds, c.now);
+
+    const CARD = ['GPU', 'Its time', 'Prefill', 'Restoring', 'Decode, shared', 'Decode, alone', 'Between steps', 'Idle', 'Requests per step', 'Slot time used', 'All slots taken'];
+    rows($('cards'), sat.gpus, g => g.gpu, g => {
+      const f = g.phases || {}, idle = f.busy == null ? null : Math.max(0, 1 - f.busy);
+      const bar = f.busy == null ? '–' : [parts([['Prefill', f.prefill || 0, 'p-prefill'], ['Restoring', f.cache || 0, 'p-setup'], ['Decode', (f.decode_batched || 0) + (f.decode_alone || 0), 'p-decode'], ['Between steps', f.other || 0, 'p-rest'], ['Idle', idle, 'p-free']], true)];
+      const total = Object.values(g.rows || {}).reduce((a, b) => a + b, 0);
+      return [{value: g.gpu, class: 'l', tag: 'th'}, {value: bar, sign: JSON.stringify(f), class: 'l'}, ...['prefill', 'cache', 'decode_batched', 'decode_alone', 'other'].map(k => f.busy == null ? '–' : pct(f[k] || 0)), pct(idle),
+        {value: g.rows_mean ? num(g.rows_mean, 1) : '–', title: Object.entries(g.rows || {}).map(([k, n]) => `${k}: ${pct(n / total)}`).join(', ')}, pct(g.busy_share), pct(g.full_share)];
+    }, {labels: CARD, wide: [3, 5, 6], mid: [3, 5, 6]});
+
+    renderCache(); renderGroups(); renderHardware(); renderAdvice(); renderFilters();
+  }
+
+  function renderCache() {
+    const s = sums.summary, rate = s.prefill_own_per_second;
+    text($('cache-sub'), s.prompt_tokens ? `${pct(s.cache_hit_rate, 1)} of ${big(s.prompt_tokens)} prompt tokens came from the cache; ${num(s.full_hits)} of ${plural(s.ok, 'request')} found all of their history.${s.lost_tokens && rate ? ` ${big(s.lost_tokens)} tokens lost are about ${span(s.lost_tokens / rate)} of prefill.` : ''}` : '');
+    const body = $('misses');
+    if (!sums.misses.length) return none(body, 6, s.requests ? 'Every request found its whole history.' : 'No finished requests in this window.');
+    if (!body.kept) body.replaceChildren();
+    rows(body, sums.misses, m => JSON.stringify([m.cause, m.reason, m.role, m.tool]), m => [
+      {value: el('button', {type: 'button', class: 'plain', title: 'Show these requests', on: {click: () => m.cause && filter({cause: m.cause})}}, m.cause ? (CAUSES[m.cause] || [words(m.cause)])[0] : `${cap(words(m.reason))} (older record)`), sign: m.cause + m.reason, class: 'l'},
+      {value: el('span', {class: 'brief'}, place({role: m.role, tool: m.tool}) || '–'), sign: m.role + m.tool, class: 'l'}, num(m.requests), m.lost_tokens == null ? '–' : big(m.lost_tokens), m.lost_tokens && s.lost_tokens ? pct(m.lost_tokens / s.lost_tokens) : '–',
+      {value: [m.keys.map((k, i) => [i ? ' ' : null, el('button', {type: 'button', class: 'plain mono', on: {click: () => filter({key: k})}}, k)]).flat(), m.key_count > m.keys.length ? el('span', {class: 'muted'}, ` and ${m.key_count - m.keys.length} more`) : null].flat(), sign: m.keys.join() + m.key_count, class: 'l'},
+    ], {labels: ['What changed', 'Where', 'Requests', 'Tokens lost', 'Share', 'Conversations']});
+  }
+
+  function renderGroups() {
+    const labelled = sums.labels.count > 0, by = labelled ? state.by : 'keys', field = by === 'keys' ? 'key' : 'label', other = by === 'keys' ? 'label' : 'key';
+    show($('by'), labelled);
+    for (const b of $('by').querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.dataset.by === by));
+    const {count, rows: listed} = sums[by], body = $('groups');
+    text($('conversations-sub'), count > listed.length ? `The ${listed.length} of ${num(count)} that lost the most to cache misses` : count ? plural(count, by === 'keys' ? 'key' : 'label') : '');
+    if (!listed.length) return none(body, 12, sums.summary.requests ? 'No request had a prompt_cache_key. Send one for each conversation, so that it finds its cache and shows up here.' : 'No finished requests in this window.');
+    if (!body.kept) body.replaceChildren();
+    rows(body, listed, g => by + g[field], g => [
+      {value: [el('button', {type: 'button', class: 'plain' + (by === 'keys' ? ' mono' : ''), title: 'Show its requests', on: {click: () => filter({key: g[field]})}}, el('span', {class: 'name', title: g[field]}, g[field])), g[other].length ? el('span', {class: 'muted' + (by === 'keys' ? '' : ' mono')}, ' ' + g[other].join(', ')) : null], sign: g[field] + g[other], class: 'l', tag: 'th'},
+      num(g.requests), big(g.prompt_tokens), pct(g.hit_rate), g.lost_tokens ? big(g.lost_tokens) : '0', {value: g.cause && g.lost_tokens ? (CAUSES[g.cause] || [words(g.cause)])[0] : '–', class: 'l'},
+      secs(g.ttft_ms && g.ttft_ms.p50), secs(g.ttft_ms && g.ttft_ms.p95), pct(g.blocked_share), big(g.generated_tokens), pct(g.reasoning_share, 0), num(g.length_caps),
+    ], {labels: ['Name', 'Requests', 'Prompt tokens', 'Cached', 'Lost', 'Main cause', 'First token, half within', '95%', 'Waiting for others', 'Reply tokens', 'Reasoning', 'Cut off'], wide: [2, 6, 9, 10, 11], mid: [2, 9, 10, 11]});
+  }
+
+  function renderHardware() {
+    const HW = ['GPU', 'Memory', 'Hottest sensor', 'Power', 'Fan', 'Clock', 'PCIe link', 'Activity'], known = sums.hardware.some(g => Object.keys(g).length > 1);
+    rows($('sensors'), sums.hardware, g => g.gpu, g => {
+      const hot = hottest(g), limit = hot && (g.temp_crit_c || {})[hot[0]], narrow = g.link_width && g.link_width_max && g.link_width < g.link_width_max;
+      return [{value: g.gpu, class: 'l', tag: 'th'}, g.vram_used == null ? '–' : `${gib(g.vram_used)} of ${gib(g.vram_total)}`,
+        hot ? {value: `${hot[0]} ${hot[1]} °C${limit ? ` of ${limit}` : ''}`, class: limit && hot[1] >= limit - 5 ? 'bad' : '', title: Object.entries(g.temp_c).map(([k, t]) => `${k} ${t} °C`).join(', ')} : '–',
+        g.power_w == null ? '–' : `${g.power_w}${g.power_cap_w ? ` of ${g.power_cap_w}` : ''} W`, g.fan_rpm == null ? '–' : `${num(g.fan_rpm)} rpm`, g.core_mhz == null ? '–' : `${num(g.core_mhz)} MHz`,
+        g.link_width ? {value: `x${g.link_width}${narrow ? ` of x${g.link_width_max}` : ''}${g.link_gts ? `, ${g.link_gts} GT/s` : ''}`, class: narrow ? 'warn' : ''} : '–', g.busy_pct == null ? '–' : g.busy_pct + '%'];
+    }, {labels: HW});
+    const narrow = sums.hardware.filter(g => g.link_width && g.link_width < (g.link_width_max || 0)).map(g => g.gpu);
+    text($('sensors-note'), !known ? 'The kernel gives no readings for these GPUs.' : 'Activity is near 100% long before a GPU is full: look at its slots instead. A link that is idle runs at a lower speed.' +
+      (narrow.length ? ` ${list(narrow)} ${narrow.length > 1 ? 'sit' : 'sits'} in a narrower slot than the card could use, which slows moving conversations to and from the cache, not decoding.` : '') +
+      (sums.hardware_by === 'order' ? ' The driver gives no PCI addresses, so the readings were matched to the GPUs by their order: they may be swapped.' : ''));
+    const c = sums.current, kinds = c.store_kinds || {}, names = {parked: 'conversations', shadow: 'background copies', pin: 'pinned openings', checkpoint: 'saved states'};
+    const dropped = Object.entries(sums.evictions).filter(([k]) => k !== 'replaced');
+    const reasons = {count: 'too many conversations', bytes: 'no room', shadow: 'background copies', pin: 'pins'};
+    const memory = [
+      ['Prompt cache in RAM', c.store_bytes == null ? '–' : [c.store_limit_bytes ? meter(c.store_bytes / c.store_limit_bytes, pct(c.store_bytes / c.store_limit_bytes)) : null, `${gib(c.store_bytes)} of ${gib(c.store_limit_bytes)}, ${plural(c.store_entries || 0, 'conversation')}`], `${c.store_bytes} ${c.store_limit_bytes} ${c.store_entries}`],
+      ['Made up of', Object.entries(kinds).filter(([, v]) => v > 0).map(([k, v]) => `${names[k] || k} ${gib(v)}`).join(', ') || 'nothing yet'],
+      ['It may hold now', gib(c.store_budget_bytes)],
+      ['Free on the host', c.host_available_bytes == null ? '–' : `${gib(c.host_available_bytes)}${c.host_floor_bytes ? `; the cache leaves ${gib(c.host_floor_bytes)} alone` : ''}`],
+      ['This server', c.process_anon_bytes == null ? '–' : gib(c.process_anon_bytes)],
+      ['Cache on disk', c.disk_bytes == null ? 'off' : `${gib(c.disk_bytes)}, ${num(c.disk_entries)} entries`],
+      [`Dropped in ${covered(sums)}`, dropped.length ? dropped.map(([k, n]) => `${num(n)} for ${reasons[k] || k}`).join(', ') : 'nothing'],
     ];
-    $('totals').replaceChildren(...rows.map(([k, v]) => el('tr', {}, el('td', {class: 'l muted'}, k), el('td', {}, v))));
+    rows($('memory'), memory, m => m[0].startsWith('Dropped') ? 'dropped' : m[0], ([k, v, sign]) => [{value: k, class: 'l', tag: 'th'}, {value: v, sign: sign || String(v), class: 'wrap'}]);
   }
 
-  function recent(d) {
-    const heads = ['Finished', 'Status', 'GPU', 'Key', 'Effort', 'Prompt', 'Cached', 'Cache outcome', 'Prefill', 'Prefill tok/s', 'Generated', 'Decode tok/s', 'Queue', 'Total'];
-    const head = el('tr', {}, ...heads.map((h, i) => el('th', [0, 1, 2, 3, 4, 7].includes(i) ? {class: 'l'} : {}, h)));
-    const rows = d.recent.map(r => el('tr', {},
-      el('td', {}, clock(r.t)), el('td', {class: 'l'}, el('span', {class: 'status ' + (r.status || '')}, el('span', {}, r.status === 'ok' ? (r.finish_reason || 'ok') : r.status))),
-      el('td', {class: 'l'}, r.gpu || '–'), el('td', {class: 'l mono'}, r.key || '–'), el('td', {class: 'l'}, r.effort || '–'),
-      el('td', {}, num(r.prompt_tokens)), el('td', {}, r.prompt_tokens ? pct(r.cached_tokens / r.prompt_tokens, 0) : '–'),
-      el('td', {class: 'l'}, r.cache_reason ? `${label(r.cache_path)}, ${label(r.cache_reason)}` : '–'),
-      el('td', {}, r.prefill_tokens ? `${num(r.prefill_tokens)} in ${secs(r.prefill_ms)}` : '–'), el('td', {}, r.prefill_tokens ? num(r.prefill_per_second) : '–'),
-      el('td', {}, num(r.generated_tokens) + (r.reasoning_tokens ? ` (${num(r.reasoning_tokens)} r)` : '')),
-      el('td', {}, r.decode_per_second ? num(r.decode_per_second, 1) : '–'), el('td', {}, secs(r.queue_ms)), el('td', {}, secs(r.duration_ms))));
-    $('recent').replaceChildren(head, ...(rows.length ? rows : [el('tr', {}, el('td', {colspan: heads.length, class: 'empty'}, 'No finished requests in this window.'))]));
-    $('recent-note').textContent = d.summary.requests > d.recent.length ? `(newest ${d.recent.length} of ${num(d.summary.requests)})` : '';
-    const logs = $('logfiles');
-    logs.replaceChildren(
-      d.log_dir ? `Logged to ${d.log_dir}, kept ${d.retention_hours} h. ` : `Kept in memory for ${d.retention_hours} h (start with --request-log DIR to keep it across restarts). `,
-      el('a', {href: '/stats/requests?format=jsonl&hours=' + d.retention_hours, download: 'citron-requests.jsonl'}, 'Download requests (JSONL)'),
-      ' · ', el('a', {href: '/stats?minutes=' + minutes}, 'Raw stats (JSON)'),
-      ' · ', el('a', {href: '/metrics'}, 'Prometheus /metrics'));
+  function renderAdvice() {
+    const a = sums.advice;
+    redraw($('advice-list'), a, () => (a.items.length ? a.items.map(i => el('li', {}, el('h3', {}, el('span', {class: 'chip ' + (i.level === 'warn' ? 'warn' : '')}, i.level === 'warn' ? 'Worth fixing' : 'Good to know'), ' ', i.title), el('p', {}, i.text), el('p', {}, el('b', {}, i.try))))
+      : [el('li', {class: 'muted'}, a.requests < a.needed ? `Not enough to go by: ${a.requests} finished requests in this window, and it takes ${a.needed}.` : `Nothing stands out in ${plural(a.requests, 'finished request')}.`)]));
   }
 
-  async function refresh() {
-    clearTimeout(timer);
-    for (const b of document.querySelectorAll('.windows button')) b.setAttribute('aria-pressed', String(Number(b.dataset.min) === minutes));
-    try {
-      const res = await fetch('/stats?minutes=' + minutes + '&recent=200', {cache: 'no-store'});
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const d = await res.json();
-      $('model').textContent = d.model || '';
-      $('uptime').textContent = 'up ' + secs((d.now - d.started_at) * 1000);
-      tiles(d); live(d); charts(d); reasons(d); totals(d); recent(d);
-      $('updated').textContent = 'updated ' + clock(d.now);
-      $('updated').className = 'meta';
-    } catch (e) {
-      $('updated').textContent = 'server unreachable (' + e.message + '), retrying';
-      $('updated').className = 'meta err';
+  // --- the timeline
+  const LANE = 17, GAP = 4;
+  const START = {ok: '', running: '', length: ''};
+  function renderTimeline() {
+    const box = $('timeline'), t = time;
+    text($('time-sub'), `The last ${span(t.to - t.from)}, as of ${clock(t.to)}. Press a block to see its request.`);
+    for (const b of $('spans').querySelectorAll('button')) b.setAttribute('aria-pressed', String(Number(b.dataset.sec) === state.seconds));
+    const length = t.to - t.from, blocks = t.lanes.flatMap((lane, l) => lane.blocks.map(b => ({...b, lane, l})));
+    const phases = (b) => { const [s0, s1, s2, s3, s4, s5] = b.t; return [['Waited for the GPU', s1 - s0], ['Restoring', s2 - s1], ['Prefill', s3 - s2], ['Decode', s4 - s3], ['Finishing', s5 - s4]]; };
+    if ($('time-table').getAttribute('aria-pressed') === 'true') {
+      if (!box.body) {
+        box.body = el('tbody');
+        box.replaceChildren(el('div', {class: 'scroll tall'}, el('table', {}, el('thead', {}, el('tr', {}, ['Started', 'Slot', 'Conversation', 'Waited for the GPU', 'Restoring', 'Prefill', 'Decode', 'Stood still', 'Status'].map((h, i) => el('th', {scope: 'col', class: i < 3 || i === 8 ? 'l' : ''}, h)))), box.body)));
+      }
+      return void rows(box.body, blocks.sort((a, b) => b.t[0] - a.t[0]), b => b.id, b => [{value: clock(t.from + b.t[0]), class: 'l'}, {value: `${b.lane.gpu} slot ${b.lane.slot}`, class: 'l'}, {value: name(b), sign: b.id, class: 'l'}, ...phases(b).slice(0, 4).map(([, v]) => secs(1000 * v)),
+        b.stalls ? secs(1000 * b.stalls.reduce((n, s) => n + s[1], 0)) : '–', {value: b.status, class: 'l'}]);
     }
-    timer = setTimeout(refresh, document.hidden ? 15000 : 2000);
+    box.body = null;
+    const W = Math.max(box.clientWidth || 800, 620), L = 92, R = 8, Q = 34, x = (s) => L + (W - L - R) * Math.max(0, Math.min(1, s / length));
+    const groups = [...new Set(t.lanes.map(l => l.gpu))], top = Q + 14, y = (l) => top + l * (LANE + GAP) + groups.indexOf(t.lanes[l].gpu) * 8;
+    const H = (t.lanes.length ? y(t.lanes.length - 1) + LANE : top) + 24;
+    const root = svg('svg', {width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img', tabindex: '0', 'aria-label': `Timeline of ${plural(t.lanes.length, 'slot')} with ${plural(blocks.length, 'request')}. Arrow keys go from request to request, Enter opens one.`});
+    const hatch = (id, look) => svg('pattern', {id, width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)'}, svg('rect', {class: 'h-bg', width: 6, height: 6}), svg('line', {class: `h-line ${look}`, x1: 1.5, x2: 1.5, y1: 0, y2: 6}));
+    root.append(svg('defs', {}, hatch('h-wait', 'h-wait'), hatch('h-decode', 'h-decode')));
+    // Requests waiting for a slot, as steps.
+    const peak = Math.max(1, ...t.queue.map(([, n]) => n));
+    let area = `M${x(0)},${Q}`, level = 0;
+    for (const [at, n] of t.queue) { area += `L${x(at).toFixed(1)},${(Q - level * (Q - 6) / peak).toFixed(1)}L${x(at).toFixed(1)},${(Q - n * (Q - 6) / peak).toFixed(1)}`; level = n; }
+    root.append(svg('text', {class: 'axis', x: 0, y: Q}, t.queue.length ? `Waiting, up to ${peak}` : 'Nothing waited'), svg('line', {class: 'base', x1: L, x2: W - R, y1: Q, y2: Q}), svg('path', {class: 't-queue', d: `${area}L${x(length)},${Q - level * (Q - 6) / peak}L${x(length)},${Q}Z`}));
+    const step = [15, 30, 60, 120, 300, 600, 900, 1800, 3600].find(s => length / s <= (W - L) / 90) || 7200;
+    for (let at = Math.ceil(t.from / step) * step; at < t.to; at += step) root.append(svg('line', {class: 'gridline', x1: x(at - t.from), x2: x(at - t.from), y1: Q, y2: H - 20}), svg('text', {class: 'axis', x: x(at - t.from), y: H - 6, 'text-anchor': 'middle'}, clock(at, step < 60)));
+    t.lanes.forEach((lane, l) => root.append(svg('rect', {class: 't-lane', x: L, y: y(l), width: W - L - R, height: LANE}), svg('text', {class: 'axis', x: 0, y: y(l) + 12.5}, `${lane.gpu} slot ${lane.slot}`)));
+    const over = svg('g');
+    for (const [i, b] of blocks.entries()) {
+      const top = y(b.l), bar = (from, to, attrs) => { const a = x(from), w = x(to) - a; if (w > 0.15) root.append(svg('rect', {x: a.toFixed(1), y: top, width: w.toFixed(1), height: LANE, ...attrs})); };
+      const [s0, s1, s2, s3, s4, s5] = b.t;
+      bar(s0, s1, {fill: 'url(#h-wait)'}); bar(s1, s2, {class: 't-setup'}); bar(s2, s3, {class: 't-prefill'}); bar(s3, b.running ? s5 : Math.max(s4, s3), {class: 't-decode'});
+      // A hairline where one phase ends and the next begins.
+      for (const [before, at, after] of [[s0, s1, s2], [s1, s2, s3], [s2, s3, s5]]) if (x(at) - x(before) > 3 && x(after) - x(at) > 3) root.append(svg('rect', {class: 't-gap', x: (x(at) - 0.5).toFixed(1), y: top, width: 1, height: LANE}));
+      for (const [at, long] of b.stalls || []) bar(at, at + long, {fill: 'url(#h-decode)'});
+      // A hairline between neighbours; red where a request did not end well.
+      if (!b.running) root.append(svg('rect', {class: START[b.status] == null ? 't-bad' : 't-gap', x: (x(s5) - (START[b.status] == null ? 2.5 : 1)).toFixed(1), y: top, width: START[b.status] == null ? 2.5 : 1, height: LANE}));
+      over.append(svg('rect', {class: 't-hit', 'data-i': i, x: x(s0).toFixed(1), y: top - 1, width: Math.max(3, x(s5) - x(s0)).toFixed(1), height: LANE + 2}));
+    }
+    const mark = svg('rect', {class: 't-on', visibility: 'hidden', height: LANE + 2});
+    root.append(over, mark);
+    let at = null;
+    const read = (i, px, py) => {
+      const b = blocks[at = i];
+      box.reading = b.id;
+      fill(mark, {x: x(b.t[0]) - 1, y: y(b.l) - 1, width: Math.max(4, x(b.t[5]) - x(b.t[0]) + 2), visibility: 'visible'}, []);
+      const lines = [...phases(b).filter(([, v]) => v >= 0.01).map(([k, v]) => [k, secs(1000 * v)]), ...(b.stalls ? [['Stood still in its reply', secs(1000 * b.stalls.reduce((n, s) => n + s[1], 0))]] : [])];
+      const title = `${b.label || b.key || 'no key'}, ${b.running ? 'running' : b.status}, from ${clock(t.from + b.t[0])}`;
+      hover(px, py, title, lines);
+      return `${b.lane.gpu} slot ${b.lane.slot}: ${title}. ${lines.map(l => l.join(' ')).join(', ')}`;
+    };
+    const leave = () => { unhover(); mark.setAttribute('visibility', 'hidden'); at = null; };
+    const go = (i) => { const box = root.getBoundingClientRect(), b = blocks[i]; say(read(i, box.left + x(b.t[0]), box.top + y(b.l))); };
+    const open = () => { if (at != null && !blocks[at].running) openRequest(blocks[at].id, true); };
+    fill(root, {on: {pointermove: (e) => { const i = e.target.dataset && e.target.dataset.i; if (i != null) read(Number(i), e.clientX, e.clientY); else if (at != null) leave(); }, pointerleave: leave, blur: leave, click: open, keydown: (e) => {
+      if (e.key === 'Enter') return open();
+      if (!blocks.length || !/^Arrow/.test(e.key)) return e.key === 'Escape' ? leave() : undefined;
+      e.preventDefault();
+      if (at == null) return go(blocks.length - 1);
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') return go(Math.max(0, Math.min(blocks.length - 1, at + (e.key === 'ArrowLeft' ? -1 : 1))));
+      const lane = blocks[at].l + (e.key === 'ArrowUp' ? -1 : 1), near = blocks.map((b, i) => [i, b]).filter(([, b]) => b.l === lane).sort((a, b) => Math.abs(a[1].t[0] - blocks[at].t[0]) - Math.abs(b[1].t[0] - blocks[at].t[0]))[0];
+      if (near) go(near[0]);
+    }}}, []);
+    // Whoever reads it goes on where they were: at the same block, and on a
+    // narrow screen at the same place, which is the newest at first.
+    const focused = document.activeElement && document.activeElement.parentNode === box, before = box.reading, left = box.drawnOnce ? box.scrollLeft : 1e6;
+    unhover();
+    box.replaceChildren(root);
+    box.scrollLeft = left; box.drawnOnce = true; box.reading = before;
+    if (focused) { root.focus({preventScroll: true}); const i = blocks.findIndex(b => b.id === before); if (i >= 0) go(i); }
   }
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-  refresh();
+
+  // --- the list of requests
+  const LABELS = ['Ended', 'Status', 'Ran on', 'Conversation', 'Prompt', 'Cached', 'Cache', 'First token', 'Reply', 'Tokens/s', 'Total', 'Where it went'];
+  const OUTCOMES = {ok: 'good', running: 'good', error: 'bad', reset: 'bad'};
+  const ended = (r) => r.status === 'ok' ? ({stop: 'finished', tool_calls: 'called a tool', length: 'cut off'}[r.finish_reason] || 'finished') : r.status === 'refused' ? `refused: ${words(r.refusal)}` : r.status === 'error' ? 'failed' : r.status;
+  const details = new Map();
+
+  function requestCells(r) {
+    const t = terms(r), first = r.ttft_ms ?? (r.v || r.status !== 'ok' ? null : r.queue_ms + r.prefill_ms), opened = state.open === r.id;
+    return [{value: el('button', {type: 'button', class: 'plain num', 'aria-expanded': String(opened), 'aria-label': `${clock(r.t)}, ${ended(r)}: details`, on: {click: () => openRequest(state.open === r.id ? null : r.id)}}, clock(r.t)), sign: opened, class: 'l'},
+      {value: el('span', {class: 'brief'}, ended(r)), sign: ended(r), class: 'l ' + (r.finish_reason === 'length' ? 'warn' : OUTCOMES[r.status] === 'bad' ? 'bad' : r.status === 'ok' ? '' : 'warn')}, {value: r.gpu ? `${r.gpu}${r.slot != null ? ` slot ${r.slot}` : ''}` : r.slot != null ? `slot ${r.slot}` : '–', class: 'l'},
+      {value: name(r), sign: r.id, class: 'l', title: r.key ? `key ${r.key}` : ''}, big(r.prompt_tokens), r.prompt_tokens && r.cached_tokens != null ? pct(r.cached_tokens / r.prompt_tokens, 0) : '–',
+      {value: el('span', {class: 'brief'}, cause(r) || (r.cache_reason ? (r.cache_reason === 'hit' ? words(r.cache_path) : words(r.cache_reason)) : '–')), sign: r.id, class: 'l' + (cause(r) ? '' : ' muted')}, secs(first), r.generated_tokens == null ? '–' : num(r.generated_tokens),
+      r.decode_per_second ? num(r.decode_per_second) : '–', secs(r.duration_ms), {value: t && r.duration_ms ? parts(termParts(t), true) : '–', sign: r.id, class: 'l'}];
+  }
+
+  function detail(r) {
+    const t = terms(r), at = (term, d = 0) => t && t[term] != null ? secs(t[term]) : '–';
+    const facts = [['Request', r.id], ['Client\'s own name for it', r.client_id], ['Label', r.label], ['Key', r.key], ['Ran on', r.gpu && r.gpu + (r.slot != null ? `, slot ${r.slot}` : '')], ['Reasoning effort', r.effort], ['Passes', r.loop_passes], ['Priority', r.priority || (r.v ? 'normal' : null)],
+      ['Prompt', r.prompt_tokens != null && `${num(r.prompt_tokens)} tokens: ${num(r.cached_tokens)} cached, ${num(r.prefill_tokens)} computed`], ['Cached tokens came from', r.cache_path && {live: 'its slot', parked: 'the cache in RAM', pin: 'a pinned opening', shared: 'another conversation', disk: 'the disk', none: 'nowhere'}[r.cache_path]],
+      ['Changed in', place(r.cache_part)], ['Reply', r.generated_tokens != null && `${num(r.generated_tokens)} tokens${r.reasoning_tokens ? `, ${num(r.reasoning_tokens)} of them reasoning` : ''}`], ['First token of the answer after', r.ttfc_ms && secs(r.ttfc_ms)],
+      ['Requests per step', r.rows_mean && num(r.rows_mean, 1)], ['Drafts that held', r.draft_n && `${num(r.draft_accepted)} of ${num(r.draft_n)}`], ['Largest size', r.context_peak && `${num(r.context_peak)} tokens`]].filter(([, v]) => v);
+    const kinds = {prefill: 'others\' prompts', decode: 'others\' replies', setup: 'others\' conversations being restored', other: 'the host'};
+    return el('div', {class: 'detail'}, el('p', {class: 'why'}, why(r).join(' ')),
+      t && r.duration_ms ? [parts(termParts(t)), el('ul', {class: 'parts'}, Object.keys(TERMS).filter(k => t[k] >= 1).map(k => el('li', {}, swatch(TERMS[k][1]), TERMS[k][0], el('b', {}, secs(t[k])))))] : null,
+      r.stalls ? el('p', {class: 'sub', style: 'margin-top:8px'}, `Longest stops: ${r.stalls.map(([from, ms, by]) => `${secs(ms)} at ${secs(from)} into the reply, for ${kinds[by] || by}`).join('; ')}.`) : null,
+      el('dl', {class: 'facts'}, facts.map(([k, v]) => el('div', {}, el('dt', {}, k), el('dd', {}, String(v))))),
+      el('a', {href: '/stats/requests/' + encodeURIComponent(r.id)}, 'The whole record (JSON)'));
+  }
+  // Made once: an open one must not lose what somebody selected in it.
+  function detailRow(r) {
+    if (!details.has(r.id)) { details.clear(); details.set(r.id, el('tr', {}, el('td', {colspan: LABELS.length, class: 'full'}, detail(r)))); }
+    return [details.get(r.id)];
+  }
+
+  let extra = null; // An opened request that the list does not hold.
+  function renderRequests() {
+    const f = state.filters, filtered = f.status || f.gpu || f.cause || f.key || f.slow, body = $('rows');
+    show($('f-clear'), !!filtered);
+    const listed = extra && !records.some(r => r.id === extra.id) ? [extra, ...records] : records;
+    text($('requests-sub'), sums ? `${num(sums.summary.requests)} in ${covered(sums)}${aged(sums.at) ? `, as of ${clock(sums.at)}` : ''}` : '');
+    text($('rows-note'), listed.length ? `${filtered ? 'Matching requests' : 'Requests'}, newest first${records.length >= 200 ? `: the last ${num(records.length)}. Narrow them down with the filters, or download them all below` : ''}.` : '');
+    if (!listed.length) return none(body, LABELS.length, filtered ? 'No request in this window matches the filters.' : 'No finished requests in this window. They appear here as soon as they end.');
+    if (!body.kept) body.replaceChildren();
+    rows(body, listed, r => r.id, requestCells, {labels: LABELS, wide: [2, 4, 6, 7, 8, 9, 11], mid: [2, 4, 8, 9], row: (node, r) => { node.className = state.open === r.id ? 'open' : ''; }, after: r => state.open === r.id ? detailRow(r) : []});
+  }
+
+  async function openRequest(id, scroll) {
+    state.open = id; extra = null;
+    if (id && !records.some(r => r.id === id)) { try { extra = await get('/stats/requests/' + encodeURIComponent(id)); } catch (e) { state.open = null; } }
+    remember(); renderRequests();
+    const row = $('rows').kept && $('rows').kept.get(id);
+    if (scroll && row) { row.node.scrollIntoView({block: 'center'}); row.cells[0].firstChild.focus({preventScroll: true}); }
+  }
+
+  function filter(change) {
+    Object.assign(state.filters, {status: '', gpu: '', cause: '', key: '', slow: false}, change);
+    applyFilters();
+    $('requests').scrollIntoView();
+  }
+  function applyFilters() { showFilters(); remember(); loadRequests(true).catch(() => {}); }
+  function showFilters() {
+    const f = state.filters;
+    for (const k of ['status', 'gpu', 'cause', 'key']) if ($('f-' + k).value !== f[k]) $('f-' + k).value = f[k];
+    $('f-slow').checked = f.slow;
+  }
+  let options = '';
+  function renderFilters() {
+    const gpus = now ? now.gpus.map(g => g.label) : [], causes = Object.keys(CAUSES), sign = gpus.join();
+    if (sign === options) return;
+    options = sign;
+    show($('f-gpu-label'), gpus.length > 1);
+    $('f-gpu').replaceChildren(el('option', {value: ''}, 'any'), ...gpus.map(g => el('option', {value: g}, g)));
+    $('f-cause').replaceChildren(el('option', {value: ''}, 'any'), ...causes.map(c => el('option', {value: c}, CAUSES[c][0])));
+    showFilters();
+  }
+
+  // --- draining and resuming GPUs
+  const dialog = $('ask');
+  function ask(title, words, action, act) {
+    text($('ask-h'), title); text($('ask-text'), words); text($('ask-yes'), action); text($('ask-error'), '');
+    show($('ask-token-label'), now.admin === 'token' && !admin);
+    $('ask-token').value = '';
+    $('ask-yes').onclick = act;
+    if (!dialog.open) dialog.showModal();
+  }
+  function askGpu(g) {
+    const drain = ['ready', 'loading'].includes(g.state), others = now.gpus.filter(o => o !== g && o.state === 'ready').map(o => o.label);
+    const words = drain
+      ? `${g.label} gets no new requests. ${g.busy ? `The ${plural(g.busy, 'request')} on it finish first, however long that takes. ` : ''}Its other conversations wait in the shared cache, and its memory becomes free. ${others.length ? `${list(others)} ${others.length > 1 ? 'go' : 'goes'} on serving.` : 'No other GPU is ready.'}`
+      : `${g.label} loads the model again and then takes requests. Close whatever else uses its memory first.`;
+    ask(drain ? `Drain ${g.label}?` : g.state === 'failed' ? `Load ${g.label} again?` : `Resume ${g.label}?`, words, drain ? 'Drain' : g.state === 'failed' ? 'Load' : 'Resume', () => act(g, drain ? 'drain' : 'resume'));
+  }
+  async function act(g, what, force) {
+    // The admin token lives in this variable and nowhere else.
+    if (now.admin === 'token' && !admin) admin = $('ask-token').value;
+    $('ask-yes').disabled = true;
+    try {
+      const giveUp = new AbortController(), late = setTimeout(() => giveUp.abort(), 30000);
+      const res = await fetch(`/admin/gpus/${encodeURIComponent(g.gpu)}/${what}${force ? '?force=1' : ''}`, {method: 'POST', body: '{}', signal: giveUp.signal, headers: {'Content-Type': 'application/json', ...(admin ? {Authorization: 'Bearer ' + admin} : {})}}).finally(() => clearTimeout(late));
+      if (res.ok) { dialog.close(); tick(); return; }
+      const problem = (await res.json().catch(() => ({}))).error || {};
+      if (res.status === 401) { admin = null; show($('ask-token-label'), now.admin === 'token'); text($('ask-error'), 'The server did not accept that token.'); }
+      else if (problem.code === 'last_gpu') ask(`Drain ${g.label}, the last one?`, 'No other GPU is ready to serve. Every request is refused until you resume one.', 'Drain all the same', () => act(g, what, true));
+      else text($('ask-error'), problem.message || `The server answered ${res.status}.`);
+    } catch (e) { text($('ask-error'), 'The server did not answer. Look at the state of the GPU before you try again.'); } finally { $('ask-yes').disabled = false; }
+  }
+
+  // --- settings
+  async function renderSettings() {
+    const body = $('settings-body');
+    try {
+      const props = await get('/props'), c = props.citron || {}, given = c.config_given || {}, config = c.config || {};
+      const value = (v) => v === true ? 'on' : v === false ? 'off' : v == null ? '–' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+      const set = (names) => el('dl', {class: 'settings'}, names.map(k => el('div', {}, el('dt', {}, el('span', {class: 'mono'}, k)), el('dd', {}, value(config[k]), given[k] ? el('span', {class: 'muted'}, ` (${words(given[k])})`) : null))));
+      const mine = Object.keys(config).filter(k => given[k]), rest = Object.keys(config).filter(k => !given[k] && config[k] != null);
+      const plan = c.plan || [], part = {weights: 'Weights', kv: 'Conversations', state: 'Recurrent state', scratch: 'Work space', head: 'Output layer', drafter: 'Drafter', loop: 'Several passes', total: 'In all', available: 'Free before the start'};
+      body.replaceChildren(...[
+        mine.length ? [el('h3', {}, 'Set for this server'), set(mine)] : null, rest.length ? el('details', {style: 'margin-top:10px'}, el('summary', {}, `${rest.length} more at their defaults`), set(rest)) : null,
+        plan.length ? [el('h3', {style: 'margin-top:14px'}, 'Planned GPU memory'), el('div', {class: 'scroll'}, el('table', {}, el('thead', {}, el('tr', {}, el('th', {scope: 'col', class: 'l'}, 'GPU'), Object.values(part).map(p => el('th', {scope: 'col'}, p)))), el('tbody', {}, plan.map(p => el('tr', {}, el('th', {scope: 'row', class: 'l'}, p.gpu ?? 'default'), Object.keys(part).map(k => el('td', {}, gib(p[k], 2))))))))] : null,
+        c.build ? el('p', {class: 'sub', style: 'margin-top:12px'}, 'Build: ' + Object.entries(c.build).filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).join(', ')) : null,
+      ].flat().filter(Boolean));
+      if (!body.firstChild) text(body, 'The server was started by a program that does not tell its settings.');
+    } catch (e) { text(body, `The settings could not be read (${e.message}).`); }
+  }
+
+  // --- asking the server
+  // Gives up after limit milliseconds: a connection can go silent without
+  // ending. giveUp: an AbortController, to end it sooner.
+  async function get(path, limit = 30000, giveUp = new AbortController()) {
+    const late = setTimeout(() => giveUp.abort(), limit);
+    try {
+      const res = await fetch(path, {cache: 'no-store', signal: giveUp.signal});
+      if (!res.ok) throw Object.assign(new Error('HTTP ' + res.status), {status: res.status});
+      return await res.json();
+    } finally { clearTimeout(late); }
+  }
+  const reason = (e) => e.status ? `answered ${e.status}` : e.name === 'AbortError' ? 'does not answer' : 'cannot be reached';
+
+  // Of each part of the page: when it last came or failed to, how often it has
+  // failed since, and what asks for it now.
+  const PARTS = {window: 'The numbers', timeline: 'The timeline', requests: 'The list of requests'};
+  const last = {window: 0, timeline: 0, requests: 0}, fails = {}, trouble = {}, asking = {};
+  // Ten seconds, and after failures up to five minutes: what fails may be what
+  // costs the server most.
+  const due = (what) => Date.now() - last[what] > Math.min(300000, 10000 * 2 ** Math.max(0, (fails[what] || 0) - 1));
+  const came = (what) => { last[what] = Date.now(); fails[what] = 0; delete trouble[what]; };
+  const failed = (what, e) => { last[what] = Date.now(); fails[what] = (fails[what] || 0) + 1; trouble[what] = e; };
+  const again = (...parts) => { for (const what of parts) { last[what] = 0; fails[what] = 0; } };
+
+  // What could not be refreshed, since when, and what is shown instead.
+  function renderTrouble() {
+    const since = {window: sums && sums.now, timeline: time && time.to, requests: listed}, out = [];
+    for (const [what, e] of Object.entries(trouble)) {
+      const other = what === 'window' && (!sums || shown !== state.minutes);
+      out.push(other ? `The numbers of ${lastly(state.minutes)} could not be read: the server ${reason(e)}.${sums ? ` Below are still those of ${covered(sums)}.` : ''}`
+        : `${PARTS[what]} below ${what === 'window' ? 'are' : 'is'} not updated${since[what] ? ` since ${clock(since[what])}` : ''}: the server ${reason(e)}.`);
+    }
+    if (out.length) out.push('The page tries again by itself.');
+    text($('notice'), out.join(' '));
+    show($('notice'), out.length > 0);
+  }
+
+  const PATHS = {window: () => '/stats/window?minutes=' + state.minutes, timeline: () => '/stats/timeline?seconds=' + state.seconds};
+  // anew: somebody chose another length, so what is on its way is not wanted.
+  async function load(what, anew, take) {
+    if (asking[what]) { if (!anew) return; asking[what].abort(); }
+    const mine = asking[what] = new AbortController();
+    try {
+      const d = await get(PATHS[what](), 30000, mine);
+      if (asking[what] !== mine) return;
+      came(what); take(d);
+    } catch (e) {
+      if (asking[what] !== mine) return;
+      failed(what, e);
+      throw e;
+    } finally {
+      if (asking[what] === mine) { asking[what] = null; if (what === 'window') $('main').classList.remove('stale'); renderTrouble(); }
+    }
+  }
+  let shown = null; // The minutes that sums is of.
+  const loadWindow = (anew) => load('window', anew, d => { sums = d; shown = state.minutes; renderWindow(); renderRequests(); });
+  const loadTimeline = (anew) => load('timeline', anew, d => { time = d; renderTimeline(); });
+
+  // The newest requests of the window that the filters let through, or, with
+  // some at hand, those that ended since.
+  const MOST = 200;
+  let asked = 0, listing = false, listed = null;
+  async function loadRequests(anew) {
+    if (listing && !anew) return;
+    const mine = ++asked, f = state.filters, q = new URLSearchParams({limit: MOST}), count = now ? now.logged : 0, at = now && now.now;
+    listing = true;
+    if (anew || !records.length) q.set('since', (now ? now.now : Date.now() / 1000) - state.minutes * 60); else q.set('after', records[0].id);
+    for (const k of ['status', 'gpu', 'cause', 'key']) if (f[k]) q.set(k, f[k]);
+    if (f.slow && sums && sums.summary.duration_ms) q.set('min_ms', sums.summary.duration_ms.p90);
+    try {
+      const more = await get('/stats/requests?' + q);
+      if (mine !== asked) return;
+      // More ended than it gives: there would be a hole behind them.
+      if (q.has('after') && more.length >= MOST) return await loadRequests(true);
+      const from = (now ? now.now : 0) - state.minutes * 60;
+      records = [...more.reverse(), ...(anew ? [] : records)].filter(r => r.t >= from).slice(0, 400);
+      seen = count; listed = at;
+      came('requests');
+      renderRequests();
+    } catch (e) {
+      if (mine !== asked) return;
+      // The server started again, or forgot that request.
+      if (e.status === 404 && q.has('after')) { records = []; return loadRequests(true); }
+      failed('requests', e);
+      if (anew) seen = null;
+      throw e;
+    } finally { if (mine === asked) { listing = false; renderTrouble(); } }
+  }
+
+  let timer = null, failures = 0;
+  async function tick() {
+    clearTimeout(timer);
+    try {
+      now = await get('/stats/now', 5000);
+      // It may be another server by now.
+      if (failures) { again('window', 'timeline', 'requests'); seen = null; }
+      failures = 0;
+      $('main').classList.remove('old');
+      renderStatus(); renderNow(); renderFilters(); renderAnswers();
+      if (!document.hidden) {
+        // Slower ones do not hold up the next look at the slots.
+        const later = (promise) => promise.catch(() => {});
+        if (due('window')) later(loadWindow());
+        if (due('timeline')) later(loadTimeline());
+        if (fails.requests ? due('requests') : seen !== now.logged) later(loadRequests(seen == null));
+      }
+    } catch (e) {
+      failures += 1;
+      text($('word'), 'No answer');
+      $('word').className = 'word bad';
+      text($('sentence'), `The server ${reason(e)}. ${now ? `Not updated since ${clock(now.now)}: everything below is from then. ` : ''}Trying again.`);
+      $('main').classList.add('old');
+      if (failures === 2) { text($('announce'), 'The server does not answer.'); announced = ''; document.title = 'No answer | Citron'; }
+    }
+    if (paused) return showPause();
+    clearTimeout(timer);
+    timer = setTimeout(tick, document.hidden ? 30000 : failures ? Math.min(1000 * failures, 10000) : 1000);
+  }
+
+  // --- controls
+  const showPause = () => text($('sentence'), `Updates are paused. This was at ${now ? clock(now.now) : 'the start'}.`);
+  const press = (group, on) => { for (const b of $(group).querySelectorAll('button')) b.setAttribute('aria-pressed', String(on(b))); };
+  function theme(value) {
+    try { if (value) localStorage.setItem('citron-theme', value); else localStorage.removeItem('citron-theme'); } catch (e) { /* no storage */ }
+    if (value) document.documentElement.setAttribute('data-theme', value); else document.documentElement.removeAttribute('data-theme');
+    press('themes', b => b.dataset.theme === (value || ''));
+  }
+  for (const b of $('windows').querySelectorAll('button')) b.addEventListener('click', () => {
+    state.minutes = Number(b.dataset.min); press('windows', o => o === b); remember();
+    $('main').classList.add('stale');
+    again('window', 'requests'); loadWindow(true).catch(() => {}).then(() => loadRequests(true)).catch(() => {});
+  });
+  for (const b of $('themes').querySelectorAll('button')) b.addEventListener('click', () => theme(b.dataset.theme));
+  for (const b of $('spans').querySelectorAll('button')) b.addEventListener('click', () => { state.seconds = Number(b.dataset.sec); state.chosen = true; press('spans', o => o === b); remember(); again('timeline'); loadTimeline(true).catch(() => {}); });
+  for (const b of $('by').querySelectorAll('button')) b.addEventListener('click', () => { state.by = b.dataset.by; remember(); renderGroups(); });
+  $('time-table').addEventListener('click', () => { $('time-table').setAttribute('aria-pressed', String($('time-table').getAttribute('aria-pressed') !== 'true')); if (time) renderTimeline(); });
+  $('pause').addEventListener('click', () => {
+    paused = !paused;
+    $('pause').setAttribute('aria-pressed', String(paused)); text($('pause'), paused ? 'Resume updates' : 'Pause updates');
+    if (paused) { clearTimeout(timer); showPause(); } else tick();
+  });
+  for (const k of ['status', 'gpu', 'cause']) $('f-' + k).addEventListener('change', () => { state.filters[k] = $('f-' + k).value; applyFilters(); });
+  let typing = null;
+  $('f-key').addEventListener('input', () => { clearTimeout(typing); typing = setTimeout(() => { state.filters.key = $('f-key').value.trim(); remember(); loadRequests(true).catch(() => {}); }, 300); });
+  $('f-slow').addEventListener('change', () => { state.filters.slow = $('f-slow').checked; applyFilters(); });
+  $('f-clear').addEventListener('click', () => filter({}));
+  $('ask-no').addEventListener('click', () => dialog.close());
+  $('ask-token').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('ask-yes').click(); });
+  $('settings-box').addEventListener('toggle', () => { if ($('settings-box').open) renderSettings(); });
+  if (typeof ResizeObserver !== 'undefined') {
+    // What a link leads to must not end up behind what stays at the top: all of
+    // the header, or on a small screen its first line.
+    const stuck = new ResizeObserver(() => { document.documentElement.style.scrollPaddingTop = ($('top').offsetHeight || $('state').offsetHeight) + 8 + 'px'; });
+    stuck.observe($('top')); stuck.observe($('state'));
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !paused) tick(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') unhover(); });
+
+  const sizes = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver((entries) => {
+    for (const {target} of entries) {
+      if (target.clientWidth === target.drawn) continue;
+      target.drawn = target.clientWidth;
+      if (target.id === 'timeline') { if (time) renderTimeline(); } else for (const c of charts.values()) if (c.plot === target && !c.table) draw(c);
+    }
+  });
+  if (sizes) sizes.observe($('timeline'));
+
+  $('time-legend').append(...[['Waits for the GPU', 'p-wait'], ['Restoring', 'p-setup'], ['Prefill', 'p-prefill'], ['Decode', 'p-decode'], ['Reply stands still', 'p-decode-w']].map(([k, look]) => el('span', {}, swatch(look), k)), el('span', {}, el('span', {class: 'sw', style: 'width:3px;background:var(--bad)'}), 'Did not end well'));
+  $('links').append(...[['Requests of the last 24 hours (JSONL)', '/stats/requests?format=jsonl', 'citron-requests.jsonl'], ['Minute snapshots (JSONL)', '/stats/requests?format=jsonl&type=snapshot', 'citron-snapshots.jsonl'], ['Numbers of this page (JSON)', '/stats/window'], ['Metrics for Prometheus', '/metrics'], ['Health', '/health']]
+    .map(([k, href, download]) => el('a', {href, download}, k)));
+  theme((() => { try { return localStorage.getItem('citron-theme'); } catch (e) { return null; } })());
+  press('windows', b => Number(b.dataset.min) === state.minutes);
+  press('spans', b => Number(b.dataset.sec) === state.seconds);
+  // For test/dashboard_page_test.rb.
+  globalThis.citronPage = {status, why, terms, answers, wholeTicks, nice};
+  tick().then(() => state.open && openRequest(state.open, true));
 })();
 </script>
 </body>

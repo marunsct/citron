@@ -6,7 +6,7 @@
 #include <time.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 38  /* modes 2..39: wide prompt tails, batched decode widths 2-8 (31-37), cached short tails 8 and 4 (38-39) */
+#define EXTRA_COMMANDS 42  /* modes 2..43: wide prompt tails, batched decode widths 2-8 (31-37), cached short tails 8 and 4 (38-39), batch speculation layouts (40-42) and their commit (43) */
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
@@ -221,6 +221,92 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
             strcpy(error, "No RDNA3 Radeon is visible to Vulkan");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static int has_extension(const VkExtensionProperties *list, uint32_t count, const char *name) {
+    for (uint32_t i = 0; i < count; ++i)
+        if (!strcmp(list[i].extensionName, name)) return 1;
+    return 0;
+}
+
+static VkResult describe_gpu(VkPhysicalDevice gpu, DeviceInfo *info) {
+    uint32_t count = 0;
+    VkResult rc = vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, NULL);
+    if (rc != VK_SUCCESS) return rc;
+    VkExtensionProperties *extensions = calloc(count ? count : 1, sizeof(*extensions));
+    if (!extensions) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    rc = vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, extensions);
+    if (rc != VK_SUCCESS && rc != VK_INCOMPLETE) { free(extensions); return rc; }
+    info->has_budget = has_extension(extensions, count, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    info->has_pci = has_extension(extensions, count, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+    free(extensions);
+
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = info->has_pci ? &pci : NULL};
+    vkGetPhysicalDeviceProperties2(gpu, &props);
+    memcpy(info->name, props.properties.deviceName, sizeof(info->name));
+    info->vendor_id = props.properties.vendorID;
+    info->device_id = props.properties.deviceID;
+    info->type = props.properties.deviceType;
+    info->rdna3 = rdna3(&props.properties);
+    info->pci_domain = pci.pciDomain;
+    info->pci_bus = pci.pciBus;
+    info->pci_device = pci.pciDevice;
+    info->pci_function = pci.pciFunction;
+
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mem = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = info->has_budget ? &budget : NULL};
+    vkGetPhysicalDeviceMemoryProperties2(gpu, &mem);
+    /* The first device-local type, as allocate_local and check_budget use. */
+    for (uint32_t i = 0; i < mem.memoryProperties.memoryTypeCount; ++i) {
+        if (!(mem.memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
+        uint32_t heap = mem.memoryProperties.memoryTypes[i].heapIndex;
+        info->heap = mem.memoryProperties.memoryHeaps[heap].size;
+        info->budget = budget.heapBudget[heap];
+        info->usage = budget.heapUsage[heap];
+        break;
+    }
+    return VK_SUCCESS;
+}
+
+int citron_devices(DeviceInfo **out, uint32_t *count) {
+    *out = NULL;
+    *count = 0;
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice *gpus = NULL;
+    DeviceInfo *infos = NULL;
+    uint32_t n = 0;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkResult rc = vkCreateInstance(&ci, NULL, &instance);
+    /* Without a driver the loader makes no instance, or one that cannot list. */
+    if (rc == VK_ERROR_INCOMPATIBLE_DRIVER) return VK_SUCCESS;
+    if (rc != VK_SUCCESS) return rc;
+    rc = vkEnumeratePhysicalDevices(instance, &n, NULL);
+    if (rc == VK_ERROR_INITIALIZATION_FAILED || (rc == VK_SUCCESS && !n)) { rc = VK_SUCCESS; goto fail; }
+    CHECK(rc);
+    gpus = calloc(n, sizeof(*gpus));
+    infos = calloc(n, sizeof(*infos));
+    if (!gpus || !infos) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
+    rc = vkEnumeratePhysicalDevices(instance, &n, gpus);
+    if (rc != VK_SUCCESS && rc != VK_INCOMPLETE) goto fail;
+    VkPhysicalDevice preferred = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties props;
+    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128] = "";
+    if (select_gpu(instance, -1, &preferred, &props, error) != VK_SUCCESS) preferred = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < n; ++i) {
+        CHECK(describe_gpu(gpus[i], &infos[i]));
+        infos[i].preferred = gpus[i] == preferred;
+    }
+    *out = infos;
+    *count = n;
+    infos = NULL;
+    rc = VK_SUCCESS;
+fail:
+    free(gpus);
+    free(infos);
+    vkDestroyInstance(instance, NULL);
+    return rc;
 }
 
 int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
@@ -896,8 +982,10 @@ int citron_run_draft(Compute *c, uint32_t inject_mode) {
 
 // Prefix restoration is optional and belongs to the next target read. The
 // selected experts themselves are discovered entirely inside the FFN shaders.
+// Restores: the commit modes up to 13, the full restore (24) and the batch
+// speculation segment commit (43).
 int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint) {
-    if (count < 2 || restore < -1 || (restore > 13 && restore != 24)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (count < 2 || restore < -1 || (restore > 13 && restore != 24 && restore != 43)) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[6], n = 0, trunk = count-1;
     if (restore >= 0) { steps[2*n] = trunk; steps[2*n+1] = (uint32_t)restore; ++n; }
     if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }

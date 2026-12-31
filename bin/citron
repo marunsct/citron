@@ -1,175 +1,44 @@
 #!/usr/bin/env ruby
-require 'optparse'
+require_relative '../lib/citron/options'
 
-require_relative '../lib/citron/sampling'
-
-model = nil
-limit = nil
-context_size = 262_144
-gpu_index = nil
-listen = false
-server_options = {}
-draft = nil
-langfix = false
-looped = nil
-generation_options = {}
-request_defaults = {}
-parser = OptionParser.new do |opts|
-  opts.banner = "Usage: citron --model PATH [options] < PROMPT.txt\n       citron --listen [ENDPOINT] --model PATH [options]"
-  opts.on('--listen [ENDPOINT]', 'Serve HTTP on PORT or HOST:PORT (default 127.0.0.1:8080)') do |endpoint|
-    listen = true
-    if endpoint
-      case endpoint
-      when /\A([0-9]+)\z/
-        host, port = '127.0.0.1', Regexp.last_match[1].to_i
-      when /\A([\w.-]+|\[[^\[\]\s]+\]):([0-9]+)\z/
-        host = Regexp.last_match[1].delete_prefix('[').delete_suffix(']')
-        port = Regexp.last_match[2].to_i
-      else
-        raise OptionParser::InvalidArgument, 'expected PORT or HOST:PORT (use [IPv6]:PORT for IPv6)'
-      end
-      raise OptionParser::InvalidArgument, 'port must be between 1 and 65535' unless port.between?(1, 65535)
-      server_options[:host] = host
-      server_options[:port] = port
+begin
+  config = Citron::Options.resolve(ARGV)
+  if config['list-gpus']
+    require_relative '../lib/citron/devices'
+    print Citron::Devices.table(Citron::Compute.devices)
+    exit
+  end
+  config.check!
+  if config.listen? || config['print-config']
+    require_relative '../lib/citron/setup'
+    setup = Citron::Setup.new(config)
+    # With numbers where it said auto.
+    config = setup.config
+    if config['print-config']
+      puts config.table, '', setup.report, *setup.problem
+      exit setup.fits? ? 0 : 78
     end
-  end
-  opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
-  opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
-  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)') do |index|
-    raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
-    gpu_index = index
-  end
-  opts.on('--looped FILE', 'Use the three-pass Qwen4 adapter (.safetensors, default off)', 'for every request unless --loop-on-request') { |file| looped = file }
-  opts.on('--langfix', 'Apply LangFix v4 to answer tokens (default off)') { langfix = true }
-  opts.on('--draft FILE', 'Use a Q8 DFlash2 drafter (default off)') { |file| draft = file }
-  opts.separator ''
-  opts.separator 'Generation settings (request defaults with --listen)'
-  opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }
-  opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft; random per request with --listen)') { |v| request_defaults[:seed] = v }
-  opts.on('--reasoning LEVEL', Citron::Sampling::EFFORTS, "Qwen4 effort: off, low, high, xhigh (default #{Citron::Sampling::DEFAULT_EFFORT})") { |v| request_defaults[:reasoning] = v }
-  opts.on('--temperature N', Float, 'Sampling temperature (default 1.0, or 0.7 with reasoning off; 0 for greedy)') { |v| request_defaults[:temperature] = v }
-  opts.on('--reasoning-temperature N', Float, 'Temperature during reasoning (defaults to --temperature)') { |v| request_defaults[:reasoning_temperature] = v }
-  opts.on('--top-p P', Float, 'Nucleus probability (default 0.95, or 0.80 with reasoning off)') { |v| request_defaults[:top_p] = v }
-  opts.on('--top-k K', Integer, 'Candidate count from 1 to 64 (default 20)') { |v| request_defaults[:top_k] = v }
-  opts.on('--min-p P', Float, 'Minimum probability relative to the most likely token (default 0)') { |v| request_defaults[:min_p] = v }
-  opts.on('--presence-penalty N', Float, 'Presence penalty for recent tokens (default 0, or 1.5 with reasoning off)') { |v| request_defaults[:presence_penalty] = v }
-  opts.on('--repetition-penalty N', '--repetition-penaly N', Float, 'Repetition penalty for recent tokens (default 1)') { |v| request_defaults[:repetition_penalty] = v }
-  opts.separator ''
-  opts.separator 'Server options (--listen)'
-  opts.on('--cache-sessions N', Integer, 'Cached sessions including the active one (default 4)') do |v|
-    raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
-    server_options[:cache_sessions] = v
-  end
-  opts.on('--parallel N', Integer, 'Resident GPU slots sharing --context-size, with --listen (default 1)') do |v|
-    raise OptionParser::InvalidArgument, 'parallel must be positive' unless v.positive?
-    server_options[:parallel] = v
-  end
-  opts.on('--slot-quantum N', Integer, 'Decoded tokens before a request yields the GPU to another slot (default 32)') do |v|
-    raise OptionParser::InvalidArgument, 'slot-quantum must be positive' unless v.positive?
-    server_options[:quantum] = v
-  end
-  opts.on('--[no-]batch-decode', 'With --parallel, decode the requests in different slots in one batched GPU step (default on)') do |v|
-    server_options[:batch_decode] = v
-  end
-  opts.on('--draft-batch-min N', Integer, 'With --draft and batched decode, batch once N requests decode at once; fewer speculate (default 2)') do |v|
-    raise OptionParser::InvalidArgument, 'draft-batch-min must be at least 2' unless v >= 2
-    server_options[:draft_batch_min] = v
-  end
-  opts.on('--[no-]draft-batch-adapt', 'With --draft, let 2 or 3 concurrent requests keep speculating in turns while that measures faster than their batched steps (default off: measured slower on a 7900 XTX)') do |v|
-    server_options[:draft_batch_adapt] = v
-  end
-  opts.on('--loop-on-request [TOKENS]', Integer, 'With --looped, run three passes only for requests that send loop_passes 3, one at a time per GPU and up to TOKENS of prompt and output each (default 65536); the others run the plain model') do |v|
-    raise OptionParser::InvalidArgument, 'loop-on-request takes a positive number of tokens' if v && !v.positive?
-    server_options[:loop_context] = v || 65_536
-  end
-  opts.on('--[no-]loop-draft', 'With --loop-on-request and --draft, let the requests that loop speculate too (default on)') do |v|
-    server_options[:loop_draft] = v
-  end
-  opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
-    server_options[:cache_storage] = v.to_sym
-  end
-  opts.on('--[no-]share-prefixes', 'Start a new conversation from another key\'s parked conversation that opens the same way (default on)') do |v|
-    server_options[:share_prefixes] = v
-  end
-  opts.on('--stable-prefill', 'Compute a prompt with the same GPU work whatever was cached, so that its logits do not depend on that: prefill and resume only every 2048 tokens, computing the rest (earlier replies too) again (default off)') do
-    server_options[:stable_prefill] = true
-  end
-  opts.on('--[no-]stable-header', 'Turning thinking off for one request (enable_thinking false) or tool_choice none keeps the prompt\'s first line, so the conversation\'s cache holds (default on; off writes effort off and drops the tools there)') do |v|
-    server_options[:stable_header] = v
-  end
-  opts.on('--cache-disk DIR', 'Keep the prompt cache in DIR across restarts: written when the server stops, loaded on demand after it starts (default off)') do |v|
-    server_options[:cache_disk] = v
-  end
-  opts.on('--cache-disk-size MIB', Integer, 'Most MiB the disk tier holds; the oldest entries go first (default 65536)') do |v|
-    raise OptionParser::InvalidArgument, 'cache-disk-size must be positive' unless v.positive?
-    server_options[:cache_disk_mib] = v
-  end
-  opts.on('--cache-disk-save-seconds N', Float, 'Seconds a shutdown may spend writing the prompt cache to disk (default 30)') do |v|
-    raise OptionParser::InvalidArgument, 'cache-disk-save-seconds must be nonnegative' if v.negative?
-    server_options[:cache_disk_save] = v
-  end
-  opts.on('--shutdown-grace N', Float, 'Seconds running requests may take to finish when the server is asked to stop, before they are cancelled (default 5)') do |v|
-    raise OptionParser::InvalidArgument, 'shutdown-grace must be nonnegative' if v.negative?
-    server_options[:shutdown_grace] = v
-  end
-  opts.on('--cache-disk-ttl HOURS', Float, 'Hours a disk entry stays usable (default 24)') do |v|
-    raise OptionParser::InvalidArgument, 'cache-disk-ttl must be positive' unless v.positive?
-    server_options[:cache_disk_ttl] = v
-  end
-  opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB, less while the host keeps under a tenth of its memory (at least 4 GiB) available (default 8192)') do |v|
-    raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
-    server_options[:cache_ram] = v
-  end
-  opts.on('--request-log DIR', 'Keep a record of every request (speeds, cache use) and a copy of the server log in hourly files in DIR, for the dashboard at /dashboard and later analysis (default: in memory only)') do |v|
-    server_options[:request_log] = v
-  end
-  opts.on('--request-log-hours N', Float, 'Hours of request records and server log files to keep (default 24)') do |v|
-    raise OptionParser::InvalidArgument, 'request-log-hours must be positive' unless v.positive?
-    server_options[:request_log_hours] = v
-  end
-  opts.on('--queue-depth N', Integer, 'Requests that may wait for the GPU before new ones get 503 (default 8)') do |v|
-    raise OptionParser::InvalidArgument, 'queue-depth must be nonnegative' if v.negative?
-    server_options[:queue_depth] = v
-  end
-  opts.on('--model-id NAME', 'Model ID reported by the API (default: the GGUF general.name)') { |v| server_options[:model_id] = v }
-  opts.on('--mmproj FILE', 'Accept images, encoded with this vision projector GGUF (default off)') do |file|
-    raise OptionParser::InvalidArgument, 'mmproj file not found' unless File.file?(file)
-    server_options[:mmproj] = file
-  end
-
-  opts.separator ''
-  opts.separator 'Stdin generation options'
-  opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }
-  opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
-  opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v }
-  opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling; always on with --listen)') { |v| generation_options[:dflash2_adaptive] = v }
-  opts.on('--raw-prompt', 'Complete stdin verbatim (default off, preformatted chat prompts are preserved)') { generation_options[:raw_prompt] = true }
-end
-begin
-  parser.parse!
-rescue OptionParser::ParseError, ArgumentError => e
-  abort "#{e.message}\n#{parser}"
-end
-abort "missing required option: --model PATH\n#{parser}" unless model
-abort parser.to_s unless ARGV.empty?
-abort '--max-output-tokens must be positive' if limit && !limit.positive?
-abort '--context-size must be positive' unless context_size.positive?
-
-begin
-  if listen
-    abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
-    abort 'draft file not found' if draft && !File.file?(draft)
+    # A setting that cannot fit fails here, before the weights are read.
+    if (problem = setup.refusal)
+      $stderr.puts setup.report, problem
+      exit 78
+    end
     require_relative '../lib/citron/server'
-    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server, app|
+    model, options = config.server_arguments
+    Citron::Server.listen(model, config: {values: config.to_h, given: config.sources}, plan: setup.to_a, banner: setup.report, **options) do |server, app|
       # The first signal stops the server cleanly; a second one exits at once.
       %w[INT TERM].each { |signal| trap(signal) { app.stop(server) } }
     end
   else
-    abort 'Server options require --listen' unless server_options.empty?
     require_relative '../lib/citron'
-    Citron::Generation.run(model, $stdin.binmode, limit, context_size: context_size, gpu_index: gpu_index,
-                           draft: draft, looped: looped, langfix: langfix, **request_defaults, **generation_options)
+    model, limit, options = config.generation_arguments
+    Citron::Generation.run(model, $stdin.binmode, limit, **options)
   end
+rescue OptionParser::ParseError => e
+  abort "#{e.message}\n#{Citron::Options::USAGE}See citron --help."
+rescue Citron::Options::Error => e
+  $stderr.puts e.message
+  exit e.status
 rescue Interrupt
   exit 130
 rescue ArgumentError, SystemCallError => e

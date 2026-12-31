@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require_relative '../lib/citron/slot_scheduler'
 
 class SlotsTest < Minitest::Test
@@ -83,8 +84,8 @@ class SlotsTest < Minitest::Test
       assert_equal main.size-1, warm(cache,main+[0],'S')
       assert_equal sub.size-1, warm(cache,sub+[0],'S')
       assert_empty cache.instance_variable_get(:@parked)
-      assert_equal 1, cache.stats.to_h[:branches]
-      assert_equal %w[S S], (0...3).map { |s| cache.send(:slot_key, s) }.compact
+      assert_equal 1, cache.store.stats.to_h[:branches]
+      assert_equal %w[S S], cache.residents.map(&:key).compact
     end
   end
 
@@ -271,6 +272,28 @@ class SlotsTest < Minitest::Test
     cache&.close
   end
 
+  # Every request loses its state with a failed pass, but only those in it
+  # may have caused it. The others run again elsewhere.
+  def test_a_failed_pass_blames_only_its_own_rows
+    [[[3], [1, 1, 1]], [[], [0, 1, 0]]].each do |widths, blamed|
+      cache = Citron::PromptCache.new(nil, nil, 32_768, slots: 3)
+      target = BatchTarget.new(3)
+      target.define_singleton_method(:batch_widths) { widths }
+      target.define_singleton_method(:step_batch) { |_| raise 'rotary positions out of step' }
+      target.define_singleton_method(:step) { |id| id == 1 ? raise('rotary positions out of step') : super(id) }
+      Citron::Qwen4Verifier.stub(:open, ->(*, **, &ready) { ready.call(target) }) do
+        cache.prepare(nil, [0])
+        rows = Array.new(3) { |i| Citron::PromptCache::Row.new(i, i, nil, cache.instance_variable_get(:@lifetime)) }
+        cache.instance_variable_set(:@pending, rows.dup)
+        cache.call
+        assert_equal blamed, rows.map { |row| row.error.instance_of?(RuntimeError) ? 1 : 0 }
+        assert_equal 3-blamed.sum, rows.count { |row| row.error.is_a?(Citron::PromptCache::Stale) }
+      end
+    ensure
+      cache&.close
+    end
+  end
+
   # A drafter whose rings record, per device region, the next position it
   # expects features for (nil: any, after a reset).
   class Drafter
@@ -323,12 +346,13 @@ class SlotsTest < Minitest::Test
 
   # Stands in for DFlash2.decode: one token per round, with its contract
   # for stop, emitted_anchor and the deferred injection.
-  def fake_speculation(calls)
+  # guess: the anchor that must follow a sequence; nil if that is not known.
+  def fake_speculation(calls, guess: BatchTarget.method(:next_token))
     lambda do |v,handle,_,anchor,limit,_,_,sampling,rng,_,_,_,stop: nil,emitted_anchor: false,&block|
       calls << emitted_anchor
       # Resuming, the live sequence must be this request's: its anchor
       # follows from it.
-      raise 'speculating on another slot' if emitted_anchor && BatchTarget.next_token(v.tokens) != anchor
+      raise 'speculating on another slot' if emitted_anchor && guess && guess.call(v.tokens) != anchor
       emitted = 0
       emit = ->(id) { block.call(id); (emitted += 1) < limit }
       live = emitted_anchor ? limit.positive? : emit.call(anchor)
@@ -430,6 +454,199 @@ class SlotsTest < Minitest::Test
   ensure
     scheduler&.close
     cache&.close
+  end
+
+  # Verifies the drafted blocks of several regions in one call, as
+  # Qwen4Verifier#verify_segments does, and keeps each accepted prefix.
+  class SegmentTarget < DraftTarget
+    attr_reader :segments
+    def initialize(slots)
+      super
+      @segments = []
+    end
+    def segment_layouts = [[2,4],[3,2],[4,2]]
+    def slot_penalty_history(_region) = nil
+    def verify_segments(segments)
+      raise 'pending segments' if @pending_segments
+      raise 'distinct regions' unless segments.map(&:first).uniq.size == segments.size
+      @segments << segments.map { |r,ids,_| [r,ids.size] }
+      @pending_segments = segments
+      segments.map do |region,ids,_|
+        tokens = @regions[region][0]
+        ids.each_index.map { |i| row(tokens + ids.first(i+1)) }
+      end
+    end
+    def commit_segments(counts, defer: false)
+      @pending_segments.zip(counts) { |(region,ids,_),n| @regions[region][0].concat(ids.first(n)) }
+      @pending_segments = nil
+    end
+  end
+
+  class SegmentDrafter < Drafter
+    attr_reader :segment_rows, :forecasts
+    # Each segment's "lattice" names what it was drafted from.
+    def lattice_segments(segments, rows)
+      flush_injection
+      raise 'segments need distinct regions' unless segments.map(&:first).uniq.size == segments.size
+      raise 'segments overflow the forecast' if segments.size*rows > 8
+      (@forecasts ||= []) << [segments.size,rows]
+      segments.map do |region,pos,anchor|
+        raise "region #{region} drafts at #{pos} with features to #{@next[region]}" unless @next[region] == pos
+        [region,pos,anchor]
+      end
+    end
+    def inject_segments(segments)
+      raise 'unconsumed draft features' if @pending
+      raise 'too many feature rows' if segments.sum { |_,_,count,_| count } > 8
+      segments.each do |region,pos,count,source_row|
+        (@segment_rows ||= []) << source_row
+        raise "region #{region} expects #{@next[region]}, got #{pos}" unless @next[region].nil? || @next[region] == pos
+        @next[region] = pos+count
+      end
+    end
+  end
+
+  def test_draft_requests_speculate_together_with_batch_speculation
+    slots = 3
+    cache = Citron::PromptCache.new(nil,nil,32768,draft:'draft.gguf',slots:slots,batch_speculate:true)
+    target = SegmentTarget.new(slots)
+    drafter = SegmentDrafter.new(slots)
+    open = ->(*, slots:, batched:, **, &ready) { assert batched; ready.call(target) }
+    scheduler = Citron::SlotScheduler.new(slots, quantum: 4)
+    prompts = Array.new(slots) { |i| Array.new(5+i) { |j| 10*i+j+1 } }
+    sampling = Citron::Sampling.new(temperature: 0)
+    limits = [9,17,30]
+    calls = []
+    # The drafter guesses the sequence's next tokens, all but the last right,
+    # from the forecast of its own region, whose features must be current.
+    propose = lambda do |raw,anchor,width,_,_,_,_,history: nil|
+      region,pos,drafted = raw
+      raise 'lattice of another anchor' unless drafted == anchor && target.slot_position(region) == pos
+      sequence = target.slot_tokens(region) + [anchor]
+      guesses = Array.new(width-1) { sequence << BatchTarget.next_token(sequence); sequence.last }
+      guesses[-1] += 1000
+      guesses.map { |id| [id, {id=>1.0}] }
+    end
+    outputs = Citron::Qwen4Verifier.stub(:open, open) do
+      Citron::DraftGraph.stub(:new, ->(*, slots:, **) { drafter }) do
+        Citron::DFlash2.stub(:decode, fake_speculation(calls)) do
+          Citron::DFlash2.stub(:propose_lattice, propose) do
+            Citron::Vocab.stub(:eog?, ->(_,_) { false }) do
+              prompts.each_with_index.map do |ids,i|
+                Thread.new do
+                  out = []
+                  work = ->(pause, emit) { cache.generate(ids,limits[i],sampling:sampling,seed:1,reuse:true,key:"c#{i}",pause:pause,quantum:4) { |id| emit.call(id) } }
+                  scheduler.run(:shared, work, prepare: -> { cache.prepare(sampling,ids) }) { |id| out << id }
+                  out
+                end
+              end.map(&:value)
+            end
+          end
+        end
+      end
+    end
+    prompts.each_with_index do |ids,i|
+      sequence = ids.dup
+      expected = Array.new(limits[i]) { sequence << BatchTarget.next_token(sequence); sequence.last }
+      assert_equal expected, outputs[i], "conversation #{i}"
+    end
+    refute_empty target.segments, 'no request ever speculated in a batch'
+    target.segments.each do |segments|
+      assert_includes target.segment_layouts, [segments.size, segments.first.last]
+    end
+    assert_equal target.segments.map { |segments| [segments.size, segments.first.last] }, drafter.forecasts
+    # Every drafter ring holds features up to its sequence's position.
+    assert_equal target.region_sizes, drafter.next
+    refute cache.pending?
+  ensure
+    scheduler&.close
+    cache&.close
+  end
+
+  # Every row lists many candidates, the likeliest first.
+  module ManyCandidates
+    IDS = (1..60).to_a.freeze
+    def self.row(tokens)
+      best = BatchTarget.next_token(tokens)
+      IDS.rotate(best).each_with_index.flat_map { |id,i| [id, 30.0-i/2.0] }.pack('L<e'*IDS.size)
+    end
+    def row(tokens) = ManyCandidates.row(tokens)
+  end
+
+  # A guided request next to a free one: each gets what it would alone,
+  # whether they share plain steps or verification passes.
+  def test_a_guided_request_shares_steps_and_rounds_with_a_free_one
+    require_relative '../lib/citron/guided/request'
+    pieces = Object.new
+    def pieces.[](id) = '[],0123456789 xyz'[id % 17].b
+    ending = 1000
+    guide = lambda do
+      list = Citron::Guided::Schema.compile({'type' => 'array', 'items' => {'type' => 'integer'}}, 'x')
+      plan = Citron::Guided::Plan.new(pieces: pieces, ends: [ending], answer: Citron::Guided::Acceptor.of(list), report: Citron::Guided::Report.new)
+      Citron::Guided::Guide.start(plan)
+    end
+    [0, 1].each do |temperature|
+      [false, true].each do |speculate|
+        cache = Citron::PromptCache.new(nil,nil,32768,draft:(speculate ? 'draft.gguf' : nil),slots:2,batch_speculate:speculate)
+        target = (speculate ? SegmentTarget : BatchTarget).new(2).extend(ManyCandidates)
+        drafter = SegmentDrafter.new(2)
+        open = ->(*, **, &ready) { ready.call(target) }
+        scheduler = Citron::SlotScheduler.new(2, quantum: 4)
+        free = Citron::Sampling.new(temperature: temperature, top_k: 4, top_p: 1, presence_penalty: 0)
+        samplings = [free, free.steer(guide: guide.call)]
+        prompts = [[1,2,3,4], [5,6,7]]
+        propose = lambda do |raw,anchor,width,sampling,rng,*,**|
+          sequence = target.slot_tokens(raw[0]) + [anchor]
+          Array.new(width-1) do
+            q = sampling.target(ManyCandidates.row(sequence))
+            sequence << (id = Citron::Sampling.draw(q,rng))
+            sampling = sampling.after_token(id)
+            [id,q]
+          end
+        end
+        outputs = Citron::Vocab.stub(:tokens, [ending+1]) do
+          Citron::Qwen4Verifier.stub(:open, open) do
+            Citron::DraftGraph.stub(:new, ->(*, **) { drafter }) do
+              Citron::DFlash2.stub(:decode, fake_speculation([], guess: nil)) do
+                Citron::DFlash2.stub(:propose_lattice, propose) do
+                  Citron::Vocab.stub(:eog?, ->(_,id) { id == ending }) do
+                    prompts.each_with_index.map do |ids,i|
+                      Thread.new do
+                        out = []
+                        work = ->(pause, emit) { cache.generate(ids,24,sampling:samplings[i],seed:1,reuse:true,key:"c#{i}",pause:pause,quantum:4) { |id| emit.call(id) } }
+                        scheduler.run(:shared, work, prepare: -> { cache.prepare(samplings[i],ids) }) { |id| out << id }
+                        out
+                      end
+                    end.map(&:value)
+                  end
+                end
+              end
+            end
+          end
+        end
+        refute_empty(speculate ? target.segments : target.batches)
+        text = outputs[1].map { |id| pieces[id] }.join
+        assert samplings[1].instance_variable_get(:@guide).instance_variable_get(:@acceptor).advance(text), "#{text} is not the start of a list"
+        assert_equal 24, outputs[0].size
+        next if temperature == 1
+        # Greedy: exactly the tokens each request takes alone.
+        [free, free.steer(guide: guide.call)].each_with_index do |sampling,i|
+          sequence = prompts[i].dup
+          alone = []
+          while alone.size < 24
+            id = sampling.sample(ManyCandidates.row(sequence),Random.new(1))
+            break if id == ending
+            alone << id
+            sequence << id
+            sampling = sampling.after_token(id)
+          end
+          assert_equal alone, outputs[i], "speculate #{speculate}, request #{i}"
+        end
+      ensure
+        scheduler&.close
+        cache&.close
+      end
+    end
   end
 
   # Two or three draft requests batch until both ways have been measured,
@@ -579,5 +796,92 @@ class SlotsTest < Minitest::Test
     assert_equal :ok, scheduler.run(:x, ->(_,_) { :ok }) { }
   ensure
     scheduler&.close
+  end
+
+  # A step that raises has gone past its own handling: nothing on this thread
+  # can be trusted any more, but nobody may wait for it for ever.
+  def test_a_gpu_thread_that_fails_answers_every_request
+    scheduler = Citron::SlotScheduler.new(2)
+    died = Queue.new
+    scheduler.on_death = ->(error) { died << error }
+    step = Object.new
+    def step.call = raise(NoMemoryError, 'device lost twice')
+    ready = Queue.new
+    works = [->(pause, _) { pause.call; ready << 1; sleep 0.02; pause.call(step) },
+             ->(pause, _) { ready << 1; loop { pause.call; sleep 0.001 } },
+             ->(_, _) { flunk 'must not run' }]
+    results = nil
+    _, log = capture_io do
+      threads = works.map do |work|
+        Thread.new do
+          scheduler.run(:same, work)
+        rescue StandardError => e
+          e
+        end
+      end
+      2.times { ready.pop }
+      results = threads.map { |t| t.join(5)&.value }
+      assert_raises(Citron::EngineError) { scheduler.run(:same, ->(_, _) { :ok }) }
+    end
+    assert_equal [Citron::EngineError]*3, results.map(&:class)
+    assert_match(/device lost twice/, results.first.message)
+    assert_match(/GPU thread citron-gpu stopped.*device lost twice/m, log)
+    assert_equal 'device lost twice', died.pop.message
+    assert_empty died
+    assert scheduler.dead?
+    assert_equal [0, 0, 0], [scheduler.processing, scheduler.queued, scheduler.cancel_all]
+  ensure
+    scheduler&.close
+  end
+
+  # A client that leaves as the thread fails must not wait either.
+  def test_a_client_that_leaves_a_failed_gpu_thread_gets_its_own_error
+    scheduler = Citron::SlotScheduler.new(1)
+    step = Object.new
+    def step.call = (sleep 0.05; raise 'boom')
+    capture_io do
+      assert_raises(IOError) do
+        scheduler.run(:same, ->(pause, out) { out.call(1); pause.call(step) }) { |_| raise IOError, 'client left' }
+      end
+    end
+  ensure
+    scheduler&.close
+  end
+
+  # Moving a conversation out does not wait for one of the running requests
+  # to end, whether they take turns or share steps.
+  def test_maintenance_runs_at_the_next_turn_beside_full_slots
+    [false, true].each do |shared|
+      scheduler = Citron::SlotScheduler.new(2, quantum: 1000)
+      step = Object.new
+      def step.call = sleep(0.003)
+      stop, turns = false, 0
+      threads = Array.new(2) do
+        Thread.new { scheduler.run(:same, ->(pause, _) { (turns += 1; sleep 0.003; pause.call(*(shared ? [step] : []))) until stop }) }
+      end
+      sleep 0.001 until turns > 10
+      before = turns
+      assert_equal :moved, scheduler.run(:same, ->(_, _) { :moved }, slotless: true)
+      assert_operator turns-before, :<=, 6
+      # It took no slot: a third request still waits.
+      waiting = Thread.new { scheduler.run(:same, ->(_, _) { stop }) }
+      # Seen between turns, when both hold their slots.
+      states = Array.new(50) { sleep 0.001; [scheduler.processing, scheduler.queued] }
+      assert_includes states, (shared ? [0, 1] : [1, 1])
+      assert_equal [1], states.map(&:last).uniq
+      stop = true
+      assert_equal true, waiting.value
+      threads.each(&:join)
+    ensure
+      stop = true
+      scheduler&.close
+    end
+  end
+
+  # Such as a GPU that is loaded again while the server closes.
+  def test_a_closed_scheduler_refuses_work_at_once
+    scheduler = Citron::SlotScheduler.new(1)
+    scheduler.close
+    assert_raises(IOError) { scheduler.run(:same, ->(_, _) { :ok }) }
   end
 end

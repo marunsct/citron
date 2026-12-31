@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require_relative '../lib/citron/prompt_cache'
 
 class StablePrefillTest < Minitest::Test
@@ -29,9 +30,9 @@ class StablePrefillTest < Minitest::Test
     end
   end
 
-  def with_cache(grid)
+  def with_cache(grid, pins: 0, slots: 1)
     target = Target.new
-    cache = Citron::PromptCache.new(nil, nil, 65_536, sessions: 8, ram_mib: 64, stable: grid)
+    cache = Citron::PromptCache.new(nil, nil, 65_536, sessions: 8, ram_mib: 64, pins: pins, stable: grid)
     open = ->(*, **, &ready) { ready.call(target) }
     Citron::Qwen4Verifier.stub(:open, open) { yield cache, target }
   ensure
@@ -47,17 +48,17 @@ class StablePrefillTest < Minitest::Test
 
   # The dispatches behind the prompt (all but its last token), and how many
   # tokens came from the cache.
-  def run_after(grid, history, prompt, key)
-    with_cache(grid) do |cache, target|
+  def run_after(grid, history, prompt, key, pins: 0)
+    with_cache(grid, pins: pins) do |cache, target|
       history.each { |ids, k| prefill(cache, ids, k) }
       cached = prefill(cache, prompt, key)
       return [target.rows.first(prompt.size-1), cached]
     end
   end
 
-  def assert_stable(history, prompt, key, reused: true)
-    cold, = run_after(2048, [], prompt, key)
-    warm, cached = run_after(2048, history, prompt, key)
+  def assert_stable(history, prompt, key, pins: 0, reused: true)
+    cold, = run_after(2048, [], prompt, key, pins: pins)
+    warm, cached = run_after(2048, history, prompt, key, pins: pins)
     assert_operator cached, :>, 0 if reused
     assert_equal 0, cached % 2048
     assert_equal cold, warm
@@ -85,7 +86,7 @@ class StablePrefillTest < Minitest::Test
     opening = text(1, 4163)
     history = [[opening+text(2, 3000), 'b'], [opening+text(3, 3000), 'c']]
     prompt = opening+text(4, 3000)
-    assert_stable(history, prompt, 'd')
+    [0, 8].each { |pins| assert_stable(history, prompt, 'd', pins: pins) }
   end
 
   def test_without_a_grid_the_dispatches_depend_on_the_history

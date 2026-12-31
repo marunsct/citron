@@ -1,0 +1,91 @@
+# To enable: copy this file to .github/workflows/ci.yml and push it with a token that has the workflow scope.
+name: CI
+
+on:
+  push:
+    branches: [main, data-parallelism]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LANG: C.UTF-8
+  # The compiled llama.cpp comes from ccache, whose key is the submodule's commit.
+  CMAKE_C_COMPILER_LAUNCHER: ccache
+  CMAKE_CXX_COMPILER_LAUNCHER: ccache
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+
+jobs:
+  test:
+    name: ${{ matrix.task }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # test builds with every warning in Citron's own C files an error;
+        # sanitize runs the tests of the extension with ASan and UBSan.
+        include:
+          - task: test
+            werror: '1'
+          - task: sanitize
+            werror: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out llama.cpp
+        id: llama
+        run: |
+          git submodule update --init --depth 1 deps/llama.cpp
+          echo "sha=$(git rev-parse HEAD:deps/llama.cpp)" >> "$GITHUB_OUTPUT"
+      - run: sudo apt-get update && sudo apt-get install -y ccache libvulkan-dev
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ matrix.task }}-${{ steps.llama.outputs.sha }}
+      - run: bundle exec rake ${{ matrix.task }}
+        env:
+          WERROR: ${{ matrix.werror }}
+
+  # Ubuntu 24.04's glslc lacks an extension that 12 shaders need, so this
+  # builds a newer one. It may fail until the oldest version that compiles
+  # every shader is known.
+  shaders:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: true
+    env:
+      SHADERC: v2025.2
+    steps:
+      - uses: actions/checkout@v4
+      - run: git submodule update --init --depth 1
+      - run: sudo apt-get update && sudo apt-get install -y git-lfs libvulkan-dev ninja-build spirv-tools unzip
+      - run: git -C deps/qwen4-langfix lfs pull
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - uses: actions/cache@v4
+        id: shaderc
+        with:
+          path: shaderc/bin
+          key: shaderc-${{ runner.os }}-${{ env.SHADERC }}
+      - name: Build glslc
+        if: steps.shaderc.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$SHADERC" https://github.com/google/shaderc shaderc/src
+          (cd shaderc/src && ./utils/git-sync-deps)
+          cmake -G Ninja -S shaderc/src -B shaderc/build -DCMAKE_BUILD_TYPE=Release -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON
+          cmake --build shaderc/build --target glslc_exe
+          mkdir -p shaderc/bin && cp shaderc/build/glslc/glslc shaderc/bin/
+      - run: echo "$PWD/shaderc/bin" >> "$GITHUB_PATH"
+      - run: bundle exec rake doctor
+      - run: bundle exec rake shaders

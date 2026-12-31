@@ -8,6 +8,11 @@
 // Workgroups 0..kh-1 hold the query and key channels of one key head and
 // also compute the coefficients of the value heads that use it; the
 // remaining workgroups convolve 256 value channels each.
+// SEGMENTS (qwen4_delta_input_segments): batch speculation. The rows form
+// gl_NumWorkGroups.y segments of p.rows rows, one per sequence; segment s
+// (gl_WorkGroupID.y) convolves rows s*p.rows.. from its own slot's history
+// and keeps its snapshots in that slot's region. The alpha field holds the
+// slot table (one region per row); alpha itself follows beta by vh words.
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params {
@@ -40,19 +45,27 @@ void main() {
     uint channels=128*(2*p.kh+p.vh);
     // Query/key head g: channels g*128.. (query) and kh*128+g*128.. (key).
     uint idx=g<p.kh ? (t<128 ? g*128+t : p.kh*128+g*128+t-128) : 256*p.kh+(g-p.kh)*256+t;
-    uint hist=p.history+idx*3, filter_at=p.filter_weights+idx*4;
+#ifdef SEGMENTS
+    uint first=gl_WorkGroupID.y*p.rows, region=w[p.alpha+first];
+    uint history=p.history+region*p.saved_stride, saved=p.saved+region*8*p.saved_stride, alpha=p.beta+p.vh;
+#else
+    const uint first=0;
+    uint history=p.history, saved=p.saved, alpha=p.alpha;
+#endif
+    uint hist=history+idx*3, filter_at=p.filter_weights+idx*4;
     float f0=readf(filter_at),f1=readf(filter_at+1),f2=readf(filter_at+2),f3=readf(filter_at+3);
     float h0=readf(hist),h1=readf(hist+1),h2=readf(hist+2);
     for(uint r=0;r<p.rows;r++) {
-        float x=readf(p.qkvz+r*p.qkvz_stride+idx);
+        uint row=first+r;
+        float x=readf(p.qkvz+row*p.qkvz_stride+idx);
         float val=x*f3;
         val+=h0*f0; val+=h1*f1; val+=h2*f2;
         h0=h1; h1=h2; h2=x;
         // History after each row, for commit of any accepted prefix.
-        uint s=p.saved+r*p.saved_stride+3*idx;
+        uint s=saved+row*p.saved_stride+3*idx;
         w[s]=floatBitsToUint(h0); w[s+1]=floatBitsToUint(h1); w[s+2]=floatBitsToUint(h2);
         float y=silu(val);
-        w[p.conv+r*channels+idx]=floatBitsToUint(y);
+        w[p.conv+row*channels+idx]=floatBitsToUint(y);
         if(g<p.kh) qk[r][t]=y;
     }
     w[hist]=floatBitsToUint(h0); w[hist+1]=floatBitsToUint(h1); w[hist+2]=floatBitsToUint(h2);
@@ -64,7 +77,7 @@ void main() {
     // group per row reduces them in sum64's order.
     for(uint r=t/64;r<p.rows;r+=4) {
         // op 33's loop, reading the convolution output back.
-        uint i=t%64, q=p.conv+r*channels+g*128, k=q+p.kh*128;
+        uint i=t%64, q=p.conv+(first+r)*channels+g*128, k=q+p.kh*128;
         // qwen4_delta_scalar's pairing, fused explicitly: whether a driver
         // contracts x*x+y*y into an FMA must not decide the result.
         float q0=readf(q+i), q1=readf(q+i+64), k0=readf(k+i), k1=readf(k+i+64);
@@ -78,8 +91,8 @@ void main() {
     precise float qscale=inversesqrt(qs+uintBitsToFloat(p.eps))*inversesqrt(128.0);
     precise float kscale=inversesqrt(ks+uintBitsToFloat(p.eps));
     for(uint h=g;h<p.vh;h+=p.kh) if(lane==0) {
-        uint row=r*p.vh+h, dst=p.coefficients+4*row;
-        float a=readf(p.alpha+r*2*p.vh+h)+readf(p.dt_bias+h);
+        uint row=(first+r)*p.vh+h, dst=p.coefficients+4*row;
+        float a=readf(alpha+(first+r)*2*p.vh+h)+readf(p.dt_bias+h);
         // Spelled exactly as qwen4_delta_scalar (decode) spells them, and
         // exact (precise) there too, so both round alike on any driver.
         precise float softplus=fma(log2(1.0+exp(-abs(a))),LN2,max(a,0.0));
@@ -87,7 +100,7 @@ void main() {
         w[dst]=floatBitsToUint(qscale);
         w[dst+1]=floatBitsToUint(kscale);
         w[dst+2]=floatBitsToUint(decay);
-        precise float beta=1.0/(1.0+exp(-readf(p.beta+r*2*p.vh+h)));
+        precise float beta=1.0/(1.0+exp(-readf(p.beta+(first+r)*2*p.vh+h)));
         w[dst+3]=floatBitsToUint(beta);
     }
 }

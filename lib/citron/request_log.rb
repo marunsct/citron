@@ -16,15 +16,21 @@ module Citron
     # Records kept in memory, at most (about 1 KB each).
     MEMORY_LIMIT = 200_000
     SNAPSHOT_SECONDS = 60
+    # The v of the records written now. Those without one lack the time
+    # fields of docs/observability.md, which came with 2.
+    VERSION = 2
     PATTERN = /\A(requests|server)-(\d{8})-(\d{2})\.(jsonl|log)\z/
 
     attr_reader :dir, :hours
+    # Requests added since the start: it moves when there is something new.
+    attr_reader :added
 
     def initialize(dir = nil, hours: DEFAULT_HOURS, clock: -> { Time.now })
       raise ArgumentError, 'request log hours must be positive' unless hours.is_a?(Numeric) && hours.positive?
       @dir, @hours, @clock = dir, hours, clock
       @lock = Mutex.new
       @records = []
+      @added = 0
       @files = {}
       return unless dir
       FileUtils.mkdir_p(dir)
@@ -43,6 +49,7 @@ module Citron
       record = JSON.parse(line)
       @lock.synchronize do
         @records << record
+        @added += 1 if record['type'] == 'request'
         # Records arrive in time order, but for the odd race between threads.
         @records.sort_by! { |r| r['t'] } if @records.size > 1 && @records[-2]['t'] > record['t']
         trim
@@ -55,16 +62,30 @@ module Citron
     end
 
     # Records of type (all types when nil) at or after since (epoch
-    # seconds), oldest first, at most limit (the newest ones).
-    def records(since: nil, type: nil, limit: nil)
+    # seconds), oldest first, at most limit (the newest ones). after: only
+    # those behind the request with this id; nil if it is not here (any more).
+    def records(since: nil, type: nil, limit: nil, after: nil)
       cutoff = since || now.to_f - retention
       list = @lock.synchronize do
         from = @records.bsearch_index { |r| r['t'] >= cutoff } || @records.size
+        if after
+          index = @records.rindex { |r| r['id'] == after } or return
+          from = [from, index+1].max
+        end
         @records[from..]
       end
       list = list.select { |r| r['type'] == type } if type
       limit ? list.last(limit) : list
     end
+
+    # The request with this id, or the newest that its client called so, or nil.
+    def find(id)
+      list = @lock.synchronize { @records.dup }
+      list.reverse_each.find { |r| r['id'] == id } || list.reverse_each.find { |r| r['client_id'] == id }
+    end
+
+    # When the first record was written, in epoch seconds, or nil.
+    def oldest = @lock.synchronize { @records.first&.fetch('t') }
 
     def size = @lock.synchronize { @records.size }
 
@@ -78,13 +99,25 @@ module Citron
     end
 
     # Take a snapshot every `seconds` on a thread of its own, from the
-    # block's hash, until #close.
-    def snapshots(seconds = SNAPSHOT_SECONDS, &block)
+    # block's hash, until #close. sample, when given, is called every `every`
+    # seconds there too.
+    def snapshots(seconds = SNAPSHOT_SECONDS, every: seconds, sample: nil, &block)
+      clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
       @snapshot_thread = Thread.new do
         Thread.current.name = 'citron-stats' if Thread.current.respond_to?(:name=)
+        due = clock.call + seconds
         until @closed
-          sleep seconds
+          sleep [every, due - clock.call].min.clamp(0.001..)
           break if @closed
+          begin
+            sample&.call
+          rescue StandardError => e
+            # Not each time: this may go on for days.
+            warn "citron: could not read the server's sensors: #{e.message}" unless @sample_failed
+            @sample_failed = true
+          end
+          next if clock.call < due
+          due += seconds
           begin
             add(type: 'snapshot', **block.call)
           rescue StandardError => e

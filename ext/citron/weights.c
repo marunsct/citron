@@ -1,6 +1,7 @@
 #include "bindings.h"
 #include "weights.h"
 #include "ggml-quants.h"
+#include <ruby/thread.h>
 
 static enum ggml_type weight_type(VALUE value) {
     int type = NUM2INT(value);
@@ -74,16 +75,42 @@ static VALUE unmap(VALUE self, VALUE mapping) {
     return Qnil;
 }
 
+typedef struct Gather {
+    const void *src;
+    const uint32_t *ids;
+    float *out;
+    int type, cols, count, copies, prefetch, status;
+    unsigned rows;
+} Gather;
+
+static void *gather_without_gvl(void *ptr) {
+    Gather *g = ptr;
+    g->status = citron_gather_rows(g->src, g->type, g->cols, g->rows, g->ids, g->count, g->copies, g->out, g->prefetch);
+    return NULL;
+}
+
+// Rows come from a file mapping and may fault in from disk (the n-gram table
+// is larger than RAM), so a prompt chunk's gather lets other threads, such as
+// another GPU's, keep running. A decode step's few rows keep the GVL: giving
+// it up and taking it back costs more than they do (about 2.5% of decode).
+// The arguments stay referenced on this stack frame, so GC cannot free them.
+#define GATHER_WITHOUT_GVL_ROWS 64
 static VALUE gather(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE rows,
                     VALUE ids, VALUE count, VALUE copies, VALUE dest, VALUE prefetch) {
     enum ggml_type type = weight_type(format);
     int c = NUM2INT(cols), n = NUM2INT(count), repeat = NUM2INT(copies);
     unsigned r = NUM2UINT(rows);
     if (n < 0 || repeat < 1) rb_raise(rb_eArgError, "invalid gather dimensions");
-    const void *src = citron_buffer_input(mapping, product(row_bytes(type, c), r));
     size_t bytes = product(product((size_t)c * sizeof(float), repeat), n);
-    return INT2NUM(citron_gather_rows(src, type, c, r, citron_buffer_input(ids, n * sizeof(uint32_t)), n,
-                                 repeat, citron_buffer_output(dest, bytes), NUM2INT(prefetch)));
+    Gather g = {.src = citron_buffer_input(mapping, product(row_bytes(type, c), r)),
+                .ids = citron_buffer_input(ids, n * sizeof(uint32_t)), .out = citron_buffer_output(dest, bytes),
+                .type = type, .cols = c, .count = n, .copies = repeat, .prefetch = NUM2INT(prefetch), .rows = r};
+    if (n >= GATHER_WITHOUT_GVL_ROWS) rb_thread_call_without_gvl(gather_without_gvl, &g, NULL, NULL);
+    else gather_without_gvl(&g);
+    RB_GC_GUARD(mapping);
+    RB_GC_GUARD(ids);
+    RB_GC_GUARD(dest);
+    return INT2NUM(g.status);
 }
 
 static VALUE ple_rows(VALUE self, VALUE ids, VALUE count, VALUE history, VALUE depth,
@@ -92,10 +119,14 @@ static VALUE ple_rows(VALUE self, VALUE ids, VALUE count, VALUE history, VALUE d
     unsigned n = NUM2UINT(count), d = NUM2UINT(depth), per = NUM2UINT(per_gram);
     if (d == 0) rb_raise(rb_eArgError, "empty n-gram history");
     size_t bytes = product((size_t)d * per, sizeof(uint32_t));
+    /* Read from the model file; every row index is taken modulo one of them. */
+    const uint32_t *table_sizes = citron_buffer_input(sizes, bytes);
+    for (size_t i = 0; i < (size_t)d * per; ++i)
+        if (!table_sizes[i]) rb_raise(rb_eArgError, "empty n-gram table");
     citron_ple_rows(citron_buffer_input(ids, n * sizeof(uint32_t)), n,
                 citron_buffer_output(history, d * sizeof(uint32_t)), d,
                 citron_buffer_input(multipliers, ((size_t)d + 1) * sizeof(uint64_t)),
-                citron_buffer_input(offsets, bytes), citron_buffer_input(sizes, bytes), per, NUM2UINT(eos),
+                citron_buffer_input(offsets, bytes), table_sizes, per, NUM2UINT(eos),
                 citron_buffer_output(rows, product(bytes, n)));
     return Qnil;
 }

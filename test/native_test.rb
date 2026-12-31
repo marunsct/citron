@@ -1,5 +1,6 @@
 require 'minitest/autorun'
 require 'tempfile'
+require_relative '../lib/citron/options'
 require_relative '../lib/citron'
 
 class NativeTest < Minitest::Test
@@ -35,5 +36,38 @@ class NativeTest < Minitest::Test
       Citron::Weights.unmap_weights(mapping)
       assert_raises(IOError) { view[0, 1] }
     end
+  end
+
+  # The sizes come from the model file: a damaged one must not end the process.
+  def test_an_empty_ngram_table_is_refused
+    rows = lambda do |sizes|
+      out = "\0" * 24
+      Citron::Weights.ple_rows([1,2,3].pack('L*'), 3, [0,0].pack('L*'), 2, [1,2,3].pack('Q*'), [0,7].pack('L*'), sizes.pack('L*'), 1, 99, out)
+      out.unpack('L*')
+    end
+    assert_equal 6, rows.([7,9]).size
+    assert_raises(ArgumentError) { rows.([7,0]) }
+  end
+
+  # Which GPU fails is told by the class: what the device reports, and not
+  # arguments that the engine got wrong.
+  def test_only_what_the_device_reports_is_a_gpu_error
+    [-1, -2, -4, -13, 2].each { |status| assert_raises(Citron::GpuError) { Citron::Compute.check(status) } }
+    assert_instance_of RuntimeError, assert_raises { Citron::Compute.check(Citron::Compute::REFUSED) }
+    assert_nil Citron::Compute.check(0)
+    assert_equal [Citron::EngineError, StandardError], Citron::GpuError.ancestors[1, 2]
+    # The extension on its own defines the same classes.
+    native = File.expand_path('../build/citron-native/citron_native', __dir__)
+    script = 'require ARGV[0]; require ARGV[1]; print Citron::GpuError.superclass, Citron::EngineError.superclass'
+    out = IO.popen([RbConfig.ruby, '-e', script, native, File.expand_path('../lib/citron/errors', __dir__)], &:read)
+    assert_equal 'Citron::EngineErrorStandardError', out
+  end
+
+  # The message names options that exist.
+  def test_a_full_gpu_names_the_options_that_shrink_it
+    error = assert_raises(Citron::GpuError) { Citron::Compute.check(Citron::Compute::OUT_OF_DEVICE_MEMORY) }
+    named = error.message.scan(/--[a-z-]+/)
+    assert_includes named, '--loop-on-request'
+    named.each { |flag| assert_includes Citron::Options::BY_NAME, flag.delete_prefix('--') }
   end
 end

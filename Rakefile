@@ -1,5 +1,6 @@
 require 'etc'
 require 'rbconfig'
+require_relative 'lib/citron/build'
 
 JOBS = ENV.fetch('JOBS', [Etc.nprocessors, 8].min).to_s
 NATIVE_BUILD = 'build/citron-native'
@@ -10,9 +11,8 @@ task :submodule do
   abort 'Initialize llama.cpp with git submodule update --init' unless File.file?("#{LLAMA_SRC}/CMakeLists.txt")
 end
 
-desc 'Build the Ruby extension with statically linked llama.cpp and ggml'
-task native: :submodule do
-  options = []
+def build_native(sanitize: false)
+  options = ["-DCITRON_SANITIZE=#{sanitize ? 'ON' : 'OFF'}", "-DCITRON_WERROR=#{ENV['WERROR'] == '1' ? 'ON' : 'OFF'}"]
   %w[RUBY_HEADER_DIR RUBY_ARCH_HEADER_DIR].each do |key|
     options << "-D#{key}=#{ENV.fetch(key)}" if ENV.key?(key)
   end
@@ -23,9 +23,16 @@ task native: :submodule do
   sh 'cmake', '--build', NATIVE_BUILD, '--parallel', JOBS, '--target', 'citron_native'
 end
 
+desc 'Build the Ruby extension with statically linked llama.cpp and ggml (WERROR=1: no warnings in the C files)'
+task native: :submodule do
+  build_native
+  Citron::Build.record(commit: Citron::Build.commit)
+end
+
 desc 'Compile Vulkan shaders and quantization tables'
 task shaders: :submodule do
   sh 'make', '-f', 'ext/citron/shaders.mk', '-j', JOBS, 'all'
+  Citron::Build.record(glslc: IO.popen(%w[glslc --version], &:gets).to_s.strip)
 end
 
 desc 'Prepare the bundled llama.cpp chat UI for citron --listen'
@@ -72,7 +79,51 @@ task reference: :submodule do
   sh(*cxx, 'diagnostics/bench-matvec.cpp', '-o', 'build/bench-matvec', *libs, '-lggml-vulkan', '-lggml-base')
 end
 
+desc 'Write docs/options.md from the table in lib/citron/options.rb'
+task :docs do
+  require_relative 'lib/citron/options'
+  File.write('docs/options.md', Citron::Options.markdown)
+end
+
 desc 'Run the Ruby tests'
 task test: :native do
+  # Some read this repository's files, which are UTF-8, as text.
+  ENV['LANG'] ||= 'C.UTF-8'
   Dir['test/*_test.rb'].sort.each { |file| ruby file }
+end
+
+desc 'Serve the dashboard over made-up GPUs and traffic, to work on it anywhere (PORT=18080, SCENARIO=healthy)'
+task :dashboard_demo do
+  ruby 'test/support/run_dashboard_demo.rb'
+end
+
+desc 'Write build/dashboard-preview.html: the dashboard with made-up data in one file, for people without a server'
+task :dashboard_preview do
+  ruby 'test/support/dashboard_preview.rb'
+end
+
+desc 'Run the tests of the C extension with ASan and UBSan, then build it as usual again'
+task sanitize: :submodule do
+  build_native(sanitize: true)
+  libraries = %w[libasan.so libubsan.so].map { |name| IO.popen([ENV.fetch('CC', 'cc'), "-print-file-name=#{name}"], &:read).strip }
+  # Ruby's threads unmap the alternate signal stacks themselves; what it
+  # keeps until the process ends is no leak of ours.
+  environment = {'LD_PRELOAD' => libraries.join(' '), 'ASAN_OPTIONS' => 'detect_leaks=0:use_sigaltstack=0'}
+  %w[native vocab gguf devices].each { |name| sh environment, RbConfig.ruby, "test/#{name}_test.rb" }
+ensure
+  build_native
+end
+
+desc 'Check that the tools and libraries the build needs are here and able'
+task :doctor do
+  require_relative 'ext/citron/doctor'
+  checks = Citron::Doctor.new(__dir__).checks
+  checks.each { |check| puts format('%-5s %s: %s', {true => 'ok', false => 'FAIL', nil => 'note'}[check.ok], check.name, check.message) }
+  exit 1 if checks.any? { |check| check.ok == false }
+end
+
+desc 'Print the checks that need a GPU (docs/gpu-checks.md); RUN=1 runs them, ONLY=TEXT those whose title has it'
+task :gpu_checks do
+  require_relative 'ext/citron/gpu_checks'
+  Citron::GpuChecks.new(File.read(File.join(__dir__, 'docs/gpu-checks.md')), only: ENV['ONLY']).report(run: ENV['RUN'] == '1') or exit 1
 end

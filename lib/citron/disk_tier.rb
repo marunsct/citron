@@ -14,10 +14,10 @@ module Citron
   # only used by a server with the same fingerprint (the model and drafter
   # files and the cache format), and for the same layout (PromptCache#layout).
   class DiskTier
-    # A tag of its own: entries that data-parallelism wrote (3, 4) may hold
-    # pins, which this version does not read. main-3: prompt tails of 1024 and
-    # 2048 rows round differently (the packed mixer-down) than in 2.
-    FORMAT = 'main-3'.freeze
+    # 3: entries saved before could hold another request's rows (pins).
+    # 4: prompt tails of 1024 and 2048 rows round differently (the packed
+    # mixer-down), so older rows no longer match what this version computes.
+    FORMAT = 4
 
     # Large strings (KV rows, recurrent states) are written as they are
     # after a Marshal header that holds the rest, so that saving a
@@ -53,7 +53,10 @@ module Citron
     end
     # What a match needs before the data is read: as a PromptCache::Parked,
     # its checkpoint table only names the positions.
-    Meta = Struct.new(:id, :kind, :key, :tokens, :checkpoints, :layout, :bytes, :file_bytes, :saved_at)
+    Meta = Struct.new(:id, :kind, :key, :tokens, :checkpoints, :layout, :bytes, :file_bytes, :saved_at, :prompt_end)
+    # Fields every version of FORMAT has; a .meta file holds the others by
+    # name after them, so that servers before and after a change read both.
+    FIELDS = 9
 
     attr_reader :dir
 
@@ -81,19 +84,21 @@ module Citron
       header = Marshal.dump(Blobs.cut([entry.kv, entry.target, entry.draft, entry.checkpoints], blobs))
       size = 8 + header.bytesize + blobs.sum(&:bytesize)
       meta = Meta.new(id, kind, entry.key, entry.tokens.pack('l<*'), entry.checkpoints.keys, entry.layout, entry.bytes,
-                      size, @clock.call)
+                      size, @clock.call, entry.prompt_end)
       return false if size > @max
       write(path(id, 'data'), [header.bytesize].pack('Q<'), header, *blobs)
-      write(path(id, 'meta'), Marshal.dump([FORMAT, @fingerprint, meta.to_a]))
+      write(path(id, 'meta'), Marshal.dump([FORMAT, @fingerprint, meta.to_a.first(FIELDS), {prompt_end: meta.prompt_end}]))
       meta.tokens = entry.tokens.dup
       meta.checkpoints = meta.checkpoints.to_h { |n| [n, nil] }
       @lock.synchronize do
         if kind == 'parked' && entry.key
-          @index.values.select { |m| m.kind == kind && m.key == entry.key && PromptCache.same_branch?(m.tokens, meta.tokens) }
-                .each { |m| remove(m) }
+          # A shutdown saves the newest first: never drop a longer history.
+          @index.values.select do |m|
+            m.kind == kind && m.key == entry.key && m.tokens.size <= meta.tokens.size && SessionStore.same_branch?(m.tokens, meta.tokens)
+          end.each { |m| remove(m) }
         end
         if kind == 'pin'
-          @index.values.select { |m| m.kind == 'pin' && m.tokens == meta.tokens }.each { |m| remove(m) }
+          @index.values.select { |m| m.kind == 'pin' && m.layout == meta.layout && m.tokens == meta.tokens }.each { |m| remove(m) }
         end
         @index[id] = meta
         expire
@@ -124,6 +129,15 @@ module Citron
       return unless best
       entry = load(best)
       entry && [entry, position, best]
+    end
+
+    # Drop the parked entries of keys; returns how many.
+    def release(keys)
+      @lock.synchronize do
+        mine = @index.values.select { |m| m.kind == 'parked' && keys.include?(m.key) }
+        mine.each { |m| remove(m) }
+        mine.size
+      end
     end
 
     # Load and remove every pin made for layout, most recent last.
@@ -160,7 +174,7 @@ module Citron
         header = Marshal.load(io.read(io.read(8).unpack1('Q<')))
         Blobs.paste(header, io)
       end
-      PromptCache::Parked.new(meta.key, meta.tokens, kv, target, draft, checkpoints, meta.bytes, true, meta.layout)
+      PromptCache::Parked.new(meta.key, meta.tokens, kv, target, draft, checkpoints, meta.bytes, true, meta.layout, meta.prompt_end)
     rescue StandardError => e
       warn "citron: could not read prompt cache entry #{meta.id}: #{e.message}"
       nil
@@ -194,9 +208,9 @@ module Citron
       Dir.glob(File.join(@dir, '*.meta')).each do |file|
         id = File.basename(file, '.meta')
         begin
-          format_version, fingerprint, fields = Marshal.load(File.binread(file))
+          format_version, fingerprint, fields, more = Marshal.load(File.binread(file))
           raise 'other model or format' unless format_version == FORMAT && fingerprint == @fingerprint
-          meta = Meta.new(*fields)
+          meta = Meta.new(*fields.first(FIELDS), more&.dig(:prompt_end))
           raise 'no data' unless File.file?(path(id, 'data'))
           meta.tokens = meta.tokens.unpack('l<*')
           meta.checkpoints = meta.checkpoints.to_h { |n| [n, nil] }

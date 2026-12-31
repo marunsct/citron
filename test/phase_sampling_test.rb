@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require_relative '../lib/citron/dflash2'
 
 class PhaseSamplingTest < Minitest::Test
@@ -219,5 +220,111 @@ class PhaseSamplingTest < Minitest::Test
     assert_equal [3, 99], proposals.map(&:first)
     good, next_id, = Citron::DFlash2.accept(proposals, [any_row] * 3, state, Random.new(2))
     assert_equal [2, 4], [good, next_id]
+  end
+
+  END_ID, CALL_END = 70, 71
+
+  def guarded(temperature: 0, **options)
+    base = Citron::Sampling.new(temperature: temperature, top_p: 1).steer(guard: [END_ID, 72], call_end: CALL_END, **options)
+    tagged { base.for_generation(nil, [OPEN]) }
+  end
+
+  def test_an_end_token_closes_the_reasoning_instead_of_the_reply
+    ending = row([END_ID, 5, 6], [9.0, 2.0, 1.0])
+    state = guarded
+    assert_equal({CLOSE => 1.0}, state.target(ending))
+    assert_equal({CLOSE => 1.0}, state.proposal([5, END_ID], [1.0, 9.0]))
+    # In the answer it ends the reply.
+    assert_equal({END_ID => 1.0}, state.after_token(CLOSE).target(ending))
+    # Sampled: </think> takes the whole mass of the end tokens and its own.
+    state = guarded(temperature: 1)
+    rows = row([END_ID, 5, CLOSE, 72], [2.0, 1.5, 1.0, 0.5])
+    plain = Citron::Sampling.new(temperature: 1, top_p: 1).target(rows)
+    moved = state.target(rows)
+    assert_in_delta plain.values_at(END_ID, CLOSE, 72).sum, moved[CLOSE], 1e-12
+    assert_in_delta plain[5], moved[5], 1e-12
+    assert_equal [5, CLOSE], moved.keys.sort
+    # Without a guard nothing moves.
+    assert_equal({END_ID => 1.0}, tagged { Citron::Sampling.new(temperature: 0, reasoning_temperature: 0).for_generation(nil, [OPEN]) }.target(ending))
+  end
+
+  def test_a_call_in_the_reasoning_may_still_end_the_reply
+    ending = row([END_ID, 5], [9.0, 2.0])
+    state = guarded.after_token(CALL_END)
+    assert_equal({END_ID => 1.0}, state.target(ending))
+    assert_equal({CLOSE => 1.0}, state.after_token(5).target(ending))
+    budgeted = guarded(budget: 5, budget_ids: [CLOSE]).after_token(CALL_END)
+    assert_equal({END_ID => 1.0}, budgeted.target(ending))
+    assert_equal({CLOSE => 1.0}, budgeted.after_token(5).target(ending))
+  end
+
+  # With the guard a drafted reply is distributed as an undrafted one.
+  def test_the_guard_is_exact_with_a_drafter
+    state = guarded(temperature: 1)
+    judged = row([END_ID, 5, 6, CLOSE], [2.0, 1.8, 1.0, 0.2])
+    expected = state.target(judged)
+    [[END_ID, 5], [CLOSE, 6], [6, 7]].each do |ids|
+      q = state.proposal(ids, [1.0, 0.5])
+      random, seen = Random.new(3), Hash.new(0)
+      60_000.times do
+        token = Citron::Sampling.draw(q, random)
+        good, correction, = Citron::DFlash2.accept([[token, q]], [judged, judged], state, random)
+        seen[good == 1 ? token : correction] += 1
+      end
+      refute seen.key?(END_ID)
+      expected.each { |token, p| assert_in_delta p, seen[token]/60_000.0, 0.01 }
+    end
+  end
+
+  def test_a_client_may_end_the_reasoning
+    control = Struct.new(:reasoning_ended?).new(false)
+    base = Citron::Sampling.new(temperature: 0).steer(control: control, budget_ids: [40, CLOSE])
+    state = tagged { base.for_generation(nil, [OPEN]) }
+    assert_same state, state.after_token(5)
+    control[0] = true
+    state = state.after_token(5)
+    assert_equal [40, CLOSE], state.forcing
+    answer = state.after_token(40).after_token(CLOSE)
+    assert_nil answer.forcing
+    assert_same answer, answer.after_token(5)
+    # Before the first token too.
+    assert_equal [40, CLOSE], tagged { base.for_generation(nil, [OPEN]) }.forcing
+    assert_raises(ArgumentError) { Citron::Sampling.new.steer(control: control) }
+  end
+
+  def test_reasoning_that_repeats_itself_is_closed
+    loops = Citron::ThinkingLoop
+    phrase = (1..50).to_a
+    base = Citron::Sampling.new(temperature: 0).steer(watch: true, budget_ids: [CLOSE])
+    run = lambda do |tokens|
+      state = tagged { base.for_generation(nil, [OPEN]) }
+      tokens.each_with_index do |id, i|
+        # A rejected draft leaves no trace.
+        state.after_token(99).after_token(98) if i % 100 == 0
+        state = state.after_token(id)
+        return i+1 if state.forcing
+      end
+      nil
+    end
+    # The first check at or after 3,000 tokens.
+    assert_equal 3072, run.(phrase * 100)
+    random = Random.new(1)
+    own = Array.new(6000) { random.rand(1..80) }
+    assert_nil run.(own)
+    # Four repeats of the same tokens within the last 1,024 at a check.
+    assert_equal 4096, run.(own.first(3700) + phrase * 20)
+    # Text that repeats without being a loop: a rule of dashes, a row of zeros,
+    # a line that is quoted again and again.
+    other = Array.new(1024) { random.rand(100_000) }
+    with = ->(*parts) { other.dup.tap { |list| parts.each { |at, tokens| list[at, tokens.size] = tokens } } }
+    line = phrase.first(20)
+    [with.([500, [42]*200]), with.([500, [7, 8]*60]), with.(*(0..9).map { |i| [i*100, line] })].each { |tokens| refute loops.in?(tokens) }
+    [[42], [7, 8], phrase, (1..200).to_a].each { |unit| assert loops.in?(unit.cycle.first(1024)) }
+    assert loops.in?(with.([200, phrase*8]))
+    trail = own.reduce(loops::Trail.start) { |at, id| at.add(id) }
+    assert_equal [6000, own.last(1024)], [trail.count, trail.last(1024)]
+    kept = 0
+    kept += 1 while (trail = trail.before)
+    assert_operator kept, :<=, 2*loops::WINDOW, 'old tokens are let go'
   end
 end

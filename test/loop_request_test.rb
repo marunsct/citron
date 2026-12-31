@@ -1,5 +1,5 @@
 require 'minitest/autorun'
-require 'tmpdir'
+require 'minitest/mock'
 require_relative 'support/recorded_gpu'
 require_relative '../lib/citron/server'
 
@@ -91,15 +91,19 @@ class LoopRequestTest < Minitest::Test
       # The looped sequence's commit runs on its own groups, first.
       assert_equal [[groups.size-1, Citron::Qwen4VerifierGraph::COMMIT_MODES[2]], [first.size, 32]], device.submissions
       assert_equal first, path(device)
+      layout = v.segment_layouts.find { |count,_| count == 3 }
+      v.verify_segments((1..3).map { |region| [region,[1]*layout.last] })
+      assert_equal first, path(device)
+      v.commit_segments([1,1,1], defer: true)
       device.submissions.clear
       v.step(9)
-      assert_equal [[groups.size, 0]], device.submissions
+      assert_equal [[first.size-1, Citron::Qwen4VerifierGraph::SEGMENT_COMMIT], [groups.size, 0]], device.submissions
       assert_equal groups.each_index.to_a, path(device)
       assert_equal 204, v.position
 
       # A swapped-in slot brings its own number of passes, and back.
       v.swap_slot(2)
-      assert_equal [1, 201], [v.loops, v.position]
+      assert_equal [1, 202], [v.loops, v.position]
       v.step(1)
       assert_equal first, path(device)
       v.swap_slot(2)
@@ -155,6 +159,7 @@ class LoopRequestTest < Minitest::Test
     def swap_slot(region) = (@regions[0], @regions[region] = @regions[region], @regions[0])
     def draft_buffers = []
     def flush_deferred = nil
+    def segment_layouts = []
     def rewind(n, state)
       raise 'state of another kind' unless n.zero? || state == [loops, n]
       tokens.slice!(n..)
@@ -244,12 +249,7 @@ class LoopRequestTest < Minitest::Test
     Array.new(limit) { sequence << Target.next_token(sequence, loops); sequence.last }
   end
 
-  # [key, tokens, passes] of the conversation in each slot.
-  def slots(cache)
-    cache.slots.times.map { |s| [cache.send(:slot_key,s), cache.send(:slot_tokens,s).size, cache.send(:loops,s)] }
-  end
-
-  def looping(cache) = slots(cache).select { |_,_,loops| loops > 1 }.map(&:first)
+  def looping(cache) = cache.residents.select { |r| r.loops > 1 }.map(&:key)
 
   def test_a_key_keeps_a_plain_and_a_looped_conversation
     new_cache(3) do |cache, _|
@@ -272,14 +272,25 @@ class LoopRequestTest < Minitest::Test
       # B took A's slot though the other one is empty.
       assert_equal ["B\0loop3"], looping(cache)
       assert_equal ["A\0loop3"], cache.instance_variable_get(:@parked).map(&:key)
-      assert_equal 1, slots(cache).count { |_,size,_| size.zero? }
-      # Two plain conversations use both slots again.
+      assert_equal 1, cache.residents.count { |r| r.size.zero? }
       assert_equal 0, warm(cache,a,'P')
-      assert_equal 0, warm(cache,b,'Q')
-      assert_empty looping(cache)
       assert_equal 39, warm(cache,a+[1],'A',loops:3)
       assert_equal expected(b,4,3), warm(cache,b,'B',loops:3,limit:4)
       assert_equal 39, warm(cache,a+[1],'P')
+    end
+  end
+
+  def test_plain_requests_take_the_looped_slot_last
+    new_cache(2) do |cache, _|
+      warm(cache,(1..40).to_a,'A',loops:3)
+      # The other slot, however long ago A ran.
+      %w[P Q].each_with_index { |key, i| warm(cache,((i+1)*100..(i+1)*100+50).to_a,key) }
+      assert_equal ["A\0loop3"], looping(cache)
+      busy = cache.instance_variable_get(:@busy)
+      other = cache.residents.find { |r| r.loops == 1 }.slot
+      busy[other] = true
+      warm(cache,(900..950).to_a,'R')
+      assert_empty looping(cache)
     end
   end
 
@@ -293,53 +304,54 @@ class LoopRequestTest < Minitest::Test
     end
   end
 
-  # Parked, not resident: what the other kind left is of no use either.
-  def test_parked_conversations_serve_their_own_kind
-    new_cache(1) do |cache, _|
+  def test_a_looped_conversation_moves_out_and_leaves_a_plain_slot
+    new_cache(2) do |cache, target|
       ids = (1..40).to_a
-      warm(cache,ids)
-      assert_equal 0, warm(cache,ids+[1],nil,loops:3)
-      assert_equal 39, warm(cache,ids+[2])
-      assert_equal 40, warm(cache,ids+[1,2],nil,loops:3)
-      # A copied opening (#adopt) stays among one kind, too.
+      warm(cache,ids,'A',loops:3)
+      slot = cache.residents.find { |r| r.loops > 1 }
+      assert cache.move_out(slot.slot,slot.key,slot.size)
+      assert_empty looping(cache)
+      assert_equal [1, 0], [target.loops, target.position]
+      assert_equal 39, warm(cache,ids+[1],'A',loops:3)
+    end
+  end
+
+  def test_pins_are_kept_for_each_kind
+    new_cache(2, pins: 4) do |cache, _|
       opening = Array.new(8192) { |i| i%50 }
-      warm(cache,opening+[60]*100,'p0')
-      warm(cache,ids,'other')
-      assert_equal 0, warm(cache,opening+[61]*100,'l0',loops:3)
-      assert_equal 8192, warm(cache,opening+[62]*100,'p1')
-      assert_equal 8192, warm(cache,opening+[63]*100,'l1',loops:3)
+      2.times { |i| warm(cache,opening+[60+i]*100,"p#{i}") }
+      assert_equal 8192, warm(cache,opening+[70]*100,'p2')
+      3.times do |i|
+        cached = warm(cache,opening+[60+i]*100,"l#{i}",loops:3)
+        assert_equal(i == 2 ? 8192 : 0, cached)
+      end
+      assert_equal 2, cache.store.pins.size
+      assert_equal 8192, warm(cache,opening+[71]*100,'p3')
     end
   end
 
-  # Changing a slot's passes parks what it holds. That must not push the
-  # conversation that the request came for out of a full cache.
-  def test_a_full_cache_keeps_the_conversation_a_request_comes_for
-    new_cache(2, sessions: 4) do |cache, _|
-      a, b, c = (1..40).to_a, (101..150).to_a, (201..260).to_a
-      warm(cache,a,'A',loops:3)
-      warm(cache,b,'B',loops:3)
-      %w[P Q R].zip([a,b,c]) { |key,ids| warm(cache,ids,key) }
-      assert_equal ["A\0loop3", "B\0loop3", 'P'], cache.instance_variable_get(:@parked).map(&:key)
-      assert_equal 39, warm(cache,a+[1],'A',loops:3)
-    end
-  end
-
-  def test_the_disk_tier_keeps_both_kinds
-    Dir.mktmpdir do |dir|
-      ids = (1..40).to_a
-      disk = -> { Citron::DiskTier.new(dir, max_mib: 64, ttl_hours: 1, fingerprint: 'f') }
-      new_cache(3) do |cache, _|
-        warm(cache,ids,'S')
-        warm(cache,ids,'S',loops:3)
-        assert_equal 2, cache.persist(disk.call, Process.clock_gettime(Process::CLOCK_MONOTONIC)+10)
+  # Openings shorter than SPACING are pinned on their second sighting, which
+  # only counts conversations with the same number of passes.
+  def test_short_openings_are_pinned_for_each_kind
+    new_cache(1, pins: 2) do |cache, _|
+      opening = Array.new(4100) { |i| i%50 }
+      pinned = -> { cache.store.pins.map { |pin| [pin.tokens.size, pin.layout.last.to_s.start_with?('loop')] } }
+      start = lambda do |key, tag, loops|
+        cached = warm(cache,opening+[tag]*9000,key,loops:loops)
+        # Leave nothing resident or parked that opens the same way.
+        warm(cache,[99]*20,'other')
+        cache.store.entries.clear
+        cached
       end
-      new_cache(3) do |cache, _|
-        cache.disk = disk.call
-        assert_equal expected(ids+[1],4,3), warm(cache,ids+[1],'S',loops:3,limit:4)
-        assert_equal 39, cache.cached_tokens
-        assert_equal expected(ids+[1],4,1), warm(cache,ids+[1],'S',limit:4)
-        assert_equal 39, cache.cached_tokens
-      end
+      assert_equal 0, start.('p0',60,1)
+      assert_equal 0, start.('l0',61,3)
+      assert_empty pinned.call
+      assert_equal 0, start.('p1',62,1)
+      assert_equal [[4096, false]], pinned.call
+      assert_equal 0, start.('l1',63,3)
+      assert_equal [[4096, false], [4096, true]], pinned.call
+      assert_equal 4096, start.('p2',64,1)
+      assert_equal 4096, start.('l2',65,3)
     end
   end
 

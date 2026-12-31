@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require_relative '../lib/citron/prompt_cache'
 
 class PromptCacheTest < Minitest::Test
@@ -200,10 +201,11 @@ class PromptCacheTest < Minitest::Test
       with_cache do |c|
         warm(c, [1]*9, 'a')
         c.stub(:state_bytes, 1000) do
-          c.stub(:budget, room ? 10**9 : 12_000) do
+          store = c.instance_variable_get(:@store)
+          store.stub(:budget, room ? 10**9 : 12_000) do
             points = (1..16).to_h { |i| [i*8192, 'x'] }
             c.send(:checkpoints=, points)
-            c.stub(:snapshot, 'x') { c.send(:checkpoint, 17*8192) }
+            c.stub(:snapshot, 'x') { c.stub(:maybe_pin, nil) { c.send(:checkpoint, 17*8192) } }
           end
         end
         kept = c.instance_variable_get(:@checkpoints).keys
@@ -350,25 +352,5 @@ class PromptCacheTest < Minitest::Test
     assert_equal [{candidates:64,penalties:true}],builds
   ensure
     cache.close
-  end
-  def test_a_new_key_copies_another_keys_parked_opening
-    with_cache(sessions: 4) do |cache|
-      opening = (1..5000).to_a
-      assert_equal 0, warm(cache, opening + [1]*50, 'A')
-      assert_equal 0, warm(cache, [9]*50, 'X') # Parks A.
-      # The last checkpoint within the 5000 shared tokens is at 4096.
-      assert_equal 4096, warm(cache, opening + [2]*50, 'B')
-      assert_equal 'shared', cache.outcome.path
-      assert_equal 1, cache.stats.to_h[:shared_restores]
-      # A stays parked and resumes whole.
-      assert_equal 5049, warm(cache, opening + [1]*50 + [3], 'A')
-      assert_equal 0, warm(cache, opening.first(900) + [4]*50, 'C')
-    end
-    with_cache(share: false) do |cache|
-      opening = (1..5000).to_a
-      warm(cache, opening + [1]*50, 'A')
-      warm(cache, [9]*50, 'X')
-      assert_equal 0, warm(cache, opening + [2]*50, 'B')
-    end
   end
 end

@@ -1,0 +1,138 @@
+#!/usr/bin/env ruby
+# Can one GPU of a running server be taken out and brought back? Starts a
+# server on two or more GPUs, leaves a conversation on the last one, drains
+# it under load, and checks that its memory is free, that the others go on
+# with the conversation without reading it again, and that the GPU loads and
+# answers once it is resumed. Requests run all the time, and none may fail.
+# Exits with 1 if anything of this does not hold.
+#
+#   diagnostics/check-gpu-drain --gpus 1,2 [--rounds N] MODEL.gguf [-- SERVER OPTIONS]
+require 'json'
+require 'net/http'
+require 'optparse'
+
+split = ARGV.index('--')
+extra = split ? ARGV.slice!(split..).drop(1) : []
+gpus, slots, rounds, port, citron, seconds, vram = '1,2', '4x65536', 3, 8193, File.expand_path('../bin/citron', __dir__), 300, true
+OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf [-- SERVER OPTIONS]"
+  opts.on('--gpus A,B', 'The GPUs to serve on; the last one is drained (default 1,2)') { |v| gpus = v }
+  opts.on('--slots SPEC', 'As for the server (default 4x65536)') { |v| slots = v }
+  opts.on('--rounds N', Integer, 'Times to drain and resume (default 3)') { |v| rounds = v }
+  opts.on('--port N', Integer, 'A free port (default 8193)') { |v| port = v }
+  opts.on('--citron FILE', 'The server to run (default bin/citron)') { |v| citron = v }
+  opts.on('--timeout SECONDS', Integer, 'Most time to load a model or end a reply (default 300)') { |v| seconds = v }
+  opts.on('--[no-]vram', 'Check the memory in use (default on)') { |v| vram = v }
+end.parse!
+model = ARGV.first or abort 'a model is required'
+abort 'name at least two GPUs' unless gpus.include?(',')
+last = gpus.split(',').last.to_i
+GIB = 1024.0**3
+$stdout.sync = true
+
+send = lambda do |request|
+  request['Content-Type'] = 'application/json'
+  Net::HTTP.start('127.0.0.1', port, read_timeout: seconds) { |http| http.request(request) }
+end
+chat = lambda do |text, tokens, **fields|
+  request = Net::HTTP::Post.new('/v1/chat/completions')
+  request.body = JSON.generate(messages: [{role: 'user', content: text}], max_tokens: tokens, reasoning_effort: 'off', **fields)
+  send.(request)
+end
+timings = lambda do |reply|
+  abort "FAILED: a request was answered #{reply.code}: #{reply.body}" unless reply.code == '200'
+  JSON.parse(reply.body)['timings']
+end
+admin = lambda do |action|
+  reply = send.(Net::HTTP::Post.new("/admin/gpus/#{last}/#{action}"))
+  abort "FAILED: #{action} answered #{reply.code}: #{reply.body}" unless reply.code == '202'
+end
+states = -> { JSON.parse(Net::HTTP.get(URI("http://127.0.0.1:#{port}/admin/gpus"))) }
+report = -> { states.call.find { |g| g['gpu'] == last } }
+wait_for = lambda do |what, &ready|
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+  loop do
+    value = begin
+      ready.call
+    rescue SystemCallError, IOError
+      nil # Not listening yet.
+    end
+    return value if value
+    abort "FAILED: no #{what} after #{seconds} s" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+    sleep 0.2
+  end
+end
+state = ->(name) { wait_for.("#{name} GPU #{last}") { (gpu = report.call)['state'] == name && gpu } }
+
+# Each short request below leaves a conversation of its own in the cache. By
+# number (--cache-sessions, 4 for each GPU by default) they would push out the
+# one that is watched in a few seconds, drained or not; by size they do not.
+extra = ['--cache-sessions', 'auto', *extra] unless extra.any? { |arg| arg.start_with?('--cache-sessions') }
+# The conversations that the cache dropped so far, by cause.
+dropped = lambda do
+  Net::HTTP.get(URI("http://127.0.0.1:#{port}/metrics")).scan(/^citron_prompt_cache_evictions_total\{cause="(\w+)"\} (\d+)/)
+    .reject { |_, n| n == '0' }.map { |cause, n| "#{n} for #{cause}" }.join(', ')
+end
+
+server = spawn(citron, '--listen', port.to_s, '--gpu', gpus, '--slots', slots, '--model', model, *extra)
+begin
+  state.('ready')
+  text = Array.new(2500) { |i| "Item #{i} costs #{i*7%100}." }.join(' ')
+  bad, answered, done = Queue.new, Queue.new, false
+  clients = Array.new(6) do |c|
+    Thread.new do
+      until done
+        reply = chat.("Count to #{c+3}. #{rand(1000)}", 200)
+        reply.code == '200' ? answered << JSON.parse(reply.body).dig('timings', 'gpu') : bad << "#{reply.code} #{reply.body}"
+      end
+    rescue SystemCallError, IOError, Timeout::Error => e
+      bad << e.message
+    end
+  end
+  # One conversation more than the other GPUs have slots, all at once: one
+  # will nearly always go to the GPU that goes. One at a time might never, since the server
+  # sends each to the GPU with fewer requests, and the clients above can fill
+  # the last one up and leave the others with room.
+  at_once = states.call.sum { |gpu| gpu['gpu'] == last ? 0 : gpu['slots'] } + 1
+  rounds.times do |round|
+    key = nil
+    wait_for.("conversation on GPU #{last}") do
+      keys = Array.new(at_once) { |i| "drain-#{round}-#{i}-#{rand(1 << 30)}" }
+      replies = keys.map { |name| Thread.new { chat.("#{name} #{text}", 1, prompt_cache_key: name) } }.map(&:value)
+      key = keys.zip(replies).find { |_, reply| timings.(reply)['gpu'] == last }&.first
+    end
+    before = report.call
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    admin.('drain')
+    reply = timings.(chat.("#{key} #{text} And the last item?", 8, prompt_cache_key: key))
+    abort "FAILED: GPU #{last} answered while it was drained" if reply['gpu'] == last
+    if reply['cache_n'] < reply['prompt_n']
+      abort "FAILED: the conversation was read again (#{reply['cache_cause']}; dropped from the cache so far: #{dropped.call}): #{reply}"
+    end
+    after = state.('drained')
+    puts format('round %d: drained in %.1f s; the conversation went on with %d of %d tokens cached (%s)', round+1,
+                Process.clock_gettime(Process::CLOCK_MONOTONIC)-started, reply['cache_n'], reply['cache_n']+reply['prompt_n'], reply['cache_path'])
+    if vram
+      sleep 1 # The driver frees it a moment later.
+      used = report.call.dig('vram', 'used') or abort 'FAILED: the server cannot tell how much VRAM is in use'
+      freed, planned = before.dig('vram', 'used')-used, after.dig('vram', 'planned').to_i
+      puts format('  VRAM in use %.2f -> %.2f GiB, %.2f planned', before.dig('vram', 'used')/GIB, used/GIB, planned/GIB)
+      abort 'FAILED: its memory was not freed' if freed < 0.95*planned || freed < GIB
+    end
+    answered.clear
+    wait_for.('reply while drained') { answered.size >= 6 }
+    abort "FAILED: GPU #{last} answered while it was drained" if Array.new(answered.size) { answered.pop }.include?(last)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    admin.('resume')
+    state.('ready')
+    puts format('  back in %.1f s', Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)
+    wait_for.("reply from GPU #{last}") { Array.new(answered.size) { answered.pop }.include?(last) }
+  end
+  done = true
+  clients.each(&:join)
+  abort "FAILED: #{bad.size} requests failed, such as #{bad.pop}" unless bad.empty?
+  puts "OK: GPU #{last} went and came back #{rounds} times, and no request failed"
+ensure
+  Process.kill('TERM', server) rescue nil
+  Process.wait(server) rescue nil
+end

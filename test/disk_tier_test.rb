@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require 'tmpdir'
 require 'stringio'
 require_relative '../lib/citron/prompt_cache'
@@ -46,9 +47,9 @@ class DiskTierTest < Minitest::Test
   end
 
   # A server's cache with its own store, using disk.
-  def with_cache(disk)
-    cache = Citron::PromptCache.new(nil,nil,65536,sessions:4)
-    cache.disk = disk
+  def with_cache(disk, pins: 0)
+    cache = Citron::PromptCache.new(nil,nil,65536,sessions:4,pins:pins)
+    cache.store.disk = disk
     open = ->(*, **, &ready) { ready.call(Target.new) }
     Citron::Qwen4Verifier.stub(:open, open) { yield cache }
   ensure
@@ -63,14 +64,45 @@ class DiskTierTest < Minitest::Test
 
   def deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30
 
+  def test_conversations_evicted_from_ram_overflow_to_disk_while_running
+    convos = Array.new(6) { |i| (i*100_000...i*100_000+3000).to_a }
+    with_cache(disk) do |c|
+      c.store.overflow = 1024**3
+      # sessions: 4, one of them the live one: the oldest go out by count.
+      convos.each_with_index { |ids, i| warm(c, ids, "K#{i}") }
+      c.store.flush_overflow
+      assert_operator c.store.stats.to_h[:disk_overflows], :>=, 2
+      assert_equal 0, c.store.overflow_pending
+      refute c.store.entries.any? { |e| e.key == 'K0' }
+      n, o = warm(c, convos[0]+[1], 'K0')
+      assert_equal [convos[0].size-1, 'disk'], [n, o.path]
+    end
+    # An hour's allowance smaller than a conversation writes none.
+    FileUtils.rm_rf(Dir.glob(File.join(@dir, '*')))
+    with_cache(disk) do |c|
+      c.store.overflow = 1
+      convos.each_with_index { |ids, i| warm(c, ids, "K#{i}") }
+      c.store.flush_overflow
+      assert_equal 0, c.store.stats.to_h[:disk_overflows].to_i
+    end
+    # Without overflow the evicted ones are gone.
+    FileUtils.rm_rf(Dir.glob(File.join(@dir, '*')))
+    with_cache(disk) do |c|
+      convos.each_with_index { |ids, i| warm(c, ids, "K#{i}") }
+      assert_equal 0, c.store.disk.size
+      _, o = warm(c, convos[0]+[1], 'K0')
+      assert_equal 'none', o.path
+    end
+  end
+
   def test_parked_and_resident_conversations_survive_a_restart
     a = (0...20000).to_a
     b = (100_000...103_000).to_a
     with_cache(disk) do |c|
       warm(c, a, 'A')
       warm(c, b, 'B') # parks A; B stays resident
-      # B is resident, A parked.
-      assert_equal 2, c.persist(c.disk, deadline)
+      assert_equal 1, c.persist_residents(c.store.disk, deadline)
+      assert_equal 1, c.store.persist(deadline)
     end
     restarted = disk
     assert_equal 2, restarted.size
@@ -80,8 +112,8 @@ class DiskTierTest < Minitest::Test
       n, o = warm(c, b+[1,2], 'B')
       assert_equal [b.size-1, 'disk', 'hit'], [n, o.path, o.reason]
       # Each was claimed once: a third run would find them only if written again.
-      assert_equal 0, c.disk.size
-      assert_equal 2, c.stats.to_h[:disk_restores]
+      assert_equal 0, c.store.disk.size
+      assert_equal 2, c.store.stats.to_h[:disk_restores]
       # A divergence restores the checkpoint written with the entry.
       edit = a+[1,2]
       edit[19_000] = -1
@@ -95,7 +127,7 @@ class DiskTierTest < Minitest::Test
     d = disk(clock: -> { now })
     with_cache(d) do |c|
       warm(c, (0...5000).to_a, 'A')
-      c.persist(d, deadline)
+      c.persist_residents(d, deadline)
     end
     assert_equal 1, disk(fingerprint: 'm1', clock: -> { now + 3600 }).size
     now += 25*3600
@@ -104,7 +136,7 @@ class DiskTierTest < Minitest::Test
 
     with_cache(disk) do |c|
       warm(c, (0...5000).to_a, 'A')
-      c.persist(c.disk, deadline)
+      c.persist_residents(c.store.disk, deadline)
     end
     assert_equal 0, disk(fingerprint: 'other').size
     assert_empty Dir.children(@dir)
@@ -113,20 +145,17 @@ class DiskTierTest < Minitest::Test
   def test_size_cap_drops_the_oldest_and_a_branch_replaces_its_older_state
     t = 0.0
     d = disk(max_mib: 0.15, clock: -> { t += 1 })
-    # One server run per conversation, so each run writes only its own.
-    %w[A B C].each_with_index do |key, i|
-      with_cache(d) do |c|
-        warm(c, Array.new(12_000) { |j| i*100_000+j }, key)
-        c.persist(d, deadline)
-      end
-    end
-    # About 60 KB each, 150 KB in all: the oldest (A) went.
-    assert_equal 2, d.size
     with_cache(d) do |c|
+      %w[A B C].each_with_index do |key, i|
+        warm(c, Array.new(12_000) { |j| i*100_000+j }, key)
+        c.persist_residents(d, deadline)
+      end
+      # About 60 KB each, 150 KB in all: the oldest (A) went.
+      assert_equal 2, d.size
       warm(c, Array.new(12_000) { |j| 200_000+j } + [5], 'C')
-      c.persist(d, deadline)
+      c.persist_residents(d, deadline)
+      assert_equal 2, d.size
     end
-    assert_equal 2, d.size
     with_cache(disk(max_mib: 0.15, clock: -> { 10.0 })) do |c|
       assert_equal 'key_not_found', warm(c, Array.new(12_000) { |j| j } + [1], 'A')[1].reason
       assert_equal 12_000, warm(c, Array.new(12_000) { |j| 200_000+j } + [5, 6], 'C')[0]
@@ -154,5 +183,30 @@ class DiskTierTest < Minitest::Test
     other = IO.popen([RbConfig.ruby, '-e', "require #{lib.dump}; print Citron::Server.disk_fingerprint(#{file.dump}, nil, nil, false)"], &:read)
     assert_equal mine, other
     refute_equal mine, Citron::Server.disk_fingerprint(file, nil, nil, true)
+  end
+
+  def test_pins_survive_a_restart
+    opening = (0...16_384).to_a
+    with_cache(disk, pins: 2) do |c|
+      warm(c, opening + [1,2,3], 'A')
+      warm(c, opening + [4,5,6], 'B')
+      assert_equal 2, c.store.pins.size # 8192 and 16384
+      c.store.persist(deadline)
+    end
+    with_cache(disk, pins: 2) do |c|
+      n, o = warm(c, opening + [7,8,9], 'C')
+      assert_equal [16_384, 'pin'], [n, o.path]
+    end
+  end
+
+  # A shutdown writes the newest entry first.
+  def test_saving_a_shorter_history_keeps_the_longer_one
+    tier = disk
+    entry = ->(tokens) { Citron::PromptCache::Parked.new('K', tokens, [], nil, nil, {}, 100, true, nil) }
+    tier.save(entry.call((1..5000).to_a))
+    tier.save(entry.call((1..3000).to_a))
+    assert_equal 2, tier.occupancy[:disk_entries]
+    tier.save(entry.call((1..6000).to_a))
+    assert_equal 1, tier.occupancy[:disk_entries]
   end
 end

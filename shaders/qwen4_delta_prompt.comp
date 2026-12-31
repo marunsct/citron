@@ -3,7 +3,16 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
+#ifdef SEGMENTS
+// Batch speculation: gl_WorkGroupID.y is one sequence's segment of rows.
+// VERIFY_ROWS: p.batch rows per segment from row segment*p.batch, the state
+// in the region the slot table (p.slots, one entry per row) names.
+// COMMIT: p.slots is the segment table (region, first row, rows to apply);
+// a segment with no rows is left alone.
+layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position,slots,state_slot; } p;
+#else
 layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position; } p;
+#endif
 uint lane=gl_LocalInvocationIndex;
 shared vec2 scratch[64];
 #ifdef VERIFY_ROWS
@@ -20,12 +29,25 @@ vec2 load_pair(uint addr,uint stride) { return uintBitsToFloat(uvec2(w[addr],w[a
 // VERIFY_ROWS: verification rows leave the state unchanged. COMMIT: apply
 // the first p.batch rows of the kept verification inputs to the state.
 void main() {
-    uint row=gl_WorkGroupID.x*2,head=row/128,state=p.state+row*128+lane;
+    uint row=gl_WorkGroupID.x*2,head=row/128;
+#if defined(SEGMENTS) && defined(COMMIT)
+    uint segment=p.slots+3*gl_WorkGroupID.y, region=w[segment], first=w[segment+1], valid=w[segment+2];
+    if(valid==0) return;
+#elif defined(SEGMENTS)
+    uint first=gl_WorkGroupID.y*p.batch, region=w[p.slots+first], valid=p.batch;
+#else
+    const uint first=0, region=0;
+#endif
+#ifdef SEGMENTS
+    uint state=p.state+region*p.state_slot+row*128+lane;
+#else
+    uint state=p.state+row*128+lane;
+#endif
     precise vec2 s0=load_pair(state,128),s1=load_pair(state+64,128);
     // The scheduler pads a short batch by repeating its final position.
-#ifdef COMMIT
+#if defined(COMMIT) && !defined(SEGMENTS)
     uint valid=p.batch;
-#else
+#elif !defined(SEGMENTS)
     uint valid=min(p.batch,w[p.position+p.batch-1]-w[p.position]+1);
 #endif
     // Issue independent reads for eight positions before advancing the state.
@@ -37,7 +59,7 @@ void main() {
         vec2 partial[CHUNK];
 #endif
         [[unroll]] for(uint u=0;u<CHUNK;u++) {
-            uint t=min(valid-1,group+u);
+            uint t=first+min(valid-1,group+u);
             uint base=p.x+t*128*(2*p.kh+p.vh),q=base+(head%p.kh)*128+lane,k=q+128*p.kh;
             uint c=p.coefficients+4*(t*p.vh+head);
             key_query[u]=vec4(readf(k),readf(k+64),readf(q),readf(q+64));
@@ -65,7 +87,7 @@ void main() {
             outval=fma(s1*query.y,vec2(qs),outval);
             vec2 total=sum64(outval);
             if(lane==0) {
-                uint at=p.result+(group+u)*128*p.vh+row;
+                uint at=p.result+(first+group+u)*128*p.vh+row;
                 w[at]=floatBitsToUint(total.x); w[at+1]=floatBitsToUint(total.y);
             }
 #endif
@@ -90,7 +112,7 @@ void main() {
             x+=subgroupShuffleXor(x,2);
             x+=subgroupShuffleXor(x,1);
             if(lane==0) {
-                uint at=p.result+(group+u)*128*p.vh+row;
+                uint at=p.result+(first+group+u)*128*p.vh+row;
                 w[at]=floatBitsToUint(x.x); w[at+1]=floatBitsToUint(x.y);
             }
         }

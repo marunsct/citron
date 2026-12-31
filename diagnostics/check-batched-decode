@@ -20,7 +20,7 @@
 # parked one). Its rows and step time must match the same conversation
 # decoded on fresh graphs that never ran a batched step.
 #
-#   diagnostics/check-batched-decode [--bystander N] [--slots N] [--tokens K] [--context-size N] [--verifier] [--penalties] [--langfix] [--draft FILE] MODEL.gguf
+#   diagnostics/check-batched-decode [--gpu INDEX] [--bystander N] [--slots N] [--tokens K] [--context-size N] [--verifier] [--penalties] [--langfix] [--draft FILE] MODEL.gguf
 require_relative '../lib/citron/qwen4_verifier'
 require_relative '../lib/citron/draft_graph'
 require 'optparse'
@@ -33,11 +33,13 @@ penalties = false
 draft = nil
 langfix = false
 bystander = nil
+gpu = nil
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: #{$0} [options] MODEL.gguf"
   opts.on('--slots N', Integer, 'Conversations and resident slots, 2-8 (default 4)') { |n| slots = n }
   opts.on('--tokens K', Integer, 'Greedy tokens per conversation (default 32)') { |n| tokens = n }
   opts.on('--context-size N', Integer, 'Context capacity per slot (default 32768)') { |n| capacity = n }
+  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index, as citron --gpu (default: citron\'s choice)') { |n| gpu = n }
   opts.on('--verifier', 'Use the DFlash2 verifier groups instead of the ordinary ones') { ordinary = false }
   opts.on('--penalties', 'Give each conversation its own presence and repetition penalties') { penalties = true }
   opts.on('--langfix', 'Apply LangFix in the head; odd conversations stay in reasoning') { langfix = true }
@@ -76,7 +78,7 @@ batch = Citron::Qwen4.prefill_batch([*prompts.map(&:size),bystander.to_i].max,mo
 batch = [batch,8].max
 taps = draft ? Citron::DraftGraph.new(draft,8,target:model).taps : []
 open = lambda do |&work|
-  Citron::Qwen4Verifier.open(model,capacity,batch:batch,slots:slots,batched:true,ordinary:ordinary,taps:taps,
+  Citron::Qwen4Verifier.open(model,capacity,gpu_index:gpu,batch:batch,slots:slots,batched:true,ordinary:ordinary,taps:taps,
                              candidates:penalties ? Citron::Sampling::MAX_TOP_K : 20,penalties:penalties,langfix:langfix,&work)
 end
 # Conversation i: presence 0.5*i, repetition 1.1 for odd i (0: none).

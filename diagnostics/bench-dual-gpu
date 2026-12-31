@@ -1,0 +1,196 @@
+#!/usr/bin/env ruby
+# Served throughput of one server over two GPUs (--gpu A,B) against its
+# ceiling: two independent servers, one per GPU, driven at the same time.
+#
+#   1. separate: `--gpu A` and `--gpu B` on two ports. N concurrent decode
+#      requests, half sent to each, all at once.
+#   2. dual: one `--gpu A,B` server with the same N requests.
+#   3. cross-GPU: on the dual server, each prompt runs twice at once while
+#      it is otherwise idle, so one copy lands on each GPU. Greedy outputs
+#      must be identical: a conversation must not depend on which GPU ran it.
+#   4. move (needs --parallel 3 or more): a keyed conversation's second turn
+#      while its GPU runs two other requests moves to the idle GPU through
+#      the shared store. It must reuse the cached prefix and answer exactly
+#      as the same turn served at home; also once without a key.
+#
+# Every server gets --parallel P and the extra options after --. Logs, with
+# CITRON_PROFILE=1 per-GPU breakdowns, go to the printed paths.
+#
+#   diagnostics/bench-dual-gpu --gpus A,B [--parallel P] [--decode N] [--port P] MODEL.gguf [-- extra server options]
+require 'digest'
+require 'json'
+require 'net/http'
+require 'optparse'
+require 'tmpdir'
+
+gpus = nil
+parallel = 4
+decode = 256
+port = 8095
+move_context = 0
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} --gpus A,B [options] MODEL.gguf [-- server options]"
+  opts.on('--gpus A,B', 'Two Vulkan GPU indexes, the faster-linked first') { |v| gpus = v.split(',').map { |s| Integer(s) } }
+  opts.on('--parallel P', Integer, "Slots per GPU (default #{parallel})") { |v| parallel = v }
+  opts.on('--decode N', Integer, "Tokens per request (default #{decode})") { |v| decode = v }
+  opts.on('--move-context N', Integer, 'About N tokens of notes ahead of the moved conversations (default 0), to time long moves') { |v| move_context = v }
+  opts.on('--port P', Integer, "First server port (default #{port}; the second uses P+1)") { |v| port = v }
+end
+args = parser.parse!
+abort parser.to_s unless gpus&.size == 2 && !args.empty?
+model, *extra = args
+extra.shift if extra.first == '--'
+ROOT = File.expand_path('..', __dir__)
+PROMPT = 'Write a long story about a lighthouse keeper who finds a message in a bottle. Use many short paragraphs.'
+# About ten tokens a line, each line different.
+CONTEXT = Array.new(move_context/10) { |i| "Log #{i}: the tide ran #{%w[high low calm rough][i%4]} at #{i%24}:00.\n" }.join
+
+def start(port, gpu_list, parallel, extra, model, tag)
+  log = File.join(Dir.tmpdir, "citron-dual-#{tag}.log")
+  pid = Process.spawn({'CITRON_PROFILE' => '1'}, File.join(ROOT, 'bin/citron'), '--listen', "127.0.0.1:#{port}", '--model', model,
+                      '--gpu', gpu_list, '--parallel', parallel.to_s, *extra, out: log, err: log)
+  puts "# #{tag}: --gpu #{gpu_list}, log #{log}"
+  [pid, log]
+end
+
+def stop(pid)
+  Process.kill('TERM', pid)
+  Process.wait(pid)
+rescue Errno::ESRCH, Errno::ECHILD
+end
+
+# Ready when /health answers and every replica /props lists is ready.
+def wait_ready(port, pid)
+  1800.times do
+    raise 'server exited' if Process.waitpid(pid, Process::WNOHANG)
+    begin
+      props = JSON.parse(Net::HTTP.get(URI("http://127.0.0.1:#{port}/props")))
+      states = (props['replicas'] || [{'state' => 'ready'}]).map { |r| r['state'] }
+      raise "a replica failed: #{props['replicas']}" if states.include?('failed')
+      return if states.all?('ready')
+    rescue SystemCallError, IOError, JSON::ParserError
+    end
+    sleep 1
+  end
+  raise 'server did not start'
+end
+
+def chat(port, salt, max_tokens, messages: nil, key: nil, cache: false)
+  body = {messages: messages || [{role: 'user', content: "#{salt}\n#{PROMPT}"}], max_tokens: max_tokens, temperature: 0,
+          reasoning_effort: 'off', cache_prompt: cache}
+  body[:prompt_cache_key] = key if key
+  Net::HTTP.start('127.0.0.1', port, read_timeout: 3600) do |http|
+    res = http.post('/v1/chat/completions', JSON.generate(body), 'Content-Type' => 'application/json')
+    raise "HTTP #{res.code}: #{res.body}" unless res.is_a?(Net::HTTPSuccess)
+    data = JSON.parse(res.body)
+    {text: data.dig('choices', 0, 'message', 'content').to_s, tokens: data.dig('usage', 'completion_tokens'),
+     gpu: data.dig('timings', 'gpu'), rate: data.dig('timings', 'predicted_per_second').to_f, cached: data.dig('usage', 'prompt_tokens_details', 'cached_tokens'),
+     prompt: data.dig('usage', 'prompt_tokens')}
+  end
+end
+
+# Two turns of one conversation. With busy, the second turn starts while
+# two other conversations that live on the same GPU decode there, so the
+# router moves it to the other GPU. Returns the second turn.
+def conversation(port, tag, key, busy, decode)
+  first = [{role: 'user', content: "#{tag}\n#{CONTEXT}#{PROMPT}"}]
+  reply = chat(port, nil, 128, messages: first, key: key, cache: true)
+  second = first + [{role: 'assistant', content: reply[:text]}, {role: 'user', content: 'Continue the story.'}]
+  return [reply, chat(port, nil, 128, messages: second, key: key, cache: true)] unless busy
+  # Fillers start on the same GPU (keyed homes made while it was idle).
+  fillers = %w[f1 f2].map { |f| [f, [{role: 'user', content: "#{tag}-#{f}\n#{PROMPT}"}]] }
+  fillers.each { |f, m| chat(port, nil, 8, messages: m, key: "#{key}-#{f}", cache: true) }
+  load = fillers.map { |f, m| Thread.new { chat(port, nil, decode*4, messages: m + [{role: 'assistant', content: 'x'}, {role: 'user', content: 'Go on.'}], key: "#{key}-#{f}", cache: true) } }
+  sleep 2
+  turn = chat(port, nil, 128, messages: second, key: key, cache: true)
+  load.each(&:join)
+  [reply, turn]
+end
+
+# Warm every slot path once: the first request on a GPU is slow.
+def warm(ports, n)
+  ports.flat_map { |p| Array.new(n) { |i| Thread.new { chat(p, "warm#{i}", 8) } } }.each(&:join)
+end
+
+# requests: [[port, salt], ...] all at once. Returns aggregate tok/s and results.
+def burst(requests, decode)
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  results = requests.map { |port, salt| Thread.new { chat(port, salt, decode) } }.map(&:value)
+  wall = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  [results.sum { |r| r[:tokens] } / wall, results]
+end
+
+digest = ->(results) { Digest::SHA256.hexdigest(results.map { |r| r[:text] }.join("\0"))[0,12] }
+sizes = [parallel, 2*parallel]
+separate = {}
+
+pids = []
+begin
+  a, = start(port, gpus[0].to_s, parallel, extra, model, "gpu#{gpus[0]}").tap { |pid,_| pids << pid }
+  b, = start(port+1, gpus[1].to_s, parallel, extra, model, "gpu#{gpus[1]}").tap { |pid,_| pids << pid }
+  wait_ready(port, a)
+  wait_ready(port+1, b)
+  warm([port, port+1], 2)
+  sizes.each do |n|
+    rate, results = burst(Array.new(n) { |i| [i.even? ? port : port+1, i] }, decode)
+    separate[n] = results
+    puts format('separate  %2d requests: %8.1f tok/s  digest %s', n, rate, digest.(results))
+  end
+ensure
+  pids.each { |pid| stop(pid) }
+end
+
+begin
+  dual, = start(port, gpus.join(','), parallel, extra, model, 'dual')
+  wait_ready(port, dual)
+  warm([port], 2)
+  sizes.each do |n|
+    rate, results = burst(Array.new(n) { |i| [port, i] }, decode)
+    split = results.group_by { |r| r[:gpu] }.transform_values(&:size).sort.map { |g, c| "GPU #{g}: #{c}" }.join(', ')
+    same = results.map { |r| r[:text] } == separate[n].map { |r| r[:text] }
+    puts format('dual      %2d requests: %8.1f tok/s  digest %s  (%s)  %s', n, rate, digest.(results), split,
+                same ? 'same text as separate servers' : 'text differs from separate servers')
+  end
+  mismatches = 0
+  4.times do |i|
+    _, pair = burst([[port, "x#{i}"], [port, "x#{i}"]], decode)
+    gpus_used = pair.map { |r| r[:gpu] }.sort
+    raise "expected one copy per GPU, got #{gpus_used}" unless gpus_used == gpus.sort
+    mismatches += 1 unless pair[0][:text] == pair[1][:text]
+  end
+  puts format('cross-GPU: %d of 4 prompts identical on both GPUs', 4 - mismatches)
+  if parallel >= 3
+    # Each case is two turns of one conversation, compared with the same two
+    # turns served cached without a move under a key ('ref-...'), which an
+    # unkeyed conversation cannot resume (unkeyed requests only match
+    # unkeyed entries). Cached prefill splits prompts differently from
+    # uncached prefill, which changes rounding, so the reference is cached
+    # too. Controls: the reference served again under another key (is a
+    # long conversation reproducible at all?), and an unkeyed conversation
+    # that stays home (does going without a key change anything?).
+    show = lambda do |label, turns, refs|
+      turns.zip(refs).each_with_index do |(t, r), i|
+        puts format('  %-14s turn %d on GPU %s: %d of %d cached, %.1f tok/s; %s', label, i+1, t[:gpu], t[:cached].to_i,
+                    t[:prompt].to_i, t[:rate], t[:text] == r[:text] ? 'same text as reference' : 'TEXT DIFFERS from reference')
+      end
+    end
+    [['keyed', 'move-moved'], ['unkeyed', nil]].each do |label, key|
+      tag = "moved-#{label}"
+      ref = conversation(port, tag, "ref-#{label}", false, decode)
+      show.("ref #{label}", ref, ref)
+      show.('ref again', conversation(port, tag, "ref2-#{label}", false, decode), ref) if label == 'keyed'
+      if label == 'unkeyed'
+        stay_ref = conversation(port, 'stay-unkeyed', 'ref-stay', false, decode)
+        show.('stay keyed', stay_ref, stay_ref)
+        show.('stay unkeyed', conversation(port, 'stay-unkeyed', nil, false, decode), stay_ref)
+      end
+      moved = conversation(port, tag, key, true, decode)
+      show.("moved #{label}", moved, ref)
+    end
+    # The donor's part of each move (with --cache-sync, only the rows its
+    # background copy lacks).
+    File.foreach(File.join(Dir.tmpdir, 'citron-dual-dual.log')).grep(/for another GPU/).each { |line| puts "  #{line.strip}" }
+  end
+ensure
+  stop(dual) if dual
+end

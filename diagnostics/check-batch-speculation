@@ -1,0 +1,153 @@
+#!/usr/bin/env ruby
+# Batch speculation (Qwen4Verifier#verify_segments) must reproduce each
+# conversation's own verification exactly. For every segment layout, from
+# fresh graphs, N conversations are prefilled into N slots and each gets a
+# block of inputs (its last prompt token, then the text that follows):
+#   alone:    each conversation made live with swap_slot, #verify, #commit;
+#   segments: every block at once with #verify_segments, #commit_segments,
+#             twice, to catch results that change from run to run.
+# Every verification row's candidates must match byte for byte. Then each
+# conversation keeps a different number of rows and decodes --tokens greedy
+# steps alone, which must match too (this checks the commit).
+#
+#   diagnostics/check-batch-speculation [--gpu INDEX] [--penalties] [--rounds R] [--server-graphs] [--tokens K] [--context-size N] [--draft FILE] MODEL.gguf
+require_relative '../lib/citron/qwen4_verifier'
+require_relative '../lib/citron/draft_graph'
+require 'optparse'
+
+tokens = 8
+capacity = 32_768
+draft = nil
+gpu = nil
+penalties = false
+rounds = 3
+server = false
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] MODEL.gguf"
+  opts.on('--tokens K', Integer, 'Greedy steps after the commit (default 8)') { |n| tokens = n }
+  opts.on('--context-size N', Integer, 'Context capacity per slot (default 32768)') { |n| capacity = n }
+  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index, as citron --gpu (default: citron\'s choice)') { |n| gpu = n }
+  opts.on('--penalties', 'Open the graphs with penalties, as the server does, and give each conversation its own presence and repetition penalties') { penalties = true }
+  opts.on('--rounds R', Integer, 'Speculation rounds in a row (default 3)') { |n| rounds = n }
+  opts.on('--server-graphs', 'Open the graphs as the server does: prefill batch from the context, device features, penalties') { server = true }
+  opts.on('--draft FILE', 'Tap the verifier groups for this DFlash2 drafter, as the server does') { |f| draft = f }
+end
+parser.parse!
+abort parser.to_s unless ARGV.size == 1
+path = ARGV.first
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+slots = 4
+text = File.read(File.expand_path('../benchmark.md', __dir__))
+base = Citron::Vocab.tokens(vocab,text)
+prompts = Array.new(slots) do |i|
+  head = Citron::Vocab.tokens(vocab,"Conversation #{i}. Summarize the following in one paragraph.\n")
+  (head + base.drop(97*i)).first(300 + 37*[i-1,0].max)
+end
+continuations = Array.new(slots) { |i| base.drop(97*i + 300 + 37*[i-1,0].max).first(8*rounds) }
+Citron::Vocab.close(vocab)
+
+greedy = ->(row) { row.unpack1('L<') }
+clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+taps = draft ? Citron::DraftGraph.new(draft,8,target:model).taps : []
+penalties ||= server
+open = lambda do |&work|
+  if server
+    # As PromptCache#bind opens them.
+    lifetime = Citron::Compute::Lifetime.new
+    begin
+      Citron::Qwen4Verifier.open(model,capacity,gpu_index:gpu,batch:Citron::Qwen4.prefill_batch(capacity,model:model,capacity:capacity,verifier:true),
+                                 slots:slots,batched:true,ordinary:false,taps:taps,device_features:true,lifetime:lifetime,
+                                 candidates:Citron::Sampling::MAX_TOP_K,penalties:true,&work)
+    ensure
+      lifetime.close
+    end
+  else
+    batch = [Citron::Qwen4.prefill_batch(prompts.map(&:size).max,model:model,capacity:capacity,verifier:true),8].max
+    Citron::Qwen4Verifier.open(model,capacity,gpu_index:gpu,batch:batch,slots:slots,batched:true,ordinary:false,taps:taps,device_features:!!draft,
+                               candidates:penalties ? Citron::Sampling::MAX_TOP_K : 20,penalties:penalties,&work)
+  end
+end
+prepare = lambda do |v,n|
+  (n-1).downto(0) do |i|
+    v.prefill(prompts[i][0...-1])
+    v.swap_slot(i) if i.positive?
+  end
+end
+# Conversation i: presence 0.5+0.5*i, repetition 1.1 for odd i.
+samplings = Array.new(slots) do |i|
+  Citron::Sampling.new(temperature: 0, presence_penalty: 0.5+0.5*i, repetition_penalty: i.odd? ? 1.1 : 1.0) if penalties
+end
+# Each conversation keeps a different prefix: all rows, one, two, ...
+keep = ->(i,width) { [width, 1, 2, width-1][i] .clamp(1,width) }
+
+failures = 0
+layouts = nil
+open.call { |v| layouts = v.segment_layouts }
+puts "segment layouts #{layouts.inspect}"
+failures += 1 if layouts.empty?
+layouts.each do |n,width|
+  # Round r: each conversation verifies its anchor and width-1 tokens of
+  # text, keeps a prefix that varies by conversation and round, and its next
+  # anchor is the target's choice after the kept prefix.
+  counts = Array.new(rounds) { |r| Array.new(n) { |i| keep.call((i+r)%4,width) } }
+  block = ->(i,r,anchor) { [anchor] + continuations[i].drop(r*(width-1)).first(width-1) }
+  run = lambda do |v,together,ms|
+    prepare.call(v,n)
+    anchors = Array.new(n) { |i| prompts[i].last }
+    out = Array.new(rounds) do |r|
+      blocks = Array.new(n) { |i| block.call(i,r,anchors[i]) }
+      rows = if together
+               start = clock.call
+               result = v.verify_segments(blocks.each_index.map { |i| [i,blocks[i],samplings[i]] })
+               ms << 1000*(clock.call-start)
+               v.commit_segments(counts[r])
+               result
+             else
+               Array.new(n) do |i|
+                 v.swap_slot(i)
+                 v.sampling = samplings[i]
+                 start = clock.call
+                 result = v.verify(blocks[i],minimum_keep:1)
+                 ms << 1000*(clock.call-start)
+                 v.commit(counts[r][i])
+                 v.swap_slot(i)
+                 result
+               end
+             end
+      n.times { |i| anchors[i] = greedy.call(rows[i][counts[r][i]-1]) }
+      rows
+    end
+    # Then decode alone from each conversation's committed prefix.
+    after = Array.new(n) do |i|
+      v.swap_slot(i)
+      v.sampling = samplings[i]
+      id = anchors[i]
+      steps = Array.new(tokens) { row = v.step(id); id = greedy.call(row); row }
+      v.swap_slot(i)
+      steps
+    end
+    [out,after]
+  end
+  alone_ms = []
+  alone = nil
+  open.call { |v| alone = run.call(v,false,alone_ms) }
+  2.times do |attempt|
+    ms = []
+    together = nil
+    open.call { |v| together = run.call(v,true,ms) }
+    n.times do |i|
+      first = nil
+      rounds.times do |r|
+        row = (0...width).find { |k| together[0][r][i][k] != alone[0][r][i][k] }
+        first ||= [r,row] if row
+      end
+      step = (0...tokens).find { |t| together[1][i][t] != alone[1][i][t] }
+      failures += 1 if first || step
+      verdict = first ? "round #{first[0]} row #{first[1]} differs" : "all #{rounds} rounds match"
+      puts "#{n}x#{width} run #{attempt} conversation #{i}: #{verdict}; #{step ? "step #{step} afterwards differs" : "#{tokens} steps afterwards match"}"
+    end
+    puts format('%dx%d run %d: segments %.3f ms a round, alone verifications %.3f ms a round', n, width, attempt, ms.sum/rounds, alone_ms.sum/rounds)
+  end
+end
+exit(failures.zero? ? 0 : 1)

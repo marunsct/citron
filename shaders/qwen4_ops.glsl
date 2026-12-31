@@ -26,10 +26,12 @@ void pool_index_key() {
 // row rebuilds the four-slot ring as it stands after its own key from the
 // batch's keys (row stride p.i) and the ring before the batch, which
 // verification leaves unchanged; commit copies the accepted row's ring.
+// Batch speculation (p.k nonzero): the rows form segments of p.k rows, one
+// per sequence, and a row reads back only within its own segment.
 void pool_index_key_rows() {
-    uint pos=w[p.d], slot=pos%4;
+    uint pos=w[p.d], slot=pos%4, local=p.k==0 ? token : token%p.k;
     for(uint s=0;s<4;s++) {
-        uint back=(pos-s)&3u, src=back<=token ? p.a-back*p.i : p.b+s*128;
+        uint back=(pos-s)&3u, src=back<=local ? p.a-back*p.i : p.b+s*128;
         for(uint i=lane;i<128;i+=64) w[p.m+s*128+i]=w[src+i];
     }
     if(slot!=3) return;

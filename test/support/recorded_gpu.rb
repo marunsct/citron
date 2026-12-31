@@ -1,3 +1,4 @@
+require 'minitest/mock'
 require_relative '../../lib/citron/qwen4_verifier'
 
 # The production graphs of a Qwen4-35B-A3B without its weights or a GPU: the

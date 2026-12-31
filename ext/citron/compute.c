@@ -27,8 +27,15 @@ static void free_handle(void *ptr) {
 static const rb_data_type_t context_type = {
     "Citron::Compute::Context", {NULL, free_handle}, NULL, NULL, RUBY_TYPED_FREE_IMMEDIATELY
 };
-static VALUE context_class;
+static VALUE context_class, gpu_error;
 static ID mapping_id;
+
+/* What to raise for a status that the driver or src/compute.c returned
+ * while the device works: Citron::GpuError, or a plain RuntimeError where
+ * src/compute.c turned the arguments down (as Compute.check has it). */
+static VALUE error_class(int status) {
+    return status == VK_ERROR_INITIALIZATION_FAILED ? rb_eRuntimeError : gpu_error;
+}
 
 static Context **handle(VALUE value) {
     Context **ptr;
@@ -60,7 +67,7 @@ static VALUE create(int argc, VALUE *argv, VALUE self) {
                            RSTRING_LEN(shader), ancestor ? ancestor->gpu : NULL, index, device_error, NUM2INT(profile),
                            NUM2UINT(table), NUM2UINT(shared), NUM2UINT(workspace));
     if (*device_error) rb_raise(rb_eArgError, "%s", device_error);
-    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+    if (status) rb_raise(gpu_error, "Vulkan returned %d", status);
     ctx->parent = ancestor;
     if (ancestor) ++ancestor->references;
     return result;
@@ -332,12 +339,15 @@ static void *transfer_kv_without_gvl(void *ptr) {
 
 // An upload may restore a shorter common prefix from a parked session.
 // Stream each layer through the same bounded staging range for RAM and file caches.
+// A download into a string appends to it (background sync grows a copy in
+// place); without one it returns a new string.
 static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, VALUE chunk, VALUE bytes,
                            VALUE data, VALUE position, VALUE restore) {
     Compute *c = gpu(ctx);
     uint32_t start = NUM2UINT(offset), host = NUM2UINT(scratch), step = NUM2UINT(chunk), len = NUM2UINT(bytes);
     int upload = RTEST(restore), fd = -1;
     int64_t pos = 0;
+    long base = 0;
     if (!NIL_P(position)) {
         fd = NUM2INT(data);
         pos = NUM2LL(position);
@@ -345,6 +355,12 @@ static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, V
     } else if (upload) {
         Check_Type(data, T_STRING);
         if (RSTRING_LEN(data) < len) rb_raise(rb_eArgError, "KV checkpoint is shorter than the prefix");
+    } else if (!NIL_P(data)) {
+        Check_Type(data, T_STRING);
+        rb_str_modify(data);
+        base = RSTRING_LEN(data);
+        if (base > LONG_MAX - (long)len) rb_raise(rb_eRangeError, "KV copy too long");
+        rb_str_resize(data, base + len);
     } else {
         data = rb_str_new(NULL, len);
     }
@@ -359,10 +375,10 @@ static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, V
         KVTransfer t = {c, start+i, host, n, upload};
         rb_thread_call_without_gvl(transfer_kv_without_gvl, &t, NULL, NULL);
         int status = t.status;
-        if (status) rb_raise(rb_eRuntimeError, "KV checkpoint transfer failed (%d)", status);
+        if (status) rb_raise(error_class(status), "KV checkpoint transfer failed (%d)", status);
         if (!upload) {
             if (fd >= 0) citron_transfer_file(fd, pos+i, mapped, n, 0);
-            else memcpy(RSTRING_PTR(data)+i, mapped, n);
+            else memcpy(RSTRING_PTR(data)+base+i, mapped, n);
         }
         i += n;
     }
@@ -387,12 +403,12 @@ static void *swap_without_gvl(void *ptr) {
 static VALUE r_swap_regions(VALUE self, VALUE ctx, VALUE triples, VALUE count, VALUE scratch, VALUE scratch_bytes) {
     uint32_t n = NUM2UINT(count);
     size_t bytes = 3 * sizeof(uint64_t) * n;
-    SwapCall call = {gpu(ctx), malloc(bytes ? bytes : 1), n, NUM2UINT(scratch_bytes), NUM2ULL(scratch), 0};
-    if (!call.triples) rb_raise(rb_eNoMemError, "slot swap ranges");
+    VALUE storage;
+    SwapCall call = {gpu(ctx), RB_ALLOCV(storage, bytes), n, NUM2UINT(scratch_bytes), NUM2ULL(scratch), 0};
     memcpy(call.triples, citron_buffer_input(triples, bytes), bytes);
     rb_thread_call_without_gvl(swap_without_gvl, &call, NULL, NULL);
-    free(call.triples);
-    if (call.status) rb_raise(rb_eRuntimeError, "slot swap failed (%d)", call.status);
+    RB_ALLOCV_END(storage);
+    if (call.status) rb_raise(error_class(call.status), "slot swap failed (%d)", call.status);
     return Qnil;
 }
 
@@ -408,20 +424,75 @@ static void *zero_without_gvl(void *ptr) {
 static VALUE r_zero_regions(VALUE self, VALUE ctx, VALUE pairs, VALUE count) {
     uint32_t n = NUM2UINT(count);
     size_t bytes = 2 * sizeof(uint64_t) * n;
-    ZeroCall call = {gpu(ctx), malloc(bytes ? bytes : 1), n, 0};
-    if (!call.pairs) rb_raise(rb_eNoMemError, "state zero ranges");
+    VALUE storage;
+    ZeroCall call = {gpu(ctx), RB_ALLOCV(storage, bytes), n, 0};
     memcpy(call.pairs, citron_buffer_input(pairs, bytes), bytes);
     rb_thread_call_without_gvl(zero_without_gvl, &call, NULL, NULL);
-    free(call.pairs);
-    if (call.status) rb_raise(rb_eRuntimeError, "state reset failed (%d)", call.status);
+    RB_ALLOCV_END(storage);
+    if (call.status) rb_raise(error_class(call.status), "state reset failed (%d)", call.status);
     return Qnil;
+}
+
+typedef struct DeviceList {
+    DeviceInfo *infos;
+    uint32_t count;
+    int status;
+} DeviceList;
+
+static void set(VALUE hash, const char *key, VALUE value) { rb_hash_aset(hash, ID2SYM(rb_intern(key)), value); }
+
+static void *devices_without_gvl(void *ptr) {
+    DeviceList *list = ptr;
+    list->status = citron_devices(&list->infos, &list->count);
+    return NULL;
+}
+
+static VALUE describe_devices(VALUE ptr) {
+    static const char *const types[] = {"other", "integrated", "discrete", "virtual", "cpu"};
+    const DeviceList *list = (const DeviceList *)ptr;
+    VALUE result = rb_ary_new();
+    for (uint32_t i = 0; i < list->count; ++i) {
+        const DeviceInfo *d = &list->infos[i];
+        VALUE h = rb_hash_new();
+        set(h, "index", UINT2NUM(i));
+        set(h, "name", rb_utf8_str_new_cstr(d->name));
+        set(h, "vendor_id", UINT2NUM(d->vendor_id));
+        set(h, "device_id", UINT2NUM(d->device_id));
+        set(h, "type", ID2SYM(rb_intern(types[d->type < sizeof(types)/sizeof(*types) ? d->type : 0])));
+        set(h, "usable", d->rdna3 ? Qtrue : Qfalse);
+        set(h, "preferred", d->preferred ? Qtrue : Qfalse);
+        set(h, "heap", ULL2NUM(d->heap));
+        set(h, "budget", d->has_budget ? ULL2NUM(d->budget) : Qnil);
+        set(h, "usage", d->has_budget ? ULL2NUM(d->usage) : Qnil);
+        set(h, "pci", d->has_pci ? rb_sprintf("%04x:%02x:%02x.%x", d->pci_domain, d->pci_bus, d->pci_device, d->pci_function) : Qnil);
+        rb_ary_push(result, h);
+    }
+    return result;
+}
+
+static VALUE free_devices(VALUE ptr) {
+    free(((DeviceList *)ptr)->infos);
+    return Qnil;
+}
+
+/* Compute.devices: a hash for each GPU that Vulkan lists, in the order of
+ * its indexes, without opening one; [] without a Vulkan driver. */
+static VALUE r_devices(VALUE self) {
+    DeviceList list = {0};
+    rb_thread_call_without_gvl(devices_without_gvl, &list, NULL, NULL);
+    if (list.status) rb_raise(gpu_error, "Vulkan returned %d while listing the GPUs", list.status);
+    return rb_ensure(describe_devices, (VALUE)&list, free_devices, (VALUE)&list);
 }
 
 void citron_init_compute(VALUE citron) {
     VALUE mod = rb_define_module_under(citron, "Compute");
+    /* The classes of lib/citron/errors.rb, whichever is loaded first. */
+    gpu_error = rb_define_class_under(citron, "GpuError", rb_define_class_under(citron, "EngineError", rb_eStandardError));
+    rb_gc_register_mark_object(gpu_error);
     context_class = rb_define_class_under(mod, "Context", rb_cObject);
     rb_undef_alloc_func(context_class);
     mapping_id = rb_intern("@mapped_buffer");
+    rb_define_singleton_method(mod, "devices", r_devices, 0);
     rb_define_singleton_method(mod, "create", create, -1);
     rb_define_singleton_method(mod, "free", close_context, 1);
     rb_define_singleton_method(mod, "mapped", mapped, 1);
