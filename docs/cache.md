@@ -39,9 +39,9 @@ A new conversation starts from another one that is parked and opens the same way
 
 Which pins take the N places:
 
-* A conversation that is read again, after a rewrite or because it was dropped, does not count as a second one. That needs a key: without one, two prompts that go on differently after the opening count as two conversations.
-* A long opening takes one place. Its pin replaces those at multiples of 8,192 tokens inside it, but not those where conversations parted, since others start there.
-* The pin that was not used for longest goes first. Those that a client asked for go after all others, so N of them leave no place for the server's own choice.
+* A conversation that is read again, after a rewrite or because it was dropped, does not count as a second one. That needs a key: without one, two prompts that go on differently after the opening count as two conversations. So do two requests of one key that run at the same time, since those are two agents.
+* When places run out, the pins at multiples of 8,192 tokens inside a longer one go first, so that a long opening keeps one place. Those where conversations parted count like any other, since others start there.
+* Then the pin that was not used for longest goes. Those that a client asked for go after all others, but one place is always left for the server's own choice, unless N is 1.
 
 So N should cover the long openings in use at one time, such as the number of runs times the number of tool lists.
 

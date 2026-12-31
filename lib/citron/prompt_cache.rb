@@ -1568,8 +1568,6 @@ module Citron
       return unless @target.tokens == prefix
       # Image placeholders are equal for different images.
       return if prefix.any?(&:negative?)
-      # The longer pin that this prompt is about to make would replace it.
-      return if !opening && planned && planned > position && pin_bytes(planned) <= @store.budget/4
       # The key tells conversations apart, or without one the rest of the prompt.
       return unless opening || @store.sighted(prefix, ids[position..].hash, @pin_limit, layout, @key)
       pinned = pin_live(position, prefix, *((asked ? :asked : :parted) if opening))

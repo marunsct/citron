@@ -100,6 +100,9 @@ module Citron
       @lock.synchronize { @in_flight.delete(key) if (@in_flight[key] -= 1) <= 0 }
     end
 
+    # Whether more than one request with key is running.
+    def several?(key) = @lock.synchronize { @in_flight.fetch(key, 0) > 1 }
+
     # Headers remembered per key: one for each agent that shares it, mostly.
     HEADERS = 4
 

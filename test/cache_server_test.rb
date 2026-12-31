@@ -203,7 +203,9 @@ class CacheServerTest < Minitest::Test
         assert_equal at, targets.sum(&:prefilled)
         assert_equal ['pin', at], read(rig, agent.('Second.'), key: 'second', tools: TOOLS).values_at('cache_path', 'cache_n')
         # Too few to be worth a pin, and more than there are.
+        before = targets.sum(&:prefilled)
         assert_equal 0, pin.(1000)
+        assert_operator targets.sum(&:prefilled)-before, :<=, 1000
         assert_equal pin.(true), pin.(1_000_000)
       end
     end

@@ -60,15 +60,35 @@ class PinsTest < Minitest::Test
     end
   end
 
-  # A long opening is one pin, not one for each multiple of 8192 inside it.
+  # Two that run at once are two agents, whatever their key says.
+  def test_two_agents_of_one_key_that_run_at_once_share_a_long_opening
+    fake_caches(slots: 2, pins: 2, share: false) do |(cache), _, store|
+      opening = text(9000)
+      agents = Array.new(2) do
+        Fiber.new { cache.generate(opening+text(300), 0, sampling: Citron::Sampling.new, seed: 1, reuse: true, key: 'stage', pause: ->(*) { Fiber.yield }); nil }
+      end
+      while agents.any?
+        agents.each(&:resume)
+        agents.select!(&:alive?)
+      end
+      assert_equal [8192], sizes(store)
+    end
+  end
+
+  # When places run out, a long opening keeps one, not one for each multiple of
+  # 8192 inside it.
   def test_one_long_opening_takes_one_place
     [nil, 2048].each do |grid|
       fake_caches(pins: 3, share: false, stable: grid) do |(cache), (gpu), store|
         opening = text(30_000)
-        unrelated = text(9000)
-        2.times { |i| warm(cache, unrelated+text(50), "u#{i}") }
+        unrelated = Array.new(2) { text(9000) }
+        2.times { |i| warm(cache, unrelated[0]+text(50), "u#{i}") }
         2.times { |i| warm(cache, opening+text(500), "run#{i}") }
-        assert_equal [8192, 24_576], sizes(store)
+        # The pin of another opening was used less recently, but made way for no part of this one.
+        assert_equal [8192, 16_384, 24_576], sizes(store)
+        assert_equal unrelated[0].first(8192), store.pins[0].tokens
+        2.times { |i| warm(cache, unrelated[1]+text(50), "v#{i}") }
+        assert_equal [8192, 24_576, 8192], sizes(store)
         before = gpu.prefilled
         warm(cache, opening+text(500), 'run3')
         assert_equal 30_499-24_576, gpu.prefilled-before
@@ -80,33 +100,42 @@ class PinsTest < Minitest::Test
   # also where it happens to be at a multiple of 8192.
   def test_the_places_where_conversations_part_stay
     [8192, 10_240].each do |parted|
-      fake_caches(pins: 8, stable: 2048) do |(cache), _, store|
+      fake_caches(pins: 2, stable: 2048) do |(cache), _, store|
         tools = text(parted)
         warm(cache, tools+text(9000), 'other run')
         docs = tools+text(20_480)
         warm(cache, docs+text(3000), 'stage 1')
-        assert_equal [parted], sizes(store)
+        assert_includes sizes(store), parted
         warm(cache, docs+text(3000), 'stage 2')
         assert_equal [parted, parted+20_480], sizes(store).sort
-        # On the way to it nothing was pinned that it would replace at once.
-        assert_equal 0, store.stats.to_h[:evictions]['pin']
       end
     end
   end
 
-  # The opening is planned, but too large to be pinned: the largest multiple of
-  # 8192 that fits serves instead.
+  # The opening is planned, but too large to be pinned: the multiples of 8192
+  # inside it serve instead.
   def test_an_opening_that_is_too_large_leaves_the_ones_inside_it
     fake_caches(pins: 4, kv: 1024, store: fake_store(ram_mib: 80)) do |(cache), _, store|
       opening = text(24_000)
       2.times { |i| warm(cache, opening+text(500), "run#{i}") }
-      assert_equal [16_384], sizes(store)
+      assert_equal [8192, 16_384], sizes(store)
+    end
+  end
+
+  # A conversation that shares only the start of a long opening begins there.
+  def test_a_long_opening_leaves_the_pins_inside_it_while_there_is_room
+    fake_caches(pins: 8, share: false, stable: 2048) do |(cache), _, store|
+      opening = text(20_000)
+      3.times { |i| warm(cache, opening+text(500), "run#{i}") }
+      forget([cache], store)
+      warm(cache, opening.first(9000)+text(5000), 'other')
+      assert_equal 8192, cache.cached_tokens
     end
   end
 
   def pin(tokens, origin = nil, layout = [:plain]) = Citron::PromptCache::Parked.new(nil, tokens, [], [], nil, {}, 100, false, layout, nil, origin)
 
-  def test_what_a_long_pin_replaces
+  def test_which_pin_makes_way_first
     store = fake_store
     opening = text(40_000)
     kept = [pin(opening.first(8192), :asked), pin(opening.first(16_384), nil, [:looped]), pin(opening.first(9000)), pin(opening.first(6144)),
@@ -116,35 +145,54 @@ class PinsTest < Minitest::Test
     # A short one replaces nothing.
     store.pin(pin(opening.first(2048)), 8, nil)
     assert_equal 8, store.pins.size
-    store.pin(pin(opening), 8, nil)
+    assert_includes sizes(store), 24_576
+    # No room for a seventh long one: that made on the way to it goes, though
+    # others were used less recently.
+    store.pin(pin(opening), 6, nil)
     assert_equal [8192, 16_384, 9000, 6144, 16_384, 8192, 2048, 40_000], sizes(store)
+    # Then those of the server, and a client's last.
+    3.times { store.pin(pin(text(9500), :asked), 6, nil) }
+    assert_equal [8192, 6144, 8192, 2048, 40_000, 9500, 9500, 9500], sizes(store)
   ensure
     store&.close
   end
 
-  # A client knows what it will ask for; the server only guesses.
+  # A client knows what it will ask for; the server only guesses. But one place
+  # is always left for a guess.
   def test_pins_asked_for_go_after_the_others
-    fake_caches(pins: 2, share: false) do |(cache), (gpu), store|
+    fake_caches(pins: 3, share: false) do |(cache), _, store|
       asked = Array.new(3) { text(9000) }
-      guess = lambda do
-        opening = text(9000)
-        2.times { |i| warm(cache, opening+text(50), "g#{i}#{opening.first}") }
-        opening.first(8192)
-      end
-      pinned = -> { store.pins.map(&:tokens) }
-      warm(cache, asked[0]+[1], nil, pin: 9000)
-      guesses = Array.new(2) { guess.call }
-      assert_equal [asked[0], guesses[1]], pinned.call
-      warm(cache, asked[1]+[1], nil, pin: 9000)
-      assert_equal asked.first(2), pinned.call
-      # With no place left for a guess, nothing is copied for one.
-      gpu.stub(:transfer_kv, ->(_, _, stored = nil) { flunk 'copied a pin that cannot stay' unless stored }) { cache.stub(:park, nil) { guess.call } }
-      assert_equal asked.first(2), pinned.call
+      pinned = -> { store.pins.map { |entry| entry.tokens.first } }
+      ask = ->(i) { warm(cache, asked[i]+[1], nil, pin: 9000) }
+      ask.(0)
+      guesses = Array.new(3) { guess(cache) }
+      assert_equal [asked[0].first, *guesses.last(2)], pinned.call
+      ask.(1)
+      assert_equal [asked[0].first, guesses[2], asked[1].first], pinned.call
+      last = guess(cache)
+      assert_equal [asked[0].first, asked[1].first, last], pinned.call
       # Among themselves the one unused for longest goes.
       warm(cache, asked[0]+text(50), 'user')
-      warm(cache, asked[2]+[1], nil, pin: 9000)
-      assert_equal [asked[0], asked[2]], pinned.call
+      ask.(2)
+      assert_equal [last, asked[0].first, asked[2].first], pinned.call
     end
+  end
+
+  # With a single place the client keeps it, and nothing is copied for a guess.
+  def test_the_only_place_is_the_client_s
+    fake_caches(pins: 1, share: false) do |(cache), (gpu), store|
+      opening = text(9000)
+      warm(cache, opening+[1], nil, pin: 9000)
+      gpu.stub(:transfer_kv, ->(_, _, stored = nil) { flunk 'copied a pin that cannot stay' unless stored }) { cache.stub(:park, nil) { guess(cache) } }
+      assert_equal [opening.first], store.pins.map { |entry| entry.tokens.first }
+    end
+  end
+
+  # An opening that two conversations pass: the first token of its pin.
+  def guess(cache)
+    opening = text(9000)
+    2.times { |i| warm(cache, opening+text(50), "g#{i}#{opening.first}") }
+    opening.first
   end
 
   # One that was there already is the client's from then on, after a restart too.

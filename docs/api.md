@@ -207,7 +207,7 @@ Where the shared text is only the start of a message, such as documents with eac
 {"messages": [...], "tools": [...], "n_predict": 0, "citron": {"cache_pin": 30000}}
 ```
 
-The server reads and pins no more than that, counted from the start of the prompt, tools and system message included. More than the prompt has stands for `true`. To count, cut the text of `POST /apply-template` where the agents' prompts part and send it to `POST /tokenize`. The last token there may belong to the next word in the full prompt, so ask for one less, or leave it to the grid of `--stable-prefill`.
+The server reads and pins no more than that, counted from the start of the prompt, tools and system message included. That holds for a number too small to be pinned as well. More than the prompt has stands for `true`. To count, cut the text of `POST /apply-template` where the agents' prompts part and send it to `POST /tokenize`. The last token there may belong to the next word in the full prompt, so ask for one less, or leave it to the grid of `--stable-prefill`.
 
 * `timings.cache_pinned_tokens` says how many tokens the pin holds. 0 means there is none: the server has no room for pins (`--pin-prefixes`, 0 by default), the opening is shorter than 1024 tokens or holds an image, or its pin would take more than a quarter of the cache.
 * Under `--stable-prefill` the pin ends at the last grid point, and each agent prefills the rest.
