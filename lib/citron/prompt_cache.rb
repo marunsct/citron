@@ -330,9 +330,11 @@ module Citron
     private def loops(s) = @loop_slot && s == @loop_slot ? Qwen4Verifier::LOOPS : 1
 
     # Make the live slot run this many passes. Nothing of a conversation
-    # with another number of passes is of use, so one is parked first.
-    private def set_loops(slot, loops)
+    # with another number of passes is of use, so one is parked first. With
+    # a full cache that evicts another; not the one key is about to resume.
+    private def set_loops(slot, loops, key = nil)
       return if loops == loops(slot)
+      @store.evict_last(key) if key
       park
       # A copy that was not used to park belongs to the other kind too.
       take_shadow(slot)
@@ -501,7 +503,7 @@ module Citron
       publish
       timings.slot = slot if timings.respond_to?(:slot=)
       Profile.time('turn/activate') { activate(slot) }
-      Profile.time('turn/change passes') { set_loops(slot, loops) }
+      Profile.time('turn/change passes') { set_loops(slot, loops, key) }
       held = await_opening(slot, key, ids, loops, pause, graphs) if @hold.positive? && pause && reuse && !copy
       @target.sampling = sampling
       # A failure of the caller's block says nothing about the device state.

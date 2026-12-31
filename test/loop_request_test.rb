@@ -370,6 +370,17 @@ class LoopRequestTest < Minitest::Test
     end
   end
 
+  # Changing a slot's passes parks what it holds. That must not push the
+  # conversation that the request came for out of a full cache.
+  def test_a_full_cache_keeps_the_conversation_a_request_comes_for
+    new_cache(1, sessions: 4) do |cache, _|
+      a = (1..40).to_a
+      warm(cache,a,'A',loops:3)
+      %w[P Q R].each_with_index { |key,i| warm(cache,(100*i+101..100*i+150).to_a,key) }
+      assert_equal 39, warm(cache,a+[1],'A',loops:3)
+    end
+  end
+
   def test_looped_prefill_gives_the_gpu_away_between_checkpoints
     new_cache(2) do |cache, _|
       pauses = {1=>0, 3=>0}
