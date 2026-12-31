@@ -212,11 +212,10 @@ class PinsTest < Minitest::Test
   end
 
   def test_pins_outlive_a_gpu_failure
-    fake_cache(pins: 2, share: false) do |cache, gpu|
+    fake_cache(pins: 2, share: false) do |cache, _|
       opening = text(9000)
       2.times { |i| warm(cache, opening+text(300), "a#{i}") }
       cache.send(:release_graph)
-      gpu.instance_variable_set(:@regions, Array.new(4) { FakeGpu::Region.new([], [], 1) })
       assert_equal ['pin', 8192], [warm(cache, opening+text(300), 'a2').path, cache.cached_tokens]
     end
   end

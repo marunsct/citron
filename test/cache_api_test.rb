@@ -24,13 +24,13 @@ class CacheApiTest < Minitest::Test
   # One token for each word, and each its own.
   def tokenize(text) = text.scan(/\S+\s*|\s+/).map { |word| (@words ||= {})[word] ||= @words.size + 1 }
 
-  def serve(**options)
-    fake_cache(slots: 2, sessions: 8, **options) do |cache, gpu|
+  def serve(slots: 2, **options)
+    fake_cache(slots: slots, sessions: 8, **options) do |cache, gpu|
       @server = Citron::Server.allocate
       model = Struct.new(:path, :metadata).new('m.gguf', {})
       {model: model, name: 'm', capacity: 80_000, reasoning: 'off', seed: 1, sampling_options: {}, quantum: 32, cache: cache,
-       defaults: Citron::Sampling.new(reasoning: 'off'), scheduler: Citron::Scheduler.new(slots: 2),
-       slot_scheduler: Citron::SlotScheduler.new(2), specials: [[START, '<|im_start|>', false], [START+1, '<|im_end|>', false]]}.each do |name, value|
+       defaults: Citron::Sampling.new(reasoning: 'off'), scheduler: Citron::Scheduler.new(slots: slots),
+       slot_scheduler: Citron::SlotScheduler.new(slots), specials: [[START, '<|im_start|>', false], [START+1, '<|im_end|>', false]]}.each do |name, value|
         @server.instance_variable_set(:"@#{name}", value)
       end
       @server.stub(:warn, nil) do
@@ -123,6 +123,26 @@ class CacheApiTest < Minitest::Test
         assert_operator gpu.prefilled-before, :<=, 1000
         assert_equal pin.(true), pin.(1_000_000)
       end
+    end
+  end
+
+  # Agents that start at once, with nothing pinned for them (--hold-openings),
+  # while another request writes a long reply.
+  def test_a_fan_out_reads_its_opening_once
+    shared = [msg('system', words('rule', 7000)), msg('user', words('context', 400))]
+    serve(slots: 5, pins: 2, stable: 2048, hold: 30) do |_, gpu|
+      # A GPU takes its time.
+      %i[prefill step].each { |name| gpu.define_singleton_method(name) { |ids, &block| sleep(name == :step ? 0.001 : 0.05).then { super(ids, &block) } } }
+      long = Thread.new { chat([msg('user', 'Hi')], prompt_cache_key: 'long', max_tokens: 400).json['usage']['completion_tokens'] }
+      sleep 0.05
+      timings = Array.new(4) { |i| Thread.new { read(shared+[msg('user', "Part #{i}.")], "agent#{i}") } }.map(&:value)
+      assert_equal 400, long.value
+      waited, reading = timings.partition { |t| t['cache_held_ms'] }
+      assert_equal [3, ['pin'], 0], [waited.size, waited.map { |t| t['cache_path'] }.uniq, reading.first['cache_n']]
+      assert_equal 6144, waited.first['cache_n']
+      assert_operator gpu.prefilled, :<, 6144+4*2100
+      assert_includes call('/metrics').body, "citron_prompt_cache_opening_holds_total 3\n"
+      assert_equal 3, @server.request_log.records.count { |record| (record['cache_held_ms'] || record[:cache_held_ms]).to_i.positive? }
     end
   end
 end

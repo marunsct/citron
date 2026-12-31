@@ -97,11 +97,14 @@ class CacheStressTest < Minitest::Test
     end
   end
 
-  {plain: {}, grid: {stable: 2048}, unshared: {share: false}, thin: {park_thin: true}, thin_grid: {park_thin: true, stable: 2048}}.each do |name, options|
+  {plain: {}, grid: {stable: 2048}, unshared: {share: false}, thin: {park_thin: true}, thin_grid: {park_thin: true, stable: 2048},
+   hold: {hold: 30}, hold_grid: {hold: 30, stable: 2048}}.each do |name, options|
     [0, 1, 3].each do |pins|
+      next if options[:hold] && pins.zero?
       define_method("test_#{name}_with_#{pins}_pins") do
         stats = stress(Random.new(SEED), pins: pins, **options)
         assert_operator stats[:evictions]['bytes'], :>, 0
+        assert_operator stats[:opening_holds], :>, 0 if options[:hold]
         pins.zero? ? assert_equal(0, stats[:pin_restores]) : assert_operator(stats[:pin_restores], :>, 0)
       end
     end

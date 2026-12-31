@@ -38,12 +38,14 @@ module Citron
     EVICTIONS = %w[count bytes replaced shadow pin].freeze
 
     # pinned: where the request asked for a pin, the tokens it holds (0:
-    # there is none).
-    Outcome = Struct.new(:path, :reason, :diverged_at, :restored_at, :recomputed, :discarded, :pinned) do
+    # there is none); held: the milliseconds it waited for another one to
+    # read the opening they share.
+    Outcome = Struct.new(:path, :reason, :diverged_at, :restored_at, :recomputed, :discarded, :pinned, :held) do
       def to_h
         h = {cache_path: path, cache_reason: reason}
         h.merge!(cache_diverged_at: diverged_at, cache_restored_at: restored_at) if diverged_at
         h[:cache_pinned_tokens] = pinned if pinned
+        h[:cache_held_ms] = held if held
         h
       end
 
@@ -162,7 +164,7 @@ module Citron
          parks: c[:parks], releases: c[:releases], thinned_checkpoints: c[:thinned_checkpoints], restores: c[:restores], branches: c[:branches], disk_restores: c[:disk_restores], pin_restores: c[:pin_restores], moves: c[:moves],
          evictions: @evictions.dup,
          divergences: c[:divergences], divergence_discarded_tokens: c[:discarded_tokens],
-         key_busy: c[:key_busy], shared_restores: c[:shared_restores], opening_pins: c[:opening_pins],
+         key_busy: c[:key_busy], shared_restores: c[:shared_restores], opening_pins: c[:opening_pins], opening_holds: c[:opening_holds],
          generation: {prefill_seconds: (c[:prefill_ms]/1000.0).round(3), decode_seconds: (c[:decode_ms]/1000.0).round(3),
                       tokens: c[:generated_tokens], reasoning_tokens: c[:reasoning_tokens], budget_ends: c[:budget_ends]},
          **(store ? {store: store} : {})}
@@ -202,6 +204,8 @@ module Citron
               'Openings copied from another key\'s parked conversation.', [[{}, h[:shared_restores]]])
       metric.('prompt_cache_opening_pins_total', 'counter',
               'Pins made where two conversations with different keys stop sharing their opening.', [[{}, h[:opening_pins]]])
+      metric.('prompt_cache_opening_holds_total', 'counter',
+              'Requests that waited for another one to read the opening they share.', [[{}, h[:opening_holds]]])
       g = h[:generation]
       metric.('prefill_seconds_total', 'counter', 'Seconds requests spent reading their prompts.', [[{}, g[:prefill_seconds]]])
       metric.('decode_seconds_total', 'counter', 'Seconds requests spent generating, from their first token to their last.',

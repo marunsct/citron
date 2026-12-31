@@ -96,6 +96,10 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'pin-prefixes must be nonnegative' if v.negative?
     server_options[:pin_prefixes] = v
   end
+  opts.on('--hold-openings SECONDS', Float, 'For at most so long, let a new conversation wait for a request in another slot to read the opening they share (2048 tokens or more), then start from there; needs --pin-prefixes (default 0, which is never)') do |v|
+    raise OptionParser::InvalidArgument, 'hold-openings must be nonnegative' if v.negative?
+    server_options[:hold_openings] = v
+  end
   opts.on('--[no-]cache-park-thin', 'When the prompt cache is full, drop saved states in the middle of its oldest conversations before conversations: more of them stay, and one that is rewritten far back computes more again (default off)') do |v|
     server_options[:cache_park_thin] = v
   end

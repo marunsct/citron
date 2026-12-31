@@ -207,7 +207,7 @@ module Citron
                    cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true,
                    share_prefixes: true, stable_prefill: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS,
                    loop_context: nil, loop_draft: true, pin_prefixes: 0, cache_park_thin: false,
-                   **sampling_options)
+                   hold_openings: 0, **sampling_options)
       # A directory, or a RequestLog that Server.listen made.
       @request_log = request_log.is_a?(RequestLog) ? request_log : RequestLog.new(request_log, hours: request_log_hours)
       @started_at = Time.now
@@ -239,7 +239,7 @@ module Citron
                                storage:cache_storage,images:@images,slots:parallel,batched:batch_decode,
                                draft_batch_min:draft_batch_min,draft_batch_adapt:draft_batch_adapt,share:share_prefixes,
                                stable:(PromptCache::FINE_SPACING if stable_prefill),loop_context:@loop_context,loop_draft:loop_draft,
-                               pins:pin_prefixes,park_thin:cache_park_thin)
+                               pins:pin_prefixes,park_thin:cache_park_thin,hold:hold_openings)
       if cache_disk
         raise ArgumentError, 'cache-disk needs --cache-storage ram' if cache_storage == :file
         @cache.disk = DiskTier.new(cache_disk, max_mib: cache_disk_mib, ttl_hours: cache_disk_ttl,
@@ -877,7 +877,7 @@ module Citron
                 generated_tokens: stats[:predicted_n].to_i, reasoning_tokens: reasoning, budget_ended: ended || nil,
                 decode_ms: stats[:predicted_ms].to_f.round, decode_per_second: stats[:predicted_per_second].to_f.round(1),
                 cache_path: stats[:cache_path], cache_reason: stats[:cache_reason], cache_diverged_at: stats[:cache_diverged_at],
-                cache_restored_at: stats[:cache_restored_at], draft_n: stats[:draft_n], draft_accepted: stats[:draft_n_accepted],
+                cache_restored_at: stats[:cache_restored_at], cache_held_ms: stats[:cache_held_ms]&.round, draft_n: stats[:draft_n], draft_accepted: stats[:draft_n_accepted],
                 draft_batched_n: stats[:draft_batched_n], loop_passes: (entry[:loop_passes] if entry[:loop_passes].to_i > 1)}
       request_log.add(record.compact)
       true
