@@ -311,6 +311,19 @@ class LoopRequestTest < Minitest::Test
     end
   end
 
+  # Changing a slot's passes parks what it holds. That must not push the
+  # conversation that the request came for out of a full cache.
+  def test_a_full_cache_keeps_the_conversation_a_request_comes_for
+    new_cache(2, sessions: 4) do |cache, _|
+      a, b, c = (1..40).to_a, (101..150).to_a, (201..260).to_a
+      warm(cache,a,'A',loops:3)
+      warm(cache,b,'B',loops:3)
+      %w[P Q R].zip([a,b,c]) { |key,ids| warm(cache,ids,key) }
+      assert_equal ["A\0loop3", "B\0loop3", 'P'], cache.instance_variable_get(:@parked).map(&:key)
+      assert_equal 39, warm(cache,a+[1],'A',loops:3)
+    end
+  end
+
   def test_the_disk_tier_keeps_both_kinds
     Dir.mktmpdir do |dir|
       ids = (1..40).to_a

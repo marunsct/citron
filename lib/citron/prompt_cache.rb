@@ -251,9 +251,12 @@ module Citron
     private def loops(s) = @loop_slot && s == @loop_slot ? Qwen4Verifier::LOOPS : 1
 
     # Make the live slot run this many passes. Nothing of a conversation
-    # with another number of passes is of use, so one is parked first.
-    private def set_loops(slot, loops)
+    # with another number of passes is of use, so one is parked first. With
+    # a full cache that evicts another; not the one key is about to resume.
+    private def set_loops(slot, loops, key)
       return if loops == loops(slot)
+      wanted, others = @parked.partition { |entry| key && entry.key == key }
+      @parked = others + wanted
       park
       @target.loops = loops
       @loop_slot = loops > 1 ? slot : nil
@@ -393,7 +396,7 @@ module Citron
       graphs = @lifetime
       slot = acquire(key,ids,reuse,loops)
       Profile.time('turn/activate') { activate(slot) }
-      Profile.time('turn/change passes') { set_loops(slot, loops) }
+      Profile.time('turn/change passes') { set_loops(slot, loops, key) }
       @target.sampling = sampling
       yield_gpu = lambda do
         next unless pause
