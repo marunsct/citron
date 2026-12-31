@@ -497,7 +497,8 @@ module Citron
 
     # How many passes a request asks for, by default one where it may choose.
     def requested_passes(data)
-      passes = data.fetch('loop_passes', loop_passes.first)
+      passes = data['loop_passes']
+      passes = loop_passes.first if passes.nil?
       raise ArgumentError, 'loop_passes must be an integer' unless passes.is_a?(Integer)
       return passes if loop_passes.include?(passes)
       hint = passes == Qwen4Verifier::LOOPS && !@looped ? ' (start it with --looped FILE --loop-on-request)' : ''

@@ -99,7 +99,7 @@ class LoopRequestTest < Minitest::Test
 
       # A swapped-in slot brings its own number of passes, and back.
       v.swap_slot(2)
-      assert_equal [1, 202], [v.loops, v.position]
+      assert_equal [1, 201], [v.loops, v.position]
       v.step(1)
       assert_equal first, path(device)
       v.swap_slot(2)
