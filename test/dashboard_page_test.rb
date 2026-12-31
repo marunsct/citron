@@ -8,7 +8,7 @@ require_relative 'support/dashboard_preview'
 # checked by arithmetic. How it looks takes a browser: rake dashboard_demo.
 class DashboardPageTest < Minitest::Test
   CHECKS = File.expand_path('support/page_checks.js', __dir__)
-  HTML = File.read(Citron::Dashboard::HTML)
+  HTML = Citron::Dashboard.html
   NODE = system('node', '--version', out: File::NULL, err: File::NULL)
 
   def check(demo, *names)

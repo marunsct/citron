@@ -363,6 +363,10 @@ const checks = {
     await page.pass(2);
     assert.ok(page.$('notice').hidden);
     page.fails = /window|timeline|requests/;
+    // The page's clock runs ahead of the server's by the seconds passed here,
+    // which take far less: let the server's go along.
+    const later = (path, d) => path === '/stats/now' ? {...d, now: page.clock / 1000} : d;
+    page.change = later;
     let from = page.requests.length;
     await page.pass(300);
     assert.equal(page.text('word'), 'Healthy');
@@ -371,7 +375,7 @@ const checks = {
     assert.match(page.text('notice'), /The numbers below are not updated since \d\d:\d\d:\d\d.*: the server answered 500\..*The timeline below is not updated since .*tries again/);
     assert.match(page.document.querySelectorAll('[data-asof]').map(n => n.textContent).join(), /as of.*as of.*as of.*as of.*as of/);
     // A list that fails is not asked for every second either.
-    page.change = (path, d) => path === '/stats/now' ? {...d, logged: d.logged + 1} : d;
+    page.change = (path, d) => path === '/stats/now' ? {...later(path, d), logged: d.logged + 1} : d;
     from = page.requests.length;
     await page.pass(120);
     assert.ok(count(from, 'requests') >= 3 && count(from, 'requests') <= 6, String(count(from, 'requests')));
