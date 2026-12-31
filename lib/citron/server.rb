@@ -6,6 +6,7 @@ require_relative 'server/refusals'
 require_relative 'server/http'
 require_relative 'server/props'
 require_relative 'server/stats'
+require_relative 'server/control'
 require_relative 'server/completion'
 require_relative 'server/run'
 require_relative 'server/cache_api'
@@ -21,6 +22,7 @@ module Citron
     include Http
     include Props
     include Stats
+    include Controls
     include Completion
     include Run
     include CacheApi

@@ -324,12 +324,13 @@ class SlotsTest < Minitest::Test
 
   # Stands in for DFlash2.decode: one token per round, with its contract
   # for stop, emitted_anchor and the deferred injection.
-  def fake_speculation(calls)
+  # guess: the anchor that must follow a sequence; nil if that is not known.
+  def fake_speculation(calls, guess: BatchTarget.method(:next_token))
     lambda do |v,handle,_,anchor,limit,_,_,sampling,rng,_,_,_,stop: nil,emitted_anchor: false,&block|
       calls << emitted_anchor
       # Resuming, the live sequence must be this request's: its anchor
       # follows from it.
-      raise 'speculating on another slot' if emitted_anchor && BatchTarget.next_token(v.tokens) != anchor
+      raise 'speculating on another slot' if emitted_anchor && guess && guess.call(v.tokens) != anchor
       emitted = 0
       emit = ->(id) { block.call(id); (emitted += 1) < limit }
       live = emitted_anchor ? limit.positive? : emit.call(anchor)
@@ -538,6 +539,92 @@ class SlotsTest < Minitest::Test
   ensure
     scheduler&.close
     cache&.close
+  end
+
+  # Every row lists many candidates, the likeliest first.
+  module ManyCandidates
+    IDS = (1..60).to_a.freeze
+    def self.row(tokens)
+      best = BatchTarget.next_token(tokens)
+      IDS.rotate(best).each_with_index.flat_map { |id,i| [id, 30.0-i/2.0] }.pack('L<e'*IDS.size)
+    end
+    def row(tokens) = ManyCandidates.row(tokens)
+  end
+
+  # A guided request next to a free one: each gets what it would alone,
+  # whether they share plain steps or verification passes.
+  def test_a_guided_request_shares_steps_and_rounds_with_a_free_one
+    require_relative '../lib/citron/guided/request'
+    pieces = Object.new
+    def pieces.[](id) = '[],0123456789 xyz'[id % 17].b
+    ending = 1000
+    guide = lambda do
+      list = Citron::Guided::Schema.compile({'type' => 'array', 'items' => {'type' => 'integer'}}, 'x')
+      plan = Citron::Guided::Plan.new(pieces: pieces, ends: [ending], answer: Citron::Guided::Acceptor.of(list), report: Citron::Guided::Report.new)
+      Citron::Guided::Guide.start(plan)
+    end
+    [0, 1].each do |temperature|
+      [false, true].each do |speculate|
+        cache = Citron::PromptCache.new(nil,nil,32768,draft:(speculate ? 'draft.gguf' : nil),slots:2,batch_speculate:speculate)
+        target = (speculate ? SegmentTarget : BatchTarget).new(2).extend(ManyCandidates)
+        drafter = SegmentDrafter.new(2)
+        open = ->(*, **, &ready) { ready.call(target) }
+        scheduler = Citron::SlotScheduler.new(2, quantum: 4)
+        free = Citron::Sampling.new(temperature: temperature, top_k: 4, top_p: 1, presence_penalty: 0)
+        samplings = [free, free.steer(guide: guide.call)]
+        prompts = [[1,2,3,4], [5,6,7]]
+        propose = lambda do |raw,anchor,width,sampling,rng,*,**|
+          sequence = target.slot_tokens(raw[0]) + [anchor]
+          Array.new(width-1) do
+            q = sampling.target(ManyCandidates.row(sequence))
+            sequence << (id = Citron::Sampling.draw(q,rng))
+            sampling = sampling.after_token(id)
+            [id,q]
+          end
+        end
+        outputs = Citron::Vocab.stub(:tokens, [ending+1]) do
+          Citron::Qwen4Verifier.stub(:open, open) do
+            Citron::DraftGraph.stub(:new, ->(*, **) { drafter }) do
+              Citron::DFlash2.stub(:decode, fake_speculation([], guess: nil)) do
+                Citron::DFlash2.stub(:propose_lattice, propose) do
+                  Citron::Vocab.stub(:eog?, ->(_,id) { id == ending }) do
+                    prompts.each_with_index.map do |ids,i|
+                      Thread.new do
+                        out = []
+                        work = ->(pause, emit) { cache.generate(ids,24,sampling:samplings[i],seed:1,reuse:true,key:"c#{i}",pause:pause,quantum:4) { |id| emit.call(id) } }
+                        scheduler.run(:shared, work, prepare: -> { cache.prepare(samplings[i],ids) }) { |id| out << id }
+                        out
+                      end
+                    end.map(&:value)
+                  end
+                end
+              end
+            end
+          end
+        end
+        refute_empty(speculate ? target.segments : target.batches)
+        text = outputs[1].map { |id| pieces[id] }.join
+        assert samplings[1].instance_variable_get(:@guide).instance_variable_get(:@acceptor).advance(text), "#{text} is not the start of a list"
+        assert_equal 24, outputs[0].size
+        next if temperature == 1
+        # Greedy: exactly the tokens each request takes alone.
+        [free, free.steer(guide: guide.call)].each_with_index do |sampling,i|
+          sequence = prompts[i].dup
+          alone = []
+          while alone.size < 24
+            id = sampling.sample(ManyCandidates.row(sequence),Random.new(1))
+            break if id == ending
+            alone << id
+            sequence << id
+            sampling = sampling.after_token(id)
+          end
+          assert_equal alone, outputs[i], "speculate #{speculate}, request #{i}"
+        end
+      ensure
+        scheduler&.close
+        cache&.close
+      end
+    end
   end
 
   # Two or three draft requests batch until both ways have been measured,

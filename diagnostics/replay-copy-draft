@@ -1,0 +1,116 @@
+#!/usr/bin/env ruby
+# How much would --draft-copy give on these conversations? Replays replies
+# that were generated already: at each point the copy proposer drafts from
+# what came before, and as many of its tokens are accepted as the reply went
+# on with. That is what greedy decoding would have accepted; sampled replies
+# would have taken somewhat fewer. Uses the CPU only.
+#
+# A FILE holds JSON, or one JSON value per line. Each is one of
+#   {"prompt": IDS, "output": IDS}          token ids
+#   {"messages": [...]}                     a chat transcript: the text of each
+#                                           assistant message is a reply to
+#                                           what stands before it (needs --vocab)
+#   IDS                                     all after the first quarter counts
+#                                           as output
+# With --vocab, "prompt" and "output" may be text as well.
+#
+#   diagnostics/replay-copy-draft [--vocab MODEL.gguf] [--width N] FILE...
+require 'json'
+require 'optparse'
+require_relative '../lib/citron/copy_draft'
+
+width, vocab = 8, nil
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: #{$0} [options] FILE..."
+  opts.on('--vocab MODEL', 'GGUF whose vocabulary tokenizes text') { |v| vocab = v }
+  opts.on('--width N', Integer, 'Block width with its anchor, 2 to 8 (default 8)') { |v| width = v }
+end
+begin
+  parser.parse!
+rescue OptionParser::ParseError => e
+  abort "#{e.message}\n#{parser}"
+end
+abort parser.to_s if ARGV.empty? || !width.between?(2, 8)
+if vocab
+  require_relative '../lib/citron/native'
+  vocab = Citron::Vocab.open(vocab)
+end
+
+ids = lambda do |value|
+  next value if value.is_a?(Array) && value.all?(Integer)
+  abort 'text needs --vocab MODEL.gguf' unless vocab
+  Citron::Vocab.tokens(vocab, value.to_s, false, false)
+end
+# The text of a message as the model reads or writes it.
+text = lambda do |message|
+  content = message['content']
+  content = content.filter_map { |part| part['text'] }.join if content.is_a?(Array)
+  calls = (message['tool_calls'] || []).map do |call|
+    arguments = call.dig('function', 'arguments')
+    arguments = JSON.parse(arguments) if arguments.is_a?(String)
+    parameters = (arguments || {}).map { |k, v| "<parameter=#{k}>\n#{v.is_a?(String) ? v : JSON.generate(v)}\n</parameter>\n" }.join
+    "<tool_call>\n<function=#{call.dig('function', 'name')}>\n#{parameters}</function>\n</tool_call>"
+  end
+  [message['reasoning_content'], content, *calls].compact.join("\n")
+end
+# [prompt ids, reply ids] pairs of one value.
+replies = lambda do |value|
+  case value
+  when Array then [[value.first(value.size/4), value.drop(value.size/4)]]
+  when Hash
+    next [[ids.(value['prompt'] || []), ids.(value['output'])]] if value['output']
+    before = []
+    (value['messages'] || abort('expected "output" or "messages"')).filter_map do |message|
+      tokens = ids.(text.(message))
+      reply = [before.dup, tokens] if message['role'] == 'assistant' && !tokens.empty?
+      before.concat(tokens)
+      reply
+    end
+  else abort 'expected objects or lists of token ids'
+  end
+end
+
+total = Hash.new(0)
+puts format('%-32s %8s %8s %8s %9s %9s %12s', 'file', 'replies', 'tokens', 'rounds', 'copied', 'accepted', 'per round')
+report = lambda do |name, n|
+  rate = n[:rounds].zero? ? 0 : n[:accepted].to_f/n[:rounds]
+  puts format('%-32s %8d %8d %8d %9d %9d %12.2f', name[0, 32], *n.values_at(:replies, :tokens, :rounds, :copied, :accepted), rate)
+end
+ARGV.each do |file|
+  body = File.read(file)
+  values = begin
+    [JSON.parse(body)]
+  rescue JSON::ParserError
+    body.each_line.reject { |line| line.strip.empty? }.map { |line| JSON.parse(line) }
+  end
+  counts = Hash.new(0)
+  copy = Citron::CopyDraft.new
+  values.flat_map(&replies).each do |prompt, output|
+    tokens = prompt.dup
+    copy.start(tokens)
+    # On the server a long prompt is indexed over a few rounds.
+    (tokens.size/Citron::CopyDraft::CHUNK+1).times { copy.propose(tokens, -1, 1) }
+    counts[:replies] += 1
+    counts[:tokens] += output.size
+    at = 0
+    while at < output.size-1
+      drafted = copy.propose(tokens, output[at], [width-1, output.size-at-1].min)
+      accepted = 0
+      if drafted
+        accepted += 1 while accepted < drafted.size && drafted[accepted] == output[at+1+accepted]
+        copy.copied(accepted)
+        counts[:rounds] += 1
+        counts[:copied] += drafted.size
+        counts[:accepted] += accepted
+      end
+      tokens.concat(output[at, 1+accepted])
+      at += 1+accepted
+    end
+  end
+  counts.each { |key, n| total[key] += n }
+  report.(File.basename(file), counts)
+end
+report.('all', total) if ARGV.size > 1
+unless total[:tokens].zero?
+  puts format('%.1f%% of the tokens would have been copied, in rounds without a drafter forecast', 100.0*total[:accepted]/total[:tokens])
+end

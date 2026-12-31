@@ -66,11 +66,12 @@ module Citron
       end
       value = @slot_scheduler.run(@cache.configuration(sampling, ids), work, prepare: -> { prepare(sampling, ids) },
                                   cancelled: cancelled, &tell)
-      @lock.synchronize do
-        @streak.clear
-        @suspect = false
-      end
+      worked
       value
+    rescue RequestError
+      # Found in the finished reply (guided_output_failed): the GPU did its part.
+      worked
+      raise
     rescue StandardError => e
       failure(e, ids.hash) if !talking && Replica.fault?(e)
       raise
@@ -148,6 +149,14 @@ module Citron
     end
 
     private
+
+    # A request ran to its end: whatever failed before is over.
+    def worked
+      @lock.synchronize do
+        @streak.clear
+        @suspect = false
+      end
+    end
 
     # On the GPU thread, before a request starts.
     def prepare(sampling, ids)

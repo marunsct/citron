@@ -4,6 +4,7 @@ require 'securerandom'
 require 'stringio'
 require_relative '../chat'
 require_relative '../errors'
+require_relative '../guided/request'
 require_relative '../prompt_cache'
 require_relative '../scheduler'
 require_relative '../timings'
@@ -35,8 +36,10 @@ module Citron
     #   loops         passes for this request alone, 1 where the server chooses
     #   options       reuse, seed, stops, effort, thinking (whether the reply
     #                 opens with reasoning), budget (of reasoning tokens) and
-    #                 passes, and tokenize_ms for the log; and for the encoder timings_per_token,
-    #                 return_progress and include_usage
+    #                 passes; tokenize_ms for the log; control (Control) and
+    #                 guided (Guided::Request), where the request has them;
+    #                 and for the encoder timings_per_token, return_progress
+    #                 and include_usage
     #   extensions    citron's own request fields
     #   call          its Call, if it came over HTTP
     #   cache         more arguments of PromptCache#generate
@@ -72,7 +75,7 @@ module Citron
       def parse(data, chat, headers)
         # Many clients send null for a field they leave unset.
         data = data.compact
-        refuse_unsupported(data)
+        refuse_unsupported(data, guided: chat && @guided_output)
         flag = lambda do |name, default|
           data.fetch(name, default).tap { |v| raise RequestError, "#{name} must be boolean" unless [true,false].include?(v) }
         end
@@ -86,7 +89,6 @@ module Citron
         effort, header_effort = efforts(data, PromptCache.loop_key(key, loops)) if chat
         sampling = Sampling.new(reasoning: effort, header_effort: header_effort, draft: @draft, **@sampling_options.merge(sampling_fields(data)))
         conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), keep_tools: stable_header?) if chat
-        sampling = steer(sampling, data, conversation)
         text = chat ? conversation.prompt(sampling) : data['prompt']
         raise RequestError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
@@ -97,6 +99,12 @@ module Citron
         pin = extensions['cache_pin']
         limit = token_limit(data, ids, passes, loops, pin)
         parts = prompt_parts(conversation) if chat
+        thinking = chat && effort != 'off'
+        control = Control.new if thinking
+        guided = guided_output(data['response_format'], conversation) if chat && @guided_output
+        budget = reasoning_budget(data)
+        budget = room_to_answer(budget, limit) if thinking && @thinking_guard && limit.positive?
+        sampling = steer(sampling, data, conversation, budget, control, guided)
         # Without --seed or a seed in the request, each request samples with its own.
         seed = data.fetch('seed') { @seed || SecureRandom.random_number(1 << 31) }
         raise RequestError, 'seed must be an integer' unless seed.is_a?(Integer)
@@ -111,7 +119,7 @@ module Citron
                 header: ([sampling.header_effort, conversation.tools].hash if chat),
                 loops: loops, extensions: extensions, cache: {parts: parts, pin: (pin_position(ids, parts) if pin)}.compact,
                 options: {**reply, include_usage: stream_options['include_usage'], reuse: flag.('cache_prompt', true), seed: seed, stops: stops,
-                          effort: effort, thinking: chat && effort != 'off', budget: reasoning_budget(data), passes: passes,
+                          effort: effort, thinking: thinking, budget: budget, passes: passes, control: control, guided: guided,
                           tokenize_ms: tokenize_ms.round(2)})
       end
 
@@ -158,6 +166,7 @@ module Citron
         # Shown on the dashboard while it runs; logged when it ends.
         track(entry)
         job.call&.tracked = true
+        expose_control(job)
         router.start_loop(place) if place
         # Prefill progress is written by the requesting thread, like tokens.
         report = timings.on_progress
@@ -183,6 +192,7 @@ module Citron
       ensure
         ticket.cancel
         router.end_loop(place) if place
+        hide_control(job)
         untrack(entry, failure)
       end
 
@@ -259,14 +269,22 @@ module Citron
       # then its statistics and log line.
       def generate_on(replica, job, timings, ticket, entry, pause, out)
         options = job.options
+        reply = timings.reply = Reply.new
+        options[:guided]&.report&.reset
         reason, usage = run_completion(timings, job.ids, job.limit, options[:seed], job.sampling, options[:stops], job.conversation,
                                        options[:thinking], options[:reuse], job.key, pause, cache: replica.cache, header: job.header,
-                                       loops: job.loops, cache_options: job.cache || {}) { |field,value| out.call(field,value,timings.to_h) }
+                                       loops: job.loops, guided: options[:guided], cache_options: job.cache || {}) { |field,value| out.call(field,value,timings.to_h) }
+        reply_stats.add(reply, timings.draft_tally)
+        if (failure = options[:guided]&.report&.failed)
+          warn "citron #{job.id}: guided output failed: #{failure}"
+          raise RequestError.new('the model gave no continuation that the requested format allows', code: 'guided_output_failed', status: 500)
+        end
         stats = timings.to_h.merge(queue_ms: ticket.wait_ms)
         stats[:gpu] = replica.gpu_index if replicas.size > 1
         stats[:loop_passes] = options[:passes]
         ended = Server.budget_ended?(options[:budget], usage)
         record_generation(stats, usage, ended)
+        stats[:citron] = {guided: reply.guided_to_h} if reply.guided
         entry[:logged] = log_request(entry, reason, usage, stats, ended)
         warn request_line(job.id, replicas.size > 1 ? replica.label : nil, ticket.wait_ms, stats, timings, job.key, options[:effort],
                           usage, job.ids, ended)
@@ -326,7 +344,8 @@ module Citron
 
       # Fields that ask for something this server cannot do. Each error names
       # its field, for clients that retry without the one refused.
-      def refuse_unsupported(data)
+      # guided: whether response_format may ask for JSON (--guided-output).
+      def refuse_unsupported(data, guided: false)
         refuse = ->(param, message) { raise RequestError.new(message, code: 'unsupported_parameter', param: param) }
         refuse.('n', 'only one choice is supported') unless data.fetch('n',1) == 1
         field = %w[logprobs logit_bias echo suffix].find { |name| data[name] && data[name] != {} }
@@ -334,7 +353,10 @@ module Citron
         field = 'continue_final_message' if data['continue_final_message']
         field ||= 'add_generation_prompt' if data['add_generation_prompt'] == false
         refuse.(field, 'continuing a partial assistant message is unsupported') if field
-        refuse.('response_format', 'only text output is supported') if data['response_format'] && data['response_format'] != {'type'=>'text'}
+        format = data['response_format']
+        if format && format != {'type'=>'text'} && !(guided && format.is_a?(Hash) && %w[text json_object json_schema].include?(format['type']))
+          refuse.('response_format', 'only text output is supported')
+        end
         refuse.('frequency_penalty', 'frequency_penalty is unsupported') unless data.fetch('frequency_penalty',0) == 0
       end
 
@@ -407,12 +429,13 @@ module Citron
       # Sampling#steer takes them. reasoning_budget_tokens (or
       # thinking_budget_tokens), as llama.cpp reads it: -1 for no limit, or
       # the tokens of reasoning after which reasoning_budget_message and
-      # </think> are forced, so that the reply still answers.
-      def steer(sampling, data, conversation)
-        budget = reasoning_budget(data)
+      # </think> are forced, so that the reply still answers. budget: that
+      # number, control (a Control) and guided (a Guided::Request) of the
+      # request, or nil.
+      def steer(sampling, data, conversation, budget, control, guided)
         message = data.fetch('reasoning_budget_message', nil) || ''
         raise RequestError, 'reasoning_budget_message must be a string' unless message.is_a?(String)
-        budget_ids = (message.empty? ? [] : Vocab.tokens(@vocab, message, false, false)) + [@end_thinking] if budget
+        budget_ids = (message.empty? ? [] : Vocab.tokens(@vocab, message, false, false)) + [@end_thinking] if budget || control
         answer_ids = banned = nil
         if conversation&.call_required? && @tool_start
           name = conversation.forced_function
@@ -420,11 +443,31 @@ module Citron
         elsif conversation && !conversation.callable? && !conversation.tools.empty? && @tool_start
           banned = [@tool_start]
         end
-        sampling.steer(budget: budget, budget_ids: budget_ids, answer_ids: answer_ids, banned: banned)
+        guard = end_ids if control && (@thinking_guard || guided&.answer_needed?)
+        sampling.steer(budget: budget, budget_ids: budget_ids, answer_ids: answer_ids, banned: banned, control: control, guard: guard,
+                       call_end: (@tool_end if conversation&.callable?), watch: !control.nil? && @thinking_loop_detect == 'act', guide: guided&.guide)
+      end
+
+      # Tokens that end a reply, <|im_end|> first.
+      def end_ids
+        @end_ids ||= @specials.select { |id, _, _| Vocab.eog?(@vocab, id) }.sort_by { |_, text, _| text == '<|im_end|>' ? 0 : 1 }.map(&:first)
+      end
+
+      # What response_format and the tools ask for (Guided::Request), or nil.
+      def guided_output(format, conversation)
+        Guided::Request.build(format, conversation, pieces: @pieces ||= Guided::Pieces.new(@vocab), ends: end_ids, call_start: @tool_start,
+                              call_end: @tool_end, relax: @guided_fallback == 'relax')
+      end
+
+      # With --thinking-guard, the reasoning leaves --answer-reserve tokens of
+      # the reply's limit to the answer, or half of a small limit.
+      def room_to_answer(budget, limit)
+        most = limit - [@answer_reserve || DEFAULT_ANSWER_RESERVE, limit / 2].min
+        budget ? [budget, most].min : most
       end
 
       def reasoning_budget(data)
-        budget = data.fetch('reasoning_budget_tokens') { data.fetch('thinking_budget_tokens', nil) }
+        budget = data.fetch('reasoning_budget_tokens') { data.fetch('thinking_budget_tokens', @reasoning_budget) }
         budget = nil if budget == -1
         unless budget.nil? || (budget.is_a?(Integer) && budget >= 0)
           raise RequestError, 'reasoning_budget_tokens must be -1 or a nonnegative integer'
@@ -465,8 +508,9 @@ module Citron
         rescue Errno::EPIPE, Errno::ECONNRESET, IOError, Scheduler::Cancelled, PromptCache::Cancelled
           # Closing the browser stream unwinds the active GPU request or leaves the queue.
           stream_error(encoder, Scheduler::Closed.new) if @closing
-        rescue Scheduler::Full, PromptCache::Stale => e
-          # The server stops, no GPU is left, or this one was reset.
+        rescue Scheduler::Full, PromptCache::Stale, RequestError => e
+          # The server stops, no GPU is left, this one was reset, or the reply
+          # could not keep its format.
           stream_error(encoder, e)
         rescue StandardError => e
           warn "citron: #{job.id}: #{e.full_message}"
@@ -534,11 +578,19 @@ module Citron
                   cache_restored_at: stats[:cache_restored_at], cache_part: stats[:cache_part], cache_cause: stats[:cache_cause],
                   cache_lost_tokens: stats[:cache_lost_tokens], history_tokens: cache&.history, discarded_tokens: cache&.discarded,
                   openings: (entry[:openings] unless entry[:openings].to_h.empty?), tokenize_ms: entry[:tokenize_ms], draft_n: stats[:draft_n], draft_accepted: stats[:draft_n_accepted],
-                  draft_batched_n: stats[:draft_batched_n], loop_passes: (entry[:loop_passes] if entry[:loop_passes].to_i > 1)}
+                  draft_batched_n: stats[:draft_batched_n], loop_passes: (entry[:loop_passes] if entry[:loop_passes].to_i > 1),
+                  **reply_fields(entry[:timings])}
         request_log.add(record.compact)
         true
       rescue StandardError
         false
+      end
+
+      # What the reply held and what became of its drafts.
+      def reply_fields(timings)
+        tally = timings.draft_tally
+        {**(timings.reply&.log_fields || {}), draft_by_pos: tally.by_position,
+         **(tally.copied.positive? ? {draft_copy_n: tally.copied, draft_copy_accepted: tally.copies_accepted} : {})}
       end
 
       def record_generation(stats, usage, ended)

@@ -13,6 +13,8 @@ module Citron
     DEFAULT_QUEUE_DEPTH = 8
     # Tokens a looped request may hold with --loop-on-request.
     DEFAULT_LOOP_CONTEXT = 65_536
+    # Tokens of a reply's limit that --thinking-guard keeps for the answer.
+    DEFAULT_ANSWER_RESERVE = 1024
     # Prompt cache budget in MiB: one GPU, and several (one store shared by
     # them, which may grow to the limit while the host has memory to spare).
     DEFAULT_CACHE_MIB = 8192
@@ -101,6 +103,8 @@ module Citron
                      cache_disk_save: DISK_SHUTDOWN_SECONDS, shutdown_grace: SHUTDOWN_GRACE_SECONDS, stable_header: true, cache_disk_overflow: 0,
                      share_prefixes: true, stable_prefill: false, stable_draft_window: false, request_log: nil, request_log_hours: RequestLog::DEFAULT_HOURS,
                      loop_context: nil, loop_draft: true, protect_siblings: true, cache_explain_text: false, cache_park_thin: false,
+                     draft_copy: false, thinking_guard: false, reasoning_budget: nil, answer_reserve: DEFAULT_ANSWER_RESERVE,
+                     thinking_loop_detect: 'log', tool_call_recovery: 'safe', guided_output: false, guided_fallback: 'fail',
                      config: nil, plan: nil, engine: nil,
                      gpu_fail_after: Replica::FAIL_AFTER, gpu_retry: GPU_RETRY_SECONDS, retry_check: nil, retry_after: nil, **sampling_options)
         # A directory, or a RequestLog that Server.listen made.
@@ -124,6 +128,10 @@ module Citron
         Generation.validate_model(@model, @capacity) unless engine
         @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
         @draft = draft
+        raise ArgumentError, 'draft-copy needs a drafter: add --draft FILE' if draft_copy && !draft
+        @thinking_guard, @reasoning_budget, @answer_reserve = thinking_guard, reasoning_budget, answer_reserve
+        @thinking_loop_detect, @tool_call_recovery = thinking_loop_detect, tool_call_recovery
+        @guided_output, @guided_fallback = guided_output, guided_fallback
         raise ArgumentError, 'loop-on-request needs an adapter: add --looped FILE' if loop_context && !looped
         @looped = !!looped
         @loop_context = [loop_context, @capacity].min if loop_context
@@ -135,6 +143,8 @@ module Citron
         # Longest first, the order in which llama.cpp matches them.
         @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
         @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
+        end_ids
+        @pieces, @reply_stats = Guided::Pieces.new(@vocab), ReplyStats.new
         @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
         multi = gpus.size > 1
         cache_ram ||= multi ? DEFAULT_MULTI_GPU_CACHE_MIB : DEFAULT_CACHE_MIB
@@ -160,7 +170,7 @@ module Citron
                           draft_batch_adapt:draft_batch_adapt,batch_speculate:batch_speculate,sync:cache_sync,
                           pins:pin_prefixes,share:share_prefixes,draft_window:stable_draft_window,
                           stable:(stable_prefill.is_a?(Integer) ? stable_prefill : (PromptCache::FINE_SPACING if stable_prefill)),
-                          loop_context:@loop_context,loop_draft:loop_draft,protect:protect_siblings)
+                          loop_context:@loop_context,loop_draft:loop_draft,protect:protect_siblings,draft_copy:draft_copy)
         end
         @replicas = gpus.each_with_index.map do |gpu, i|
           cache = engine.call(i, gpu, @capacity, parallel)

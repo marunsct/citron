@@ -172,6 +172,7 @@ module Citron
       end
       raise Options::Usage, 'draft file not found' if self['draft'] && !File.file?(self['draft'])
       raise Options::Error, 'loop-on-request needs an adapter: add --looped FILE' if self['loop-on-request'] && !self['looped']
+      raise Options::Error, 'draft-copy needs a drafter: add --draft FILE' if self['draft-copy'] && !self['draft']
       raise Options::Error, "each slot must hold at least one token: --context-size #{context_size} for #{slots} slots" unless slot_context.positive?
       self
     end

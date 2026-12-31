@@ -86,6 +86,19 @@ Every option of `bin/citron`. The same names, without the dashes, work in a [con
 | `--presence-penalty N` | Penalty for tokens that appeared. | 0, 1.5 with reasoning off |
 | `--repetition-penalty N`<br>`--repetition-penaly` | Factor against tokens that appeared. | 1 |
 
+## Replies
+
+| Option | What it does | Default |
+| --- | --- | --- |
+| `--[no-]thinking-guard` | An end token while thinking starts the answer. While a reply is still thinking, an end token closes the thinking block instead of ending the reply, so that an answer follows. See docs/output.md for this group. | off |
+| `--reasoning-budget N` | Reasoning tokens before the answer; -1 for no limit. After them the thinking block is closed, for requests that do not set reasoning_budget_tokens. | -1 |
+| `--answer-reserve N` | Tokens that --thinking-guard keeps for the answer. Of a reply's limit, or half of a small limit. | 1024 |
+| `--thinking-loop-detect MODE` | Reasoning that repeats itself: off, log or act. log counts it; act closes the thinking block too. | log |
+| `--tool-call-recovery MODE` | Tool calls with a missing tag: off, safe or lenient. safe accepts a whole call without </tool_call> at the end of a reply; lenient also one without </function>, and calls written as JSON. | safe |
+| `--[no-]guided-output` | Hold JSON answers and tool calls to a schema. Accept response_format json_object and json_schema, and hold strict and required tool calls to their schemas, choosing among the 64 likeliest tokens. | off |
+| `--guided-fallback MODE` | Where no token fits the format: fail or relax. With --guided-output: fail the request, or go on unguided and report valid: false. | fail |
+| `--[no-]draft-copy` | Also draft by copying from the conversation. With --draft: a request that decodes alone also proposes what followed the last time its last tokens appeared. | off |
+
 ## API and access
 
 | Option | What it does | Default |

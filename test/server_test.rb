@@ -642,6 +642,36 @@ class ServerTest < Minitest::Test
     assert_equal({'n' => 4, 's' => '123', 't' => nil, 'x' => '1e999', 'code' => "a </parameter> b\n</parameter> c"}, args)
   end
 
+  # Optional parameters come as unions with null from most schema generators.
+  def test_call_arguments_follow_the_types_of_a_union
+    integer, string, null = %w[integer string null].map { |type| {'type' => type} }
+    object, ref = {'type' => 'object'}, {'$ref' => '#/$defs/X'}
+    [
+      [{'anyOf' => [integer, null]}, {'5' => 5, 'null' => nil, '-1' => -1, 'five' => 'five'}],
+      [{'oneOf' => [null, integer]}, {'5' => 5, 'null' => nil}],
+      [{'type' => %w[integer null]}, {'5' => 5, 'null' => nil}],
+      [{'anyOf' => [{'type' => 'array', 'items' => integer}, object, null]}, {'[1, 2]' => [1, 2], '{"a": 1}' => {'a' => 1}, 'null' => nil}],
+      [{'anyOf' => [{'anyOf' => [integer, {'type' => 'boolean'}]}, null]}, {'5' => 5, 'true' => true, 'null' => nil}],
+      # A string may be meant: only null, where it is allowed, is no string.
+      [{'anyOf' => [string, null]}, {'5' => '5', 'true' => 'true', 'null' => nil, 'nullable' => 'nullable'}],
+      [{'anyOf' => [string, integer]}, {'5' => '5', 'null' => 'null'}],
+      [{'anyOf' => [ref, null]}, {'{"a": 1}' => '{"a": 1}', '5' => '5', 'null' => nil}],
+      [{'anyOf' => [ref, integer]}, {'5' => '5', 'null' => 'null'}],
+      # As before: no union, or a type beside it that decides.
+      [{'anyOf' => []}, {'5' => '5', 'null' => 'null'}], [{'anyOf' => 5}, {'5' => '5'}], [ref, {'5' => '5', 'null' => 'null'}], [{}, {'null' => 'null'}],
+      [{'type' => 'string', 'anyOf' => [integer]}, {'5' => '5'}], [{'type' => %w[string integer]}, {'5' => 5, 'null' => 'null'}]
+    ].each do |schema, cases|
+      tool = {'type' => 'function', 'function' => {'name' => 'f', 'parameters' => {'properties' => {'v' => schema}}}}
+      chat = Citron::Chat.new([{'role' => 'user', 'content' => 'x'}], [tool], 'auto')
+      cases.each do |text, value|
+        call, result = chat.read_call("<function=f>\n<parameter=v>\n#{text}\n</parameter>\n</function>")
+        args = JSON.parse(call.dig(:function, :arguments))
+        assert_equal({'v' => value}, args, "#{text} for #{schema}")
+        assert_equal text == 'five' ? 'schema_invalid' : 'parsed', result, "#{text} for #{schema}"
+      end
+    end
+  end
+
   def test_bad_text_and_large_bodies_are_refused_not_failed
     tool = '{"type":"function","function":{"name":"f","description":"\ud800"}}'
     body = %({"messages":[{"role":"user","content":"x"}],"tools":[#{tool}]})

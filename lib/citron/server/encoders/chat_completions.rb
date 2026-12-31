@@ -60,11 +60,14 @@ module Citron
         def keepalive(note = 'keep-alive') = @out.write(": #{note}\n\n")
 
         def finish(reason, usage, stats)
+          # Fields of citron's own stand beside the timings, not in them.
+          own = stats.slice(:citron)
+          stats = stats.except(:citron) unless own.empty?
           unless @stream
             choices = [whole.merge(index: 0, finish_reason: reason)]
-            return @out.write(JSON.generate(@base.merge(choices: choices, usage: usage, timings: stats)))
+            return @out.write(JSON.generate(@base.merge(choices: choices, usage: usage, timings: stats, **own)))
           end
-          chunk(nil, nil, reason, stats)
+          chunk(nil, nil, reason, stats, own)
           send_event(@base.merge(choices: [], usage: usage, timings: stats)) if @options[:include_usage]
           done
         end
@@ -74,6 +77,8 @@ module Citron
                   when Scheduler::Closed then {type: 'server_error', code: 'shutting_down', message: 'The server is shutting down'}
                   when Scheduler::Unavailable then {type: 'server_error', code: 'unavailable', message: 'No GPU is in service'}
                   when PromptCache::Stale then {type: 'server_error', code: 'gpu_reset', message: 'The GPU was reset; retry the request'}
+                  # Found only while generating, such as guided_output_failed.
+                  when RequestError then {type: 'server_error', code: e.code, message: e.message}
                   else {type: 'server_error', message: 'Inference failed'}
                   end
           send_event(error: error)
@@ -96,9 +101,10 @@ module Citron
           {message: @message}
         end
 
-        def chunk(kind, value, reason = nil, timings = nil)
+        def chunk(kind, value, reason = nil, timings = nil, own = {})
           event = @base.merge(choices: [choice(kind, value).merge(index: 0, finish_reason: reason)])
           event[:timings] = timings if timings
+          event.merge!(own)
           send_event(event)
         end
 

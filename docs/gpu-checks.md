@@ -98,3 +98,21 @@ Pass: it exits 0; the other GPU answers every request meanwhile. It needs both G
 ```sh
 diagnostics/check-gpu-recovery --gpus $GPUS $MODEL
 ```
+
+## Copying drafts, the thinking guard and guided output
+
+Minutes: 20
+Pass: it exits 0: greedy replies are the same with `--draft-copy`, guided replies are valid and none ends inside its reasoning. Read the tokens per second too: with copying, the first reply (a file repeated) is faster and the second not slower; and few guided tokens needed a fallback.
+
+```sh
+diagnostics/check-output-options --rounds 8 $MODEL -- --gpu $GPU --draft $DRAFT --parallel 4 --batch-speculate
+```
+
+## The thinking guard and guided calls on real work
+
+Minutes: 30
+Pass: read the metrics after a replay of the harness's requests: fewer `reasoning_only` and `empty` replies than without the guard and no new failures; with strict tools no `schema_invalid` call, fallbacks rare, and decoding under 2% slower.
+
+```sh
+bin/citron --listen 8095 --gpu $GPU --model $MODEL --draft $DRAFT --parallel 4 --batch-speculate --thinking-guard --guided-output & server=$!; echo 'Replay against port 8095, read /metrics, then press Enter.'; read -r _; curl -s http://127.0.0.1:8095/metrics | grep -E 'citron_(replies|tool_calls|guided|thinking)'; kill $server
+```

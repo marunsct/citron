@@ -83,7 +83,7 @@ class OptionsTest < Minitest::Test
   # Where the table names a default, it is the one that applies.
   def test_the_defaults_are_the_servers_own
     source = File.read(File.expand_path('../lib/citron/server/boot.rb', __dir__))
-    keywords = source[/def initialize\((path, .*?)\*\*sampling_options\)/m, 1].scan(/(\w+): ([\w:.]+)/).to_h { |name, text| [name.to_sym, eval("module ::Citron; class Server; #{text}; end; end")] }
+    keywords = source[/def initialize\((path, .*?)\*\*sampling_options\)/m, 1].scan(/(\w+): ([\w:.]+|'\w+')/).to_h { |name, text| [name.to_sym, eval("module ::Citron; class Server; #{text}; end; end")] }
     table = Options::TABLE.select { |option| option.to == :server }
     assert_operator table.size, :>, 25
     table.each do |option|

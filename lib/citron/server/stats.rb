@@ -34,6 +34,9 @@ module Citron
          computed_tokens: totals.dig(:prompt_tokens, :computed), evictions: totals[:evictions]}
       end
 
+      # Counters over the replies' content (Reply).
+      def reply_stats = @reply_stats ||= ReplyStats.new
+
       def start_snapshots = request_log.snapshots { snapshot }
 
       private

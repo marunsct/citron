@@ -24,6 +24,10 @@ module Citron
     # The function a request names in tool_choice, or nil.
     attr_reader :forced_function
 
+    # With guided output: the tools as Guided::ToolCall::Tool, by name. Values
+    # of those that say strict are read by their whole schema.
+    attr_writer :guided_tools
+
     # choice: tool_choice, auto, none, required, or a named function
     # ({"type": "function", "function": {"name": ...}}). keep_tools: with
     # none, keep the tool list in the prompt's first message (so that the
@@ -43,11 +47,13 @@ module Citron
       @messages = messages
       @choice = choice
       @tools = choice == 'none' && !keep_tools ? [] : tools
+      @required = {}
       @schemas = @tools.to_h do |tool|
         f = tool['function'] if tool.is_a?(Hash) && tool['type'] == 'function'
         raise RequestError, 'expected a function tool definition' unless f.is_a?(Hash) && identifier?(f['name'])
         params = f.fetch('parameters', {})
         raise RequestError, 'expected function parameters schema' unless params.is_a?(Hash) && params.fetch('properties',{}).is_a?(Hash)
+        @required[f['name']] = Array(params['required']).grep(String)
         [f['name'],params.fetch('properties',{})]
       end
       raise RequestError, "tool_choice names an unknown function #{@forced_function}" if @forced_function && !@schemas.key?(@forced_function)
@@ -58,6 +64,9 @@ module Citron
 
     # Whether the reply must open with a tool call (required or named).
     def call_required? = @choice == 'required'
+
+    # Whether a tool asks for arguments that follow its schema.
+    def strict? = @tools.any? { |tool| tool.dig('function', 'strict') == true }
 
     def prompt(sampling)
       header = "<|im_start|>system\nReasoning effort is set to #{Sampling::DEFAULT_EFFORT}."
@@ -154,9 +163,43 @@ module Citron
       end + tail
     end
 
+    # How a call is read when it is not as the template has it:
+    #   off      not at all; it stays text
+    #   safe     a reply that ends after </function> without </tool_call> made
+    #            its call
+    #   lenient  also without </function> once every parameter is closed, and
+    #            as JSON: {"name": ..., "arguments": {...}} of a declared tool
+    RECOVERY = %w[off safe lenient].freeze
+
+    # Read text, the inside of a <tool_call>; closed: whether </tool_call>
+    # followed or the reply just ended. Returns the call, nil if it is none,
+    # and what became of it (Server::Reply::CALLS).
+    def read_call(text, closed: true, recovery: 'safe')
+      call = parse_call(text) if closed || recovery != 'off'
+      return [call, closed ? (fits?(call) ? 'parsed' : 'schema_invalid') : 'recovered'] if call
+      call = recover_call(text) if recovery == 'lenient'
+      return [call, 'recovered'] if call
+      name = text[/\A\s*<function=([^>\n]+)>/, 1]
+      [nil, name && !@schemas.key?(name) ? 'schema_invalid' : 'unparsed']
+    end
+
+    # Whether a parsed call has the tool's required parameters and values of
+    # the declared types.
+    def fits?(call)
+      name, args = call[:function].values_at(:name, :arguments)
+      args = JSON.parse(args)
+      tool = @guided_tools&.[](name)
+      return tool.valid?(args) if tool&.strict
+      @required[name].all? { |key| args.key?(key) } && args.all? do |key, value|
+        types = types(@schemas[name][key])
+        types.empty? || json_type?(value, types)
+      end
+    end
+
     def parse_call(text)
       match = /\A\s*<function=([^>\n]+)>\s*(.*?)\s*<\/function>\s*\z/m.match(text)
       return unless match && (properties = @schemas[match[1]])
+      strict = @guided_tools&.[](match[1])&.then { |tool| tool if tool.strict }
       args = {}
       rest = match[2]
       until rest.empty?
@@ -165,9 +208,14 @@ module Citron
         param = /\A<parameter=([^>\n]+)>\n?(.*?)\n?<\/parameter>(?=\s*(?:<parameter=|\z))\s*/m.match(rest)
         return unless param
         key, val = param.captures
+        if strict
+          args[key] = strict.value(key, val)
+          rest = param.post_match
+          next
+        end
         schema = properties[key]
-        types = schema.is_a?(Hash) ? Array(schema['type']) : []
-        if types.include?('string') && (types - %w[string null]).empty?
+        types = types(schema)
+        if types.include?('string') && (union?(schema) || (types - %w[string null]).empty?)
           val = nil if val == 'null' && types.include?('null')
         elsif !types.empty?
           # Where a string is allowed too, only a listed type replaces it.
@@ -177,10 +225,40 @@ module Citron
         args[key] = val
         rest = param.post_match
       end
-      {id: "call_#{SecureRandom.hex(10)}", type: 'function', function: {name: match[1], arguments: JSON.generate(args)}}
+      function_call(match[1], args)
     end
 
     private
+
+    def function_call(name, args)
+      {id: "call_#{SecureRandom.hex(10)}", type: 'function', function: {name: name, arguments: JSON.generate(args)}}
+    end
+
+    # The lenient forms of #read_call. A call with required parameters missing
+    # was more likely cut off than finished.
+    def recover_call(text)
+      call = parse_call("#{text}\n</function>")
+      call ||= begin
+        name, args = JSON.parse(text).then { |form| form.values_at('name', 'arguments') if form.is_a?(Hash) }
+        args = JSON.parse(args) if args.is_a?(String)
+        function_call(name, args) if @schemas.key?(name) && args.is_a?(Hash)
+      end
+      call if call && (@required[call.dig(:function, :name)] - JSON.parse(call.dig(:function, :arguments)).keys).empty?
+    rescue JSON::ParserError, JSON::GeneratorError
+      nil
+    end
+
+    # The JSON types that a parameter's schema names, in type or in the
+    # branches of anyOf or oneOf. A branch that names none (a $ref, an enum)
+    # may be a string as well as anything else. Empty where nothing is said.
+    def types(schema)
+      return [] unless schema.is_a?(Hash)
+      return Array(schema['type']) if schema['type'] || !union?(schema)
+      union(schema).flat_map { |branch| types(branch).then { |named| named.empty? ? ['string'] : named } }.uniq
+    end
+
+    def union(schema) = schema['anyOf'] || schema['oneOf']
+    def union?(schema) = schema.is_a?(Hash) && !schema['type'] && union(schema).is_a?(Array) && !union(schema).empty?
 
     # val as the JSON value it spells, or val itself when it spells none or
     # one that cannot be written back (1e999 reads as Infinity).

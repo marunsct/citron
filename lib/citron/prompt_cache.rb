@@ -1,3 +1,4 @@
+require_relative 'copy_draft'
 require_relative 'generation'
 require_relative 'session_store'
 require_relative 'disk_tier'
@@ -112,10 +113,15 @@ module Citron
     # the store. A request that does not go on with an entry, by the rule that
     # keeps both when they are parked (SessionStore.continued?), copies the
     # opening they share (#adopt) instead of taking the entry out.
+    # draft_copy: with a drafter, a request that decodes alone may also draft
+    # from its own conversation (CopyDraft).
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192,
                    storage: :ram, images: nil, slots: 1, batched: true, draft_batch_min: 2, store: nil, sync: false,
                    draft_batch_adapt: false, batch_speculate: false, pins: 0, share: true, stable: nil, draft_window: false,
-                   loop_context: nil, loop_draft: true, protect: true)
+                   loop_context: nil, loop_draft: true, protect: true, draft_copy: false)
+      raise ArgumentError, 'draft-copy needs a drafter: add --draft FILE' if draft_copy && !draft
+      # Each slot's index of its conversation, made by its first request.
+      @copy_drafts = Array.new(slots) if draft_copy
       # The drafter's features only reach back FINE_SPACING rows of a dispatch.
       raise ArgumentError, "stable grid must divide #{FINE_SPACING}" unless !stable || (stable.positive? && (FINE_SPACING % stable).zero?)
       @grid = stable
@@ -760,7 +766,8 @@ module Citron
     # A batch speculation round of one request (#speculative_step): its
     # block's width, and the result [tokens, sampling, proposed, accepted],
     # the accepted draft tokens followed by the target's correction or bonus.
-    SpecRow = Struct.new(:slot, :anchor, :sampling, :rng, :draft_rng, :width, :graphs, :result, :error)
+    # tally: a DraftTally to count the verdicts in, or nil.
+    SpecRow = Struct.new(:slot, :anchor, :sampling, :rng, :draft_rng, :width, :graphs, :tally, :result, :error)
 
     # The block width of a batch speculation round for this slot, or nil
     # when its decoding requests do not fill a segment layout.
@@ -779,8 +786,8 @@ module Citron
 
     # Queue one round and wait at a pause for #call; sampling is already
     # past the anchor, as for #batched_step.
-    def speculative_step(slot, anchor, sampling, rng, draft_rng, width, graphs, pause)
-      row = SpecRow.new(slot, anchor, sampling, rng, draft_rng, width, graphs)
+    def speculative_step(slot, anchor, sampling, rng, draft_rng, width, graphs, pause, tally = nil)
+      row = SpecRow.new(slot, anchor, sampling, rng, draft_rng, width, graphs, tally)
       @pending << row
       begin
         pause.call(self)
@@ -817,12 +824,13 @@ module Citron
     def speculate_blocks(rows, width)
       regions = rows.map { |row| @region[row.slot] }
       positions = regions.map { |region| @target.slot_position(region) }
+      traces = rows.map { |row| [] if row.tally }
       proposals = Profile.time("speculate #{rows.size}x#{width}/draft") do
         # One forecast drafts every request's block, each from its own ring.
         lattices = @drafter.lattice_segments(rows.zip(regions,positions).map { |row,region,pos| [region,pos,row.anchor] },width)
-        rows.zip(regions,lattices).map do |row,region,raw|
+        rows.zip(regions,lattices,traces).map do |row,region,raw,trace|
           history = @target.slot_penalty_history(region) if row.sampling.penalties?
-          DFlash2.propose_lattice(raw,row.anchor,width,row.sampling,row.draft_rng,0.0,nil,history:history)
+          DFlash2.propose_lattice(raw,row.anchor,width,row.sampling,row.draft_rng,0.0,nil,history:history,**(trace ? {trace: trace} : {}))
         end
       end
       blocks = rows.zip(proposals).map do |row,props|
@@ -842,7 +850,8 @@ module Citron
       Profile.time("speculate #{rows.size}x#{width}/draft features") do
         @drafter.inject_segments(regions.each_with_index.map { |region,s| [region,positions[s],counts[s],s*width] })
       end
-      rows.zip(proposals,decided).each do |row,props,(good,next_id,sampling)|
+      rows.zip(proposals,decided,traces).each do |row,props,(good,next_id,sampling),trace|
+        row.tally&.judge(trace,props.size,good)
         row.result = [props.first(good).map(&:first) + [next_id], sampling, props.size, good]
       end
     end
@@ -893,6 +902,9 @@ module Citron
       draft_rng = Random.new(seed ^ 0x85ebca6b)
       # Sampled requests may only stop on what precedes each proposal.
       adaptive = @windows[slot] = DFlash2::AdaptiveWindow.new(causal: !sampling.greedy_throughout?)
+      tally = timings.draft_tally if timings.respond_to?(:draft_tally)
+      copy = (@copy_drafts[slot] ||= CopyDraft.new).start(@target.tokens) if @copy_drafts
+      extras = {tally: tally, copy: copy}.compact
       stop = batch && @batched && pause ? -> { crowded? } : nil
       emitted = 0
       anchor, shown = token, false
@@ -905,7 +917,7 @@ module Citron
           @last_batch = nil
           result = Profile.time('draft/speculate') do
             DFlash2.decode(@target,@drafter,@vocab,anchor,limit-emitted,capacity,8,sampling,rng,draft_rng,0.35,adaptive,
-                           stop: stop, emitted_anchor: shown) do |id|
+                           stop: stop, emitted_anchor: shown, **extras) do |id|
               emitted += 1
               emit_solo.call(id)
             end
@@ -928,7 +940,7 @@ module Citron
           return if emitted >= limit
           sampling = sampling.after_token(anchor)
           if (width = speculation_width(slot))
-            tokens, sampling, proposed, good = speculative_step(slot,anchor,sampling,rng,draft_rng,width,graphs,pause)
+            tokens, sampling, proposed, good = speculative_step(slot,anchor,sampling,rng,draft_rng,width,graphs,pause,tally)
             timings.record_draft(1,proposed,good) if proposed.positive? && timings.respond_to?(:record_draft)
             tokens.each do |id|
               return if Vocab.eog?(@vocab,id)

@@ -1,0 +1,28 @@
+#!/usr/bin/env ruby
+# Would this GGUF load as the DFlash2 drafter (--draft)? Compares its metadata
+# and tensor table with what Citron expects and prints what differs (--all:
+# every item). Exits 1 if anything does. Needs no GPU and reads no weights.
+#
+# A fine-tune of the same architecture passes if it was converted as
+# README.md describes for the published drafter. Its target_layers may differ:
+# those are the layers of the target it reads, and it must have been trained
+# on them.
+#
+#   diagnostics/check-draft-gguf [--all] DRAFT.gguf [...]
+require_relative '../lib/citron/draft_check'
+
+all = !!ARGV.delete('--all')
+abort "usage: #{$0} [--all] DRAFT.gguf [...]" if ARGV.empty? || ARGV.first.start_with?('-')
+good = ARGV.map do |path|
+  check = Citron::DraftCheck.new(Citron::GGUF.new(path))
+  shown = all ? check.items : check.problems
+  puts "#{path}: #{check.ok? ? 'loads as a drafter' : "#{check.problems.size} of #{check.items.size} items differ"}"
+  shown.each { |item| puts format('  %-4s %-44s %-28s expected %s', item.ok ? 'ok' : 'BAD', item.name, item.found.nil? ? '(missing)' : item.found, item.expected) }
+  taps = check.items.find { |item| item.name == 'dflash.target_layers' }
+  puts "  reads target layers #{taps.found.join(', ')}" if taps.ok
+  check.ok?
+rescue SystemCallError, EOFError, RuntimeError => e
+  puts "#{path}: not a readable GGUF: #{e.message}"
+  false
+end
+exit good.all?

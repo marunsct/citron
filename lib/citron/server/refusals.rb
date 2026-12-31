@@ -15,7 +15,7 @@ module Citron
     module Refusals
       # Reasons reported from the start; others count once they occur.
       REFUSALS = %w[queue_full loop_busy loop_unsupported loop_context_exceeded context_length_exceeded unsupported_parameter invalid_request
-                    request_too_large model_not_found shutting_down unavailable].freeze
+                    guided_schema_unsupported request_too_large model_not_found shutting_down unavailable].freeze
       REQUEUES = %w[gpu_failure gpu_reset].freeze
       # Refusals recorded in a minute, at most: clients that come back every
       # second must not push the day's requests out of the log. All count.
