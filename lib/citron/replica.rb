@@ -12,6 +12,11 @@ module Citron
   # request that succeeded in between mean a GPU that is lost, or has no room
   # for the model any more, and take the replica out of service (:failed)
   # until #load succeeds again.
+  #
+  # Somebody may also want the GPU for something else. #drain keeps new
+  # requests away (:draining), #unload then moves the conversations to the
+  # shared store and frees the GPU's memory (:drained), and #resume with
+  # #load brings it back.
   class Replica
     # Failures in a row that take a GPU out of service.
     FAIL_AFTER = 3
@@ -19,18 +24,19 @@ module Citron
     # The graphs could not be recorded (or the weights loaded) for a request.
     class PrepareFailed < EngineError; end
 
-    attr_reader :index, :gpu_index, :cache, :slot_scheduler, :error, :failures
+    attr_reader :index, :gpu_index, :cache, :slot_scheduler, :capacity, :error, :failures
     # Called with the replica, on any thread, when a failure took it out of
     # service.
     attr_writer :on_failed
 
     # state: :loading until #load finishes (or :ready when the graphs are
     # recorded lazily by the first request), :failed if loading raised or
-    # the GPU failed since.
+    # the GPU failed since, :draining and :drained as above.
+    # capacity: the tokens that a slot holds, nil if nobody needs to know.
     # fail_after: failures in a row that take it out of service, 0 for never.
-    def initialize(index, cache, slot_scheduler, gpu_index: nil, state: :ready, fail_after: FAIL_AFTER)
+    def initialize(index, cache, slot_scheduler, gpu_index: nil, state: :ready, fail_after: FAIL_AFTER, capacity: nil)
       @index, @cache, @slot_scheduler, @gpu_index, @state = index, cache, slot_scheduler, gpu_index, state
-      @fail_after = fail_after
+      @fail_after, @capacity = fail_after, capacity
       # Guards the state and the counts below: every request thread and the
       # GPU thread report here. Nothing is called while it is held.
       @lock = Mutex.new
@@ -41,6 +47,10 @@ module Citron
     def state = @state
     def ready? = @state == :ready
     def failed? = @state == :failed
+    def draining? = @state == :draining
+    def drained? = @state == :drained
+    # Whether it takes requests, or will once it has loaded.
+    def in_service? = %i[ready loading].include?(@state)
     # Whether the last request that says anything about this GPU failed on it.
     def suspect? = @suspect
     # Whether #load may bring it back: not once its GPU thread has ended.
@@ -79,21 +89,69 @@ module Citron
 
     # Load the weights and record the graphs now, on the GPU thread, rather
     # than on the first request. Returns true when the replica is ready. A
-    # failed replica stays failed until this succeeds.
+    # failed replica stays failed until this succeeds, and one that is or was
+    # being drained, also while this loads, stays out until #resume.
     def load
+      return false if draining? || drained?
       started = Profile.clock
       @slot_scheduler.run(@cache.configuration(nil, nil), ->(_pause, _out) { nil }, prepare: -> { @cache.load }, slotless: true)
       @lock.synchronize do
         @streak.clear
         @suspect = false
+        return false if draining? || drained?
         @state, @error = :ready, nil
       end
       warn format('citron %s: ready in %.1f s', label, (Profile.clock-started)/1000)
       true
     rescue StandardError => e
-      before = @lock.synchronize { @error.tap { @state, @error = :failed, e } }
+      before = @lock.synchronize do
+        return false if draining? || drained?
+        @error.tap { @state, @error = :failed, e }
+      end
       # Once for each cause: a GPU that stays away is tried again for days.
       warn "citron #{label}: failed to load, serving without it: #{e.message}" unless before&.message == e.message
+      false
+    end
+
+    # Take no more requests. Those that hold a slot run to their end; then it
+    # is time for #unload. False if its GPU thread has ended: what that holds
+    # is only freed with the process.
+    def drain
+      @lock.synchronize do
+        next false if @slot_scheduler.dead?
+        @state, @error = :draining, nil unless drained?
+        true
+      end
+    end
+
+    # Undo #drain, wherever it is, or try a failed GPU again: it waits for
+    # #load, which has nothing to do if #unload had not begun. False if its
+    # GPU thread has ended.
+    def resume
+      @lock.synchronize do
+        next false if @slot_scheduler.dead?
+        @state, @error = :loading, nil unless ready?
+        true
+      end
+    end
+
+    # Once no request runs here: park the conversations in the shared store
+    # and give the GPU's memory back, unless #resume came first. The GPU
+    # thread runs this and #load one after the other, and it looks at the state
+    # there, so neither undoes what the other is about to rely on.
+    def unload
+      started = Profile.clock
+      work = ->(_pause, _out) { @cache.respond_to?(:unload) ? @cache.unload : [0, 0] if draining? }
+      parked, lost = @slot_scheduler.run(@cache.configuration(nil, nil), work, slotless: true)
+      return false unless parked
+      warn format('citron %s: drained: %d conversations parked%s, and its memory freed, in %.1f s', label, parked,
+                  lost.positive? ? ", #{lost} dropped for want of room" : '', (Profile.clock-started)/1000)
+      @lock.synchronize { @state = :drained if draining? }
+      true
+    rescue StandardError => e
+      warn "citron #{label}: could not keep its conversations: #{e.message}"
+      # PromptCache#unload frees the memory all the same.
+      @lock.synchronize { @state = :drained if draining? }
       false
     end
 
@@ -134,7 +192,7 @@ module Citron
       0
     end
 
-    def to_h = {gpu: @gpu_index, state: @state, slots: slots}
+    def to_h = {gpu: @gpu_index, state: @state, slots: slots, **(@capacity ? {n_ctx: @capacity} : {})}
 
     # Stop every request on this GPU at its next pause point (shutdown).
     def cancel_all = @slot_scheduler.cancel_all
@@ -162,7 +220,7 @@ module Citron
     def prepare(sampling, ids)
       # It was sent here before the replica failed: another may run it, and
       # trying to load the model again is #load's part.
-      raise PromptCache::Stale, "#{label} was taken out of service" if failed?
+      raise PromptCache::Stale, "#{label} was taken out of service" if failed? || drained?
       @cache.prepare(sampling, ids)
     rescue PromptCache::Cancelled, PromptCache::Stale
       raise
@@ -199,133 +257,6 @@ module Citron
       end
       warn "citron #{label}: OUT OF SERVICE until the server restarts: its thread stopped"
       @on_failed&.call(self)
-    end
-  end
-
-  # Picks the replica for the request at the head of the queue, among the
-  # ready replicas with a free slot.
-  #
-  # A conversation that sits idle in a replica's slot stays there (its
-  # "home"): it continues without prefilling. Conversations are found by
-  # prompt_cache_key, or without one by the longest shared prefix, as
-  # PromptCache picks slots. The home loses only when it runs clearly more
-  # requests than the least busy replica (MOVE_MARGIN, more for longer
-  # conversations, which cost more to move); the conversation then moves
-  # through the shared store. Everything else goes to the replica with the
-  # fewest requests in its slots; ties go to a replica whose last request did
-  # not fail, then to the one listed first, so --gpu should name the GPU on
-  # the fastest link first.
-  class Router
-    # What the router knows of a request: its key, PromptCache.chain of its
-    # prompt, whether it may reuse cached tokens at all, and how many passes
-    # it runs through the looped layers (nil for one).
-    Request = Struct.new(:key, :chain, :reuse, :loops) do
-      def looped? = !loops.nil? && loops > 1
-    end
-    # move_from: the replica to park the conversation from first. slot, key and
-    # size: the conversation, in move_from or in replica itself, if it is home.
-    Plan = Struct.new(:replica, :move_from, :slot, :key, :size) do
-      def home = slot && [move_from || replica, slot]
-    end
-    MOVE_MARGIN = 2
-    MOVE_TOKENS = 65_536
-
-    def initialize(replicas)
-      @replicas = replicas
-      @loop_lock = Mutex.new
-      @places = []
-      @claims = []
-    end
-
-    # A request that is sent to a conversation's slot (or moves it away)
-    # claims it: until the request has taken the slot, the replica still
-    # reports it idle, and a second request of the conversation would be sent
-    # after the first to a slot it cannot have. #release_home once the
-    # replica reports the slot busy, or the request has ended.
-    def claim_home(plan) = @loop_lock.synchronize { @claims << plan if plan.home }
-    def release_home(plan) = @loop_lock.synchronize { @claims.delete_if { |other| other.equal?(plan) } }
-
-    # Each replica runs one looped request at a time. A request takes a place
-    # before it queues (nil when none is left, so that the caller can refuse
-    # it at once), says when it starts to wait and which replica it got, and
-    # gives the place back. One that never starts, because its response was
-    # dropped, loses the place after CLAIM_TIMEOUT seconds, somewhat later
-    # than its place in line (Scheduler's claim_timeout).
-    Place = Struct.new(:at, :started, :replica)
-    CLAIM_TIMEOUT = 15
-
-    def admit_loop
-      @loop_lock.synchronize do
-        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        @places.reject! { |place| !place.started && now - place.at > CLAIM_TIMEOUT }
-        next if @places.size >= loop_slots
-        @places << (place = Place.new(now, false, nil))
-        place
-      end
-    end
-
-    def start_loop(place) = @loop_lock.synchronize { place.started = true }
-    def begin_loop(place, index) = @loop_lock.synchronize { place.replica = index }
-    # Done with that replica, before its slot is free: a request that waits
-    # for either looks only once.
-    def leave_loop(place) = @loop_lock.synchronize { place.replica = nil }
-    def end_loop(place) = @loop_lock.synchronize { @places.delete_if { |other| other.equal?(place) } }
-
-    def loop_slots = @replicas.count { |replica| !replica.failed? }
-    # Looped requests that wait or run.
-    def looping = @loop_lock.synchronize { @places.size }
-
-    # free: [[replica index, busy slots], ...] as Scheduler passes them.
-    def choose(free, request = nil) = plan(free, request)&.replica
-
-    def plan(free, request = nil)
-      busy = free.select { |index, _| @replicas.fetch(index).ready? }.to_h
-      if request&.looped?
-        taken = @loop_lock.synchronize { @places.filter_map(&:replica) }
-        busy = busy.except(*taken)
-      end
-      return if busy.empty?
-      # A new looped conversation rather goes where none has to make way.
-      least = busy.min_by do |index, n|
-        [n, request&.looped? && holds_loop?(index) ? 1 : 0, @replicas.fetch(index).suspect? ? 1 : 0, index]
-      end.first
-      home, resident = home(request) if request&.reuse
-      # A home without a free slot cannot hold it idle any more.
-      return Plan.new(least) unless home && busy.key?(home)
-      stays = home == least || busy[home] - busy[least] < MOVE_MARGIN + resident.size / MOVE_TOKENS
-      Plan.new(*(stays ? [home, nil] : [least, home]), resident.slot, resident.key, resident.size)
-    end
-
-    private
-
-    def holds_loop?(index) = @replicas.fetch(index).residents.any? { |r| (r.loops || 1) > 1 && r.size.positive? }
-
-    # The replica and slot that hold the request's conversation idle.
-    def home(request)
-      best = keyed = nil
-      claimed = @loop_lock.synchronize { @claims.map(&:home) }
-      @replicas.each_with_index do |replica, index|
-        next unless replica.ready?
-        replica.residents.each do |r|
-          next if r.busy || r.size.zero? || (r.loops || 1) != (request.loops || 1)
-          next if claimed.include?([index, r.slot])
-          if request.key
-            next unless r.key == request.key
-            # Agents sharing a key keep a branch each: the longest match wins.
-            n = 0
-            n += 1 while request.chain && n < r.chain.size && n < request.chain.size && r.chain[n] == request.chain[n]
-            keyed = [n, index, r] if !keyed || n > keyed[0]
-          elsif r.key.nil? && request.chain
-            n = 0
-            n += 1 while n < r.chain.size && n < request.chain.size && r.chain[n] == request.chain[n]
-            matched = n * PromptCache::CHAIN_BLOCK
-            # As PromptCache#select_session: reuse at least half of it.
-            best = [matched, index, r] if matched.positive? && matched*2 >= r.size && (!best || matched > best[0])
-          end
-        end
-      end
-      return keyed.drop(1) if keyed
-      best && best.drop(1)
     end
   end
 end

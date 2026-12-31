@@ -1,5 +1,6 @@
 require 'json'
 require_relative '../../prompt_cache'
+require_relative '../../router'
 require_relative '../../scheduler'
 
 module Citron
@@ -75,6 +76,7 @@ module Citron
         def error(e)
           error = case e
                   when Scheduler::Closed then {type: 'server_error', code: 'shutting_down', message: 'The server is shutting down'}
+                  when Router::NoRoom then {type: 'server_error', code: 'unavailable', message: e.message}
                   when Scheduler::Unavailable then {type: 'server_error', code: 'unavailable', message: 'No GPU is in service'}
                   when PromptCache::Stale then {type: 'server_error', code: 'gpu_reset', message: 'The GPU was reset; retry the request'}
                   # Found only while generating, such as guided_output_failed.

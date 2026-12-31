@@ -61,9 +61,12 @@ module Citron
         out << "citron_queued_requests #{@scheduler.queued}\n"
         out << service_metrics << refusal_metrics
         if @loop_context
-          looping = router.looping
+          queued = router.loops_queued
+          looping = router.looping - queued
           out << "# HELP citron_loop_slots Requests that may run three passes at once, by state.\n# TYPE citron_loop_slots gauge\n"
           out << %(citron_loop_slots{state="busy"} #{looping}\ncitron_loop_slots{state="idle"} #{[router.loop_slots - looping, 0].max}\n)
+          out << "# HELP citron_loop_queued_requests Looped requests that wait for another to end (--loop-queue).\n"
+          out << "# TYPE citron_loop_queued_requests gauge\ncitron_loop_queued_requests #{queued}\n"
         end
         out
       rescue StandardError

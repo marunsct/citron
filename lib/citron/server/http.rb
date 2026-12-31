@@ -27,7 +27,7 @@ module Citron
         server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
           DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
             'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
-        %w[/v1 /props /slots /health /tools /metrics /stats /dashboard].each do |prefix|
+        %w[/v1 /props /slots /health /tools /metrics /stats /dashboard /admin].each do |prefix|
           server.mount_proc(prefix) { |req,res| handle(req,res) }
         end
         server.mount_proc('/') { |req,res| handle(req,res) } unless ui
@@ -63,6 +63,7 @@ module Citron
                    return export_requests(req, res)
                  when '/stats/misses/text' then return miss_texts(req, res)
                  when '/slots' then slots
+                 when %r{\A/admin/} then return admin(req, res)
                  when '/v1/cache/release' then return release_cache(req, res)
                  when '/v1/models' then {object: 'list', data: [model]}
                  when "/v1/models/#{@name}" then model
@@ -93,11 +94,11 @@ module Citron
         decline(res, call, e.status, e.message, e.code)
       rescue Scheduler::Closed
         decline(res, call, 503, 'The server is shutting down', 'shutting_down')
-      rescue Scheduler::Unavailable
+      rescue Scheduler::Unavailable => e
         # A GPU that failed is tried again soon, unless --gpu-retry is 0 or
         # its thread is gone.
         res['Retry-After'] = GPU_RETRY_SOON.to_s if @gpu_retry&.positive? && replicas.any?(&:retryable?)
-        decline(res, call, 503, 'No GPU is in service', 'unavailable')
+        decline(res, call, 503, unavailable_message(e), 'unavailable')
       rescue Scheduler::Full
         res['Retry-After'] = retry_after
         decline(res, call, 503, 'The server is busy; retry later', 'queue_full')
@@ -118,6 +119,8 @@ module Citron
       end
 
       private
+
+      def unavailable_message(e) = e.is_a?(Router::NoRoom) ? e.message : 'No GPU is in service'
 
       # The request body as UTF-8, invalid bytes replaced.
       def request_body(req)

@@ -6,6 +6,7 @@ require_relative '../chat'
 require_relative '../errors'
 require_relative '../guided/request'
 require_relative '../prompt_cache'
+require_relative '../router'
 require_relative '../scheduler'
 require_relative '../timings'
 require_relative 'encoders/chat_completions'
@@ -43,8 +44,11 @@ module Citron
     #   extensions    citron's own request fields
     #   call          its Call, if it came over HTTP
     #   cache         more arguments of PromptCache#generate
+    #   need          the tokens of a slot that would do for prompt and reply
+    #   steered       gives budget and sampling for another limit, where the
+    #                 slot has less room than the largest one
     Job = Struct.new(:id, :call, :conversation, :ids, :sampling, :limit, :stream, :key, :header, :loops, :options, :extensions, :cache,
-                     keyword_init: true)
+                     :need, :steered, keyword_init: true)
 
     # Whether the budget ended the reasoning: past the budget, every token
     # of the thinking block (its </think> counted) was forced.
@@ -102,9 +106,13 @@ module Citron
         thinking = chat && effort != 'off'
         control = Control.new if thinking
         guided = guided_output(data['response_format'], conversation) if chat && @guided_output
-        budget = reasoning_budget(data)
-        budget = room_to_answer(budget, limit) if thinking && @thinking_guard && limit.positive?
-        sampling = steer(sampling, data, conversation, budget, control, guided)
+        plain = sampling
+        steered = lambda do |limit|
+          budget = reasoning_budget(data)
+          budget = room_to_answer(budget, limit) if thinking && @thinking_guard && limit.positive?
+          [budget, steer(plain, data, conversation, budget, control, guided)]
+        end
+        budget, sampling = steered.call(limit)
         # Without --seed or a seed in the request, each request samples with its own.
         seed = data.fetch('seed') { @seed || SecureRandom.random_number(1 << 31) }
         raise RequestError, 'seed must be an integer' unless seed.is_a?(Integer)
@@ -117,7 +125,8 @@ module Citron
                 limit: limit, stream: stream, key: key,
                 # A request that changes these shares no prefix with the previous one.
                 header: ([sampling.header_effort, conversation.tools].hash if chat),
-                loops: loops, extensions: extensions, cache: {parts: parts, pin: (pin_position(ids, parts) if pin)}.compact,
+                loops: loops, extensions: extensions, need: (tokens_needed(data, ids, limit) if loops == 1), steered: steered,
+                cache: {parts: parts, pin: (pin_position(ids, parts) if pin)}.compact,
                 options: {**reply, include_usage: stream_options['include_usage'], reuse: flag.('cache_prompt', true), seed: seed, stops: stops,
                           effort: effort, thinking: thinking, budget: budget, passes: passes, control: control, guided: guided,
                           tokenize_ms: tokenize_ms.round(2)})
@@ -135,7 +144,9 @@ module Citron
           raise LoopRefused.new('every GPU already has a request with several passes; retry later', 'loop_busy', 503) unless place
         end
         begin
-          ticket = job.loops > 1 ? @scheduler.enqueue(passable: true) : @scheduler.enqueue
+          routing = routing_of(job)
+          router.check(routing)
+          ticket = job.loops > 1 || router.picky?(routing) ? @scheduler.enqueue(passable: true) : @scheduler.enqueue
         rescue StandardError
           router.end_loop(place) if place
           raise
@@ -207,20 +218,33 @@ module Citron
         return 'gpu_reset' if error.is_a?(PromptCache::Stale)
         return unless Replica.fault?(error)
         # The same GPU would only fail to load the model again.
-        return if error.is_a?(Replica::PrepareFailed) && !another_than(run.replica)
+        return if error.is_a?(Replica::PrepareFailed) && !another_than(run.replica, routing_of(run.job))
         'gpu_failure'
       end
 
-      def another_than(replica) = replicas.any? { |other| other.ready? && !other.equal?(replica) }
+      def another_than(replica, routing) = router.other?(replica.index, routing)
+
+      # What the router is told of job. chain: with what it finds a
+      # conversation by its text.
+      def routing_of(job, chain = nil)
+        Router::Request.new(PromptCache.loop_key(job.key, job.loops), chain, job.options[:reuse], job.loops, job.ids.size, job.need)
+      end
+
+      # job as a slot of capacity tokens runs it.
+      def fit_to_slot(job, capacity)
+        room = capacity && capacity - job.ids.size
+        return job if room.nil? || job.loops > 1 || job.limit <= room
+        budget, sampling = job.steered.call(room)
+        job.dup.tap { |fitted| fitted.limit, fitted.sampling, fitted.options = room, sampling, job.options.merge(budget: budget) }
+      end
 
       def run_once(run, encoder, report, gone, on_position)
         job, place, entry = run.job, run.place, run.entry
-        reuse = job.options[:reuse]
-        routing = Router::Request.new(PromptCache.loop_key(job.key, job.loops), replicas.size > 1 && reuse ? PromptCache.chain(job.ids) : nil, reuse, job.loops)
+        routing = routing_of(job, (PromptCache.chain(job.ids) if replicas.size > 1 && job.options[:reuse]))
         plan = nil
         # Called while the queue is locked: a plan it returns is always taken.
         choose = lambda do |free|
-          free = free.reject { |index, _| index == run.avoid.index } if run.avoid && another_than(run.avoid)
+          free = free.reject { |index, _| index == run.avoid.index } if run.avoid && another_than(run.avoid, routing)
           plan = router.plan(free, routing) or next
           router.claim_home(plan)
           router.begin_loop(place, plan.replica) if place
@@ -229,6 +253,8 @@ module Citron
         run.ticket.run(cancelled: gone, on_position: on_position, choose: choose) do |group|
           run.replica = replica = replicas.fetch(group)
           entry[:gpu] = replica.label if replicas.size > 1
+          job = fit_to_slot(job, replica.capacity)
+          entry[:limit] = job.limit
           # The conversation sits idle on a busier GPU: park it in the shared
           # store there, so that this one resumes it instead of prefilling.
           replicas.fetch(plan.move_from).release(plan.slot, plan.key, plan.size) if plan.move_from
@@ -340,6 +366,14 @@ module Citron
         end
         raise RequestError, 'expected a positive integer token limit' unless pre_encode || (limit.is_a?(Integer) && limit.positive?)
         [room, limit].min
+      end
+
+      # The tokens that a slot should hold for a request with this limit: all
+      # of them if the client set it, or else those of a usual reply, since
+      # the limit is then only what room there is.
+      def tokens_needed(data, ids, limit)
+        asked = %w[max_completion_tokens max_tokens n_predict].any? { |name| data.key?(name) && data[name] != -1 }
+        ids.length + (asked ? limit : [limit, Router::REPLY_ROOM].min).clamp(1..)
       end
 
       # Fields that ask for something this server cannot do. Each error names

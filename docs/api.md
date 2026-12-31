@@ -27,9 +27,9 @@ An error reply is a JSON object:
 | 500 | `null` | The engine failed. The request was tried twice if a GPU was the cause | Report it; the server's log has the cause under `request_id` |
 | 500 | `guided_output_failed` | The model gave no continuation that the requested format allows ([output.md](output.md#its-limits)). No GPU failed, and the request was not tried twice | Send it again, with another `seed` if it has one, or start the server with `--guided-fallback relax` |
 | 503 | `queue_full` | Every slot is busy and the queue is full | Wait `Retry-After` seconds and send it again |
-| 503 | `loop_busy` | Every GPU already runs a request with several passes | The same |
+| 503 | `loop_busy` | Every GPU already runs a request with several passes, and `--loop-queue` more wait | The same |
 | 503 | `gpu_reset` | The GPU was reset, twice, by other requests' failures | The same |
-| 503 | `unavailable` | No GPU is in service | The same. Without `Retry-After` the server will not try again by itself |
+| 503 | `unavailable` | No GPU is in service, or none whose slots hold the prompt | The same. Without `Retry-After` the server will not try again by itself |
 | 503 | `shutting_down` | The server is stopping | Send it again once the server is back |
 
 A stream that has begun already has status 200. It ends with an event that holds the `error` object and then `[DONE]`; its codes are `gpu_reset`, `unavailable`, `shutting_down`, `guided_output_failed`, or none for a failure of the engine. What was sent before is not repeated, so the client decides whether to send the request again.
@@ -63,9 +63,22 @@ A client may send an `X-Request-Id` of its own, up to 128 printable ASCII charac
 | --- | --- | --- |
 | `ok` | 200 | Every GPU serves |
 | `loading` | 200 | One is still loading; requests wait if none is ready yet |
-| `degraded` | 200 | At least one GPU serves and at least one is out of service |
-| `failed` | 503 | No GPU is in service |
+| `degraded` | 200 | At least one GPU serves and at least one is out of service: `failed`, `draining` or `drained` |
+| `failed` | 503 | No GPU is in service, and one or more failed |
+| `drained` | 503 | Every GPU was [drained](operations.md#take-a-gpu-out-and-bring-it-back) |
 | `stopping` | 503 | The server is shutting down |
+
+## GPUs
+
+`GET /admin/gpus` lists the GPUs with their state and memory, and `POST /admin/gpus/INDEX/drain` and `/resume` take one out of service and back. [operations.md](operations.md#take-a-gpu-out-and-bring-it-back) describes them. Look for `admin_gpus` in `citron.features` of `GET /props`. Their own errors:
+
+| Status | `code` | Meaning |
+| --- | --- | --- |
+| 401 | `unauthorized` | The `--admin-token` is missing or wrong |
+| 403 | `unauthorized` | Without `--admin-token`, only the machine itself may ask |
+| 404 | `not_found` | The server has no such GPU |
+| 409 | `last_gpu` | No other GPU is ready; `?force=1` drains it all the same |
+| 409 | `gpu_stopped` | The GPU's thread has ended; only a restart of the server brings it back |
 
 ## Prompt cache
 

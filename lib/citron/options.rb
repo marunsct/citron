@@ -63,8 +63,11 @@ module Citron
       def status = 1
     end
 
-    # N slots per GPU, each with context tokens if that is given.
-    Slots = Struct.new(:count, :context)
+    # N slots per GPU, each with context tokens if that is given. count may be
+    # :auto.
+    Slots = Struct.new(:count, :context) do
+      def to_s = context ? "#{count}x#{context}" : count.to_s
+    end
     # An option in brackets that was given without its value.
     BARE = Object.new.freeze
 
@@ -135,15 +138,18 @@ module Citron
       text.to_i
     end
 
-    # Slots, or a hash of them by GPU index.
+    # Slots, an array of them for the GPUs in the order of --gpu, or a hash of
+    # them by GPU index.
     def self.parse_slots(text)
+      return Slots.new(:auto) if text == 'auto'
       shape = lambda do |part|
         match = part.match(/\A([0-9]+)(?:x([0-9]+))?\z/)
         slots = Slots.new(match[1].to_i, match[2]&.to_i) if match
         invalid 'expected N or NxTOKENS, such as 4 or 4x170000' unless slots && slots.to_a.compact.all?(&:positive?)
         slots
       end
-      return shape[text] unless text.include?('=')
+      return shape[text] unless text.match?(/[=,]/)
+      return text.split(',', -1).map(&shape) unless text.include?('=')
       pairs = text.split(',', -1).map do |part|
         gpu, spec = part.split('=', 2)
         invalid 'expected GPU=NxTOKENS for each GPU, such as 1=4x170000,2=8x85000' unless spec && gpu.match?(/\A[0-9]+\z/)
@@ -151,6 +157,13 @@ module Citron
       end
       invalid 'GPU indexes must be distinct' unless pairs.map(&:first).uniq.size == pairs.size
       pairs.to_h
+    end
+
+    def self.parse_slot_context(text)
+      return :auto if text == 'auto'
+      tokens = Integer(text, exception: false)
+      invalid 'must be auto or a positive number of tokens' unless tokens&.positive?
+      tokens
     end
 
     group 'Settings' do
@@ -193,18 +206,21 @@ module Citron
       option 'gpu', String, arg: 'INDEX[,INDEX...]|all', list: true, parse: method(:parse_gpus), shown: 'the best RDNA3 card',
              help: 'Vulkan GPUs to use',
              more: 'By default an RX 7900 XTX, else another RDNA3 Radeon. With --listen, a list serves one model replica per GPU behind one endpoint; list the fastest-linked GPU first. all takes every RDNA3 card, the widest PCIe link first. --list-gpus shows the indexes.'
-      option 'slots', String, arg: 'N|NxTOKENS', to: :server, key: :parallel, default: 1, parse: method(:parse_slots),
+      option 'slots', String, arg: 'N|NxTOKENS|auto', to: :server, key: :parallel, default: 1, parse: method(:parse_slots),
              help: 'Requests per GPU at a time, and tokens for each',
-             more: 'Conversations that stay on the GPU at once. N alone splits --context-size between them; NxTOKENS gives each that many tokens.'
+             more: 'Conversations that stay on the GPU at once. N alone splits --context-size between them; NxTOKENS gives each that many tokens. ' \
+                   'GPUs may differ: 1=4x170000,2=8x85000 names them, and 4x170000,8x85000 goes by the order of --gpu. ' \
+                   'auto takes the most slots (up to 8) of --slot-context tokens that fit.'
       option 'parallel', Integer, arg: 'N', check: POSITIVE,
              help: 'The same as --slots N'
       option 'context-size', Integer, arg: 'N', default: 262_144, check: POSITIVE,
              help: 'Tokens per GPU, split between its slots'
-      option 'slot-context', Integer, arg: 'TOKENS', check: POSITIVE,
-             help: 'Tokens per slot, instead of --context-size'
+      option 'slot-context', String, arg: 'TOKENS|auto', parse: method(:parse_slot_context),
+             help: 'Tokens per slot, instead of --context-size',
+             more: 'auto takes the most that fit with the given --slots, in thousands.'
       option 'vram-reserve', Integer, arg: 'MIB', default: 0, check: NONNEGATIVE,
              help: 'GPU memory the plan must leave free',
-             more: 'The plan is checked against the memory that is free on each GPU less this.'
+             more: 'The plan is checked against the memory that is free on each GPU less this. auto (--slots, --slot-context) leaves 512 if this is 0.'
       option 'vram-check', :switch, default: true,
              help: 'Refuse to start if the memory plan does not fit',
              more: 'Checked before the model loads. With --no-vram-check the server starts, and a GPU whose memory runs out fails to load.'
@@ -213,6 +229,9 @@ module Citron
       option 'slot-quantum', Integer, arg: 'N', to: :server, key: :quantum, default: 32, check: POSITIVE,
              help: 'Tokens before a request yields the GPU to another',
              more: 'Decoded tokens before a request yields the GPU to one in another slot.'
+      option 'loop-quantum', Integer, arg: 'N', to: :server, shown: '--slot-quantum', check: POSITIVE,
+             help: 'The same for a request with several passes',
+             more: 'With --loop-on-request. Looped tokens take longer, so fewer of them make a turn of the same length.'
       option 'gpu-fail-after', Integer, arg: 'N', to: :server, default: 3, check: NONNEGATIVE,
              help: 'Failures in a row that take a GPU out of service',
              more: 'The other GPUs then serve alone. 0 never takes one out.'
@@ -225,6 +244,9 @@ module Citron
       option 'queue-depth', Integer, arg: 'N', to: :server, default: 8, check: NONNEGATIVE,
              help: 'Requests that may wait; more get 503',
              more: 'With a preset, twice the number of slots.'
+      option 'loop-queue', Integer, arg: 'N', to: :server, default: 0, check: NONNEGATIVE,
+             help: 'Looped requests that may wait; more get 503',
+             more: 'With --loop-on-request, each GPU runs one looped request at a time. So many more wait in line, where others may pass them.'
       option 'retry-after', String, arg: 'SECONDS|auto', to: :server, parse: method(:parse_retry_after), shown: '1',
              help: 'Retry-After of a request refused while busy',
              more: 'In seconds. auto estimates it from the queue, at most 30.'
@@ -343,6 +365,9 @@ module Citron
              more: 'Without it, citron answers one prompt from stdin. A port alone binds to loopback.'
       option 'model-id', String, arg: 'NAME', to: :server, shown: 'from the GGUF',
              help: 'Model ID that the API reports'
+      option 'admin-token', String, arg: 'TOKEN', to: :server, secret: true, shown: 'this machine only', check: ->(v) { 'needs a token without spaces' unless v.match?(/\A\S+\z/) },
+             help: 'Let whoever sends it use /admin',
+             more: 'From anywhere, as Authorization: Bearer TOKEN; without this option /admin answers only on this machine. /admin takes GPUs out of service and back. Other users of the machine can read a command line, so prefer a config file. See docs/operations.md.'
     end
 
     group 'Logging' do

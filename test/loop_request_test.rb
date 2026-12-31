@@ -273,13 +273,24 @@ class LoopRequestTest < Minitest::Test
       assert_equal ["B\0loop3"], looping(cache)
       assert_equal ["A\0loop3"], cache.instance_variable_get(:@parked).map(&:key)
       assert_equal 1, cache.residents.count { |r| r.size.zero? }
-      # Two plain conversations use both slots again.
       assert_equal 0, warm(cache,a,'P')
-      assert_equal 0, warm(cache,b,'Q')
-      assert_empty looping(cache)
       assert_equal 39, warm(cache,a+[1],'A',loops:3)
       assert_equal expected(b,4,3), warm(cache,b,'B',loops:3,limit:4)
       assert_equal 39, warm(cache,a+[1],'P')
+    end
+  end
+
+  def test_plain_requests_take_the_looped_slot_last
+    new_cache(2) do |cache, _|
+      warm(cache,(1..40).to_a,'A',loops:3)
+      # The other slot, however long ago A ran.
+      %w[P Q].each_with_index { |key, i| warm(cache,((i+1)*100..(i+1)*100+50).to_a,key) }
+      assert_equal ["A\0loop3"], looping(cache)
+      busy = cache.instance_variable_get(:@busy)
+      other = cache.residents.find { |r| r.loops == 1 }.slot
+      busy[other] = true
+      warm(cache,(900..950).to_a,'R')
+      assert_empty looping(cache)
     end
   end
 

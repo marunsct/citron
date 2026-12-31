@@ -37,7 +37,25 @@ class FailingCacheTest < Minitest::Test
     (FIRST..(LAST || FIRST)).each { |seed| run_clients(seed) }
   end
 
-  def run_clients(seed)
+  # GPUs with slots of their own, which somebody also takes out of service and
+  # brings back all the time. Short slots leave no room for some of the
+  # prompts, which must neither get stuck nor end up there.
+  def test_every_request_gets_its_reply_while_gpus_come_and_go
+    (FIRST..(LAST || FIRST)).each { |seed| run_clients(seed+1000, context_size: [60_000, 40_000], parallel: [3, 5]) { |rig, rng| come_and_go(rig, rng) } }
+  end
+
+  def come_and_go(rig, rng)
+    until @finished
+      gpu = rng.rand(1..2)
+      reply = rig.post("/admin/gpus/#{gpu}/#{%w[drain resume].sample(random: rng)}", '')
+      assert_includes [202, 409], reply.code, reply.body
+      @lock.synchronize { @results[reply.json['state'] || 'last'] += 1 }
+      sleep rng.rand*0.03
+    end
+    [1, 2].each { |gpu| assert_equal 202, rig.post("/admin/gpus/#{gpu}/resume", '').code }
+  end
+
+  def run_clients(seed, context_size: 60_000, parallel: 3)
     rng, @lock = Random.new(seed), Mutex.new
     failing = 0
     Target.fail = -> { failing.positive? && @lock.synchronize { rng.rand } < failing }
@@ -49,7 +67,7 @@ class FailingCacheTest < Minitest::Test
     open = ->(*, slots:, **, &ready) { ready.call(Target.new(slots)) }
     @replies, @results = {}, Hash.new(0)
     Citron::Qwen4Verifier.stub(:open, open) do
-      ServerRig.open(engine: engine, gpu_index: [1, 2], context_size: 60_000, parallel: 3, queue_depth: 40, gpu_retry: 0.05) do |rig|
+      ServerRig.open(engine: engine, gpu_index: [1, 2], context_size: context_size, parallel: parallel, queue_depth: 40, gpu_retry: 0.05) do |rig|
         app = rig.app
         app.instance_variable_get(:@store).close
         app.instance_variable_set(:@store, store)
@@ -57,10 +75,20 @@ class FailingCacheTest < Minitest::Test
         Target.words, Target.ending = rig.tokens('alpha beta gamma delta one two three four five six seven'), 151_645
         rig.wait_until { rig.get('/health').json['status'] == 'ok' }
         failing = (ENV['FAIL'] || 0.004).to_f
+        @finished = false
+        other = Thread.new { yield rig, Random.new(seed) } if block_given?
         Array.new(8) { |c| Thread.new { client(rig, c, Random.new(seed*100+c)) } }.each(&:join)
         failing = 0
+        @finished = true
+        other&.join
         rig.wait_until(20) { rig.get('/health').json['status'] == 'ok' && app.live_requests.empty? }
-        assert_operator @results[:ok], :>, 40, "seed #{seed}: #{@results}"
+        assert_operator @results[:ok], :>, (other ? 20 : 40), "seed #{seed}: #{@results}"
+        if other
+          assert_operator @results.values_at('draining', 'drained').sum, :>, 0, "seed #{seed}: #{@results}"
+          # Prompts too long for the second GPU never got there.
+          assert rig.app.request_log.records(type: 'request').all? { |r| r['gpu'] != 'GPU 2' || r['prompt_tokens'] < 8000 }
+        end
+        STDERR.puts "seed #{seed}: #{@results}" if ENV['SHOW']
         nothing_left(rig, store, "seed #{seed}")
       end
     end

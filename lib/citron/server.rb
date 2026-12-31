@@ -10,6 +10,7 @@ require_relative 'server/control'
 require_relative 'server/completion'
 require_relative 'server/run'
 require_relative 'server/cache_api'
+require_relative 'server/admin'
 
 module Citron
   # The HTTP server. Each part of it is a module in lib/citron/server/.
@@ -26,5 +27,6 @@ module Citron
     include Completion
     include Run
     include CacheApi
+    include Admin
   end
 end

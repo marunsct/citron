@@ -30,20 +30,36 @@ module Citron
       def root(node)
         return [{}, {}] if node.nil? || empty?(node)
         presets = {}
+        options_by_gpu = nil
         options = settings(pairs(node, 'the file')) do |key, value|
           case key
           when 'presets'
             pairs(value, 'presets').each { |name, body| presets[name.value] = preset(name, body) } unless empty?(value)
-          when 'gpus'
-            fail_at(value, 'gpus: needs per-GPU slots, which this version does not have; every GPU takes the same settings') unless empty?(value)
+          when 'gpus' then options_by_gpu = gpus(value) unless empty?(value)
           else next false
           end
           true
         end
+        options['gpus'] = options_by_gpu if options_by_gpu
         [options, presets]
       end
 
       private
+
+      # Options that a GPU may have for itself.
+      PER_GPU = %w[slots slot-context context-size].freeze
+
+      def gpus(node)
+        pairs(node, 'gpus').to_h do |gpu, body|
+          fail_at(gpu, "expected a GPU index, not '#{gpu.value}'; --list-gpus shows them") unless gpu.value.match?(/\A[0-9]+\z/)
+          own = settings(pairs(body, "GPU #{gpu.value}")) do |key, value|
+            next if PER_GPU.include?(key)
+            fail_at(value, "a GPU of its own takes #{PER_GPU.join(', ')}, not #{key}")
+          end
+          fail_at(body, "GPU #{gpu.value} takes one shape, such as 4x170000") unless own['slots'].nil? || own['slots'].is_a?(Slots)
+          [gpu.value.to_i, own]
+        end
+      end
 
       def preset(name, body)
         fail_at(name, "a preset's name may not have a +") if name.value.include?('+')
@@ -122,22 +138,32 @@ module Citron
     # The preset's name, if any.
     attr_reader :preset
 
+    # What a GPU (nil: the default one) gets: slots, tokens for each and for
+    # all. count or context is :auto where Setup has yet to work it out.
+    # count_from, context_from: where they come from, nil for the defaults.
+    Shape = Struct.new(:gpu, :count, :context, :size, :count_from, :context_from) do
+      def auto? = [count, context].include?(:auto)
+      def like?(other) = [count, context, size] == [other.count, other.context, other.size]
+      def to_s = "#{count}x#{context}"
+    end
+    attr_reader :shapes
+
     # layers: [[:flag, options], [:file, options], [:preset, options]] with
-    # values as Options.parse reads them.
+    # values as Options.parse reads them, and by GPU index under gpus.
     def initialize(layers, preset: nil, devices: -> { [] })
       @preset = preset
-      @layers = layers.map { |source, given| [source, shape(given)] }
+      @layers = layers.map { |source, given| [source, tidy(given)] }
       @values, @sources = {}, {}
       Options::TABLE.each do |option|
         value, source = pick(option)
         @values[option.name], @sources[option.name] = value, source if source
       end
-      settle_context
       settle_gpus(devices)
-      settle_preset if preset
-      @values.freeze
-      @sources.freeze
+      settle(gpus.each_with_index.map { |gpu, i| shape(gpu, i) })
     end
+
+    # The same settings with these shapes, in which nothing is :auto any more.
+    def with_shapes(shapes) = dup.tap { |config| config.send(:settle, shapes) }
 
     def [](name)
       @values.fetch(name) do
@@ -155,10 +181,14 @@ module Citron
     # there is no GPU to name, which only --print-config allows.
     def gpus = self['gpu'].then { |gpu| gpu.is_a?(Array) ? gpu : [gpu] }
     def multi? = gpus.size > 1
-    def slots = self['slots']
-    # Tokens of all slots of a GPU, and of each.
-    def context_size = self['context-size']
-    def slot_context = context_size / slots
+    # The slots of each GPU, the tokens of all of them together and of each: a
+    # number, or an array with one for each GPU if they differ.
+    def slots = each_gpu(&:count)
+    def context_size = each_gpu(&:size)
+    def slot_context = each_gpu(&:context)
+    # Whether every GPU has the same slots.
+    def even? = shapes.all? { |shape| shape.like?(shapes.first) }
+    def auto? = shapes.any?(&:auto?)
 
     # What stops these settings from working, before anything is loaded.
     def check!
@@ -168,12 +198,16 @@ module Citron
       elsif !self['print-config']
         raise Options::Usage, 'A list of GPUs requires --listen' if multi?
         raise Options::Usage, 'Server options require --listen' unless arguments(:server).empty?
+        raise Options::Usage, '--slot-context auto requires --listen' if auto?
         return self
       end
       raise Options::Usage, 'draft file not found' if self['draft'] && !File.file?(self['draft'])
       raise Options::Error, 'loop-on-request needs an adapter: add --looped FILE' if self['loop-on-request'] && !self['looped']
       raise Options::Error, 'draft-copy needs a drafter: add --draft FILE' if self['draft-copy'] && !self['draft']
-      raise Options::Error, "each slot must hold at least one token: --context-size #{context_size} for #{slots} slots" unless slot_context.positive?
+      shapes.each do |shape|
+        next if shape.auto? || shape.context.positive?
+        raise Options::Error, "each slot must hold at least one token: --context-size #{shape.size} for #{shape.count} slots"
+      end
       self
     end
 
@@ -248,29 +282,70 @@ module Citron
         value = self[option.name]
         # An option in brackets that the config file turned off.
         next if value == false && option.optional?
-        all[option.key] = value
+        all[option.key] = option.name == 'slots' ? slots : value
       end
     end
 
-    # --parallel N, --slots N and --slots NxTOKENS as slots and slot-context.
-    def shape(given)
+    # One layer, with --parallel N as --slots N and its contradictions refused.
+    def tidy(given)
       given = given.dup
       if (parallel = given.delete('parallel'))
         raise Options::Error, 'give --slots or --parallel, not both' if given.key?('slots')
         given['slots'] = Options::Slots.new(parallel)
       end
-      if (slots = given['slots'])
-        raise Options::Error, 'slots for each GPU by itself are not supported yet: give one shape for all, such as --slots 4x170000' if slots.is_a?(Hash)
-        given['slots'] = slots.count
-        if slots.context
-          other = %w[slot-context context-size].find { |name| given.key?(name) }
-          raise Options::Error, "--slots #{slots.count}x#{slots.context} says how many tokens a slot has; leave out --#{other}" if other
-          given['slot-context'] = slots.context
-        end
-      end
-      raise Options::Error, 'give --slot-context (tokens per slot) or --context-size (for all slots), not both' if given.key?('slot-context') && given.key?('context-size')
+      [given, *given['gpus']&.values].each { |own| check_context(own) }
       given
     end
+
+    def check_context(given)
+      slots = given['slots']
+      slots = slots.is_a?(Hash) ? slots.values : [*(slots.is_a?(Options::Slots) ? [slots] : slots)]
+      if (shape = slots.find(&:context)) && (other = %w[slot-context context-size].find { |name| given.key?(name) })
+        raise Options::Error, "--slots #{given['slots'].is_a?(Options::Slots) ? shape : "...#{shape}..."} says how many tokens a slot has; leave out --#{other}"
+      end
+      raise Options::Error, 'give --slot-context (tokens per slot) or --context-size (for all slots), not both' if given.key?('slot-context') && given.key?('context-size')
+    end
+
+    # The slots and the context that gpu, at this place in the list, gets: each
+    # from the first layer that says it. What a file has under gpus goes
+    # before the rest of that file.
+    def shape(gpu, place)
+      layers = @layers.flat_map { |source, given| [[source, given['gpus']&.[](gpu) || {}], [source, given]] }
+      layers = layers.map { |source, given| [source, given, slots_for(gpu, place, given['slots'])] }
+      count_from, _, slots = layers.find { |_, _, slots| slots }
+      complain_about(gpu) unless slots
+      count = slots&.count || Options::BY_NAME['slots'].default
+      context_from, given, slots = layers.find { |_, given, slots| slots&.context || given.key?('slot-context') || given.key?('context-size') }
+      if (each = slots&.context || given&.[]('slot-context'))
+        size = count*each unless [count, each].include?(:auto)
+        return Shape.new(gpu, count, each, size, count_from, context_from)
+      end
+      raise Options::Error, '--slots auto needs --slot-context TOKENS: what each slot has to hold' if count == :auto
+      size = given ? given['context-size'] : Options::BY_NAME['context-size'].default
+      Shape.new(gpu, count, size/count, size, count_from, context_from)
+    end
+
+    # What a layer's slots say of gpu, or nil.
+    def slots_for(gpu, place, slots)
+      return slots if slots.nil? || slots.is_a?(Options::Slots)
+      # No GPU to name: show one of them.
+      return Array(slots.is_a?(Hash) ? slots.values : slots).first if gpu == :all
+      if slots.is_a?(Hash)
+        extra = slots.keys - gpus
+        raise Options::Error, "--slots names GPU #{extra.first}, which --gpu does not" unless extra.empty?
+        return slots[gpu]
+      end
+      raise Options::Error, "--slots #{slots.join(',')} is for #{slots.size} GPUs, and --gpu names #{gpus.size}" if slots.size > gpus.size
+      slots[place] || slots.last
+    end
+
+    # The default of one slot is no answer where the other GPUs were given theirs.
+    def complain_about(gpu)
+      return unless multi? && @layers.any? { |_, given| given['slots'] || given['gpus']&.slice(*gpus)&.values&.any? { |own| own['slots'] } }
+      raise Options::Error, "GPU #{gpu} has no slots: name them for each GPU, or for all"
+    end
+
+    def each_gpu(&part) = even? ? part.call(shapes.first) : shapes.map(&part)
 
     def pick(option)
       bare = nil
@@ -285,16 +360,22 @@ module Citron
       [option.bare, bare] if bare
     end
 
-    # One of --slot-context and --context-size decides: the one that the
-    # higher layer names. The other follows.
-    def settle_context
-      _, given = @layers.find { |_, options| options.key?('slot-context') || options.key?('context-size') }
-      if given&.key?('slot-context')
-        @values['context-size'], @sources['context-size'] = slots*self['slot-context'], @sources['slot-context']
-      else
-        @values['slot-context'] = context_size / slots
-        @sources['slot-context'] = @sources['context-size'] if given
+    # Take shapes for the GPUs, and what follows from them.
+    def settle(shapes)
+      if shapes.any? { |shape| shape.count == :auto && shape.context == :auto }
+        raise Options::Error, '--slots auto and --slot-context auto leave nothing to go by: give a number for one of them'
       end
+      @shapes = shapes.freeze
+      @values, @sources = @values.dup, @sources.dup
+      # As one word, unless every GPU has the same.
+      @values['slots'] = even? ? slots : shapes.map { |shape| "#{shape.gpu}=#{shape}" }.join(',')
+      @values['slot-context'], @values['context-size'] = slot_context, context_size
+      from = {'slots' => :count_from, 'slot-context' => :context_from, 'context-size' => :context_from}
+      from.each { |name, field| @sources[name] = shapes.filter_map(&field).first }
+      @sources.compact!
+      settle_preset if preset
+      @values.freeze
+      @sources.freeze
     end
 
     def settle_gpus(devices)
@@ -311,7 +392,9 @@ module Citron
 
     # A preset raises what should follow the number of slots.
     def settle_preset
-      {'queue-depth' => 2*slots*gpus.size, 'cache-sessions' => [4, 2*slots].max}.each do |name, value|
+      return if auto?
+      total = shapes.sum(&:count)
+      {'queue-depth' => 2*total, 'cache-sessions' => [4, (2.0*total/gpus.size).ceil].max}.each do |name, value|
         @values[name], @sources[name] = value, :preset unless given?(name)
       end
     end

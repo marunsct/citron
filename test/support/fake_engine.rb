@@ -39,6 +39,14 @@ class FakeEngine
   def load = @fail_load && raise(@fail_load)
   def closed? = !!@closed
   def close = @closed = true
+  def unloads = @unloads.to_i
+  # What it held waits in the store, as far as anyone can tell.
+  def unload
+    @unloads = unloads + 1
+    kept = @residents.count { |resident| resident.size.positive? }
+    @residents = []
+    [kept, 0]
+  end
   def sync_step = false
   def persist_residents(_disk, _deadline) = 0
 

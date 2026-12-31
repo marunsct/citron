@@ -7,7 +7,7 @@ Stop the server first, or use a card that it does not. Set these variables:
 | Variable | Value |
 | --- | --- |
 | `GPU` | The card's Vulkan index |
-| `GPUS` | Two cards' indexes, such as `1,2`, for the check that needs both |
+| `GPUS` | Two cards' indexes, such as `1,2`, for the checks that need both |
 | `MODEL` | The first shard of the target GGUF |
 | `DRAFT` | The Q8_0 DFlash2 drafter |
 | `ADAPTER` | The three-pass adapter (`--looped`) |
@@ -82,12 +82,13 @@ bin/citron --list-gpus
 
 ## The memory plan is what a server takes
 
-Minutes: 15
+Minutes: 20
 Pass: it exits 0; for each preset, plan and VRAM in use differ by at most 0.3 GiB.
 
 ```sh
 diagnostics/check-memory-plan --gpu $GPU $MODEL -- --draft $DRAFT
 diagnostics/check-memory-plan --gpu $GPU --presets agents-8+loop $MODEL -- --draft $DRAFT --looped $ADAPTER
+diagnostics/check-memory-plan --gpu $GPUS --presets mixed $MODEL -- --draft $DRAFT
 ```
 
 ## A GPU without room for the model is left out, and comes back
@@ -97,6 +98,16 @@ Pass: it exits 0; the other GPU answers every request meanwhile. It needs both G
 
 ```sh
 diagnostics/check-gpu-recovery --gpus $GPUS $MODEL
+```
+
+## A GPU is drained and comes back under load
+
+Minutes: 10
+Pass: it exits 0; the VRAM in use falls by what was planned, the other GPU goes on with the conversation from the cache, and no request fails. It needs both GPUs of the list to itself.
+
+```sh
+diagnostics/check-gpu-drain --gpus $GPUS $MODEL -- --draft $DRAFT
+diagnostics/check-gpu-drain --gpus $GPUS --slots 4x170000,8x85000 --rounds 1 $MODEL -- --draft $DRAFT --batch-speculate --stable-prefill
 ```
 
 ## Copying drafts, the thinking guard and guided output

@@ -1,5 +1,6 @@
 require_relative 'sim_target'
 require_relative '../../lib/citron/replica'
+require_relative '../../lib/citron/router'
 require_relative '../../lib/citron/slot_scheduler'
 require_relative '../../lib/citron/scheduler'
 require_relative '../../lib/citron/timings'
@@ -159,12 +160,11 @@ class SimServer
 
   # shape: [[slots, tokens per slot], ...], one pair per GPU. The other
   # defaults are those of a server with two GPUs, a drafter, batch speculation
-  # and a stable prefill grid. Between GPUs of different shapes, a request goes
-  # where its prompt and reserve more tokens fit; overtake lets later requests
-  # pass one that waits for such a slot.
+  # and a stable prefill grid. reserve: tokens of reply that a request needs
+  # room for, as far as any slot has them.
   def initialize(shape, costs: SimCosts.new, draft: true, batch_speculate: true, stable: 2048, pins: 8, sync: true, cache_mib: 40_960,
-                 sessions: 16, protect: true, queue_depth: 8, quantum: 32, reserve: 16_384, overtake: false, seed: 0)
-    @shape, @quantum, @queue_depth, @reserve, @overtake = shape, quantum, queue_depth, reserve, overtake
+                 sessions: 16, protect: true, queue_depth: 8, quantum: 32, reserve: Citron::Router::REPLY_ROOM, seed: 0)
+    @shape, @quantum, @queue_depth, @reserve = shape, quantum, queue_depth, reserve
     # No request is refused here: #crowded counts those a server would refuse.
     @scheduler = Citron::Scheduler.new(slots: shape.map(&:first), depth: 1_000_000)
     # Not this machine's free memory: the budget alone.
@@ -174,7 +174,7 @@ class SimServer
       cache = Citron::PromptCache.new(@targets[gpu], nil, capacity, draft: (seed if draft), gpu_index: gpu, sessions: sessions*shape.size, store: @store,
                                       slots: slots, sync: sync, batch_speculate: draft && batch_speculate, pins: pins, stable: stable, protect: protect)
       idle = -> { cache.sync_step } if sync
-      Citron::Replica.new(gpu, cache, SimServer.fibers { Citron::SlotScheduler.new(slots, quantum: quantum, name: "sim#{gpu}", idle: idle) }, gpu_index: gpu)
+      Citron::Replica.new(gpu, cache, SimServer.fibers { Citron::SlotScheduler.new(slots, quantum: quantum, name: "sim#{gpu}", idle: idle) }, gpu_index: gpu, capacity: capacity)
     end
     @router = Citron::Router.new(@replicas)
     @records = []
@@ -217,11 +217,12 @@ class SimServer
     end
     @crowded += 1 if @scheduler.queued >= @queue_depth
     arrived = now
-    ticket = @scheduler.enqueue(passable: @overtake)
-    routing = Citron::Router::Request.new(key, @replicas.size > 1 ? Citron::PromptCache.chain(ids) : nil, true, 1)
+    need = [ids.size+@reserve, @shape.map(&:last).max].min
+    routing = Citron::Router::Request.new(key, @replicas.size > 1 ? Citron::PromptCache.chain(ids) : nil, true, 1, ids.size, need)
+    ticket = @scheduler.enqueue(passable: @router.picky?(routing))
     plan = nil
     choose = lambda do |free|
-      plan = route(free, routing, ids.size) or next
+      plan = @router.plan(free, routing) or next
       @router.claim_home(plan)
       plan.replica
     end
@@ -293,21 +294,6 @@ class SimServer
   def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
   private
-
-  # The router's choice among the GPUs whose slots hold this conversation.
-  # With equal shapes that is all of them. A GPU with more slots counts as
-  # less busy at the same number of requests, and a conversation that outgrew
-  # its GPU moves, so that it does not start from nothing.
-  def route(free, routing, tokens)
-    return @router.plan(free, routing) if @shape.uniq.size == 1
-    least = @shape.map(&:first).min
-    room = [tokens+@reserve, @shape.map(&:last).max].min
-    fits = free.select { |gpu, _| @shape[gpu].last >= room }.map { |gpu, busy| [gpu, busy*least/@shape[gpu].first.to_f] }
-    plan = @router.plan(fits, routing) or return
-    home, resident = @router.send(:home, routing)
-    return plan if !home || @shape[home].last >= room || !free.assoc(home)
-    Citron::Router::Plan.new(plan.replica, home, resident.slot, resident.key, resident.size)
-  end
 
   # Time by the number of requests in their decode phase, as a snapshot of the
   # slots sees them: also while the GPU reads another request's prompt.

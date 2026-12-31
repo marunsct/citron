@@ -97,7 +97,7 @@ class SimRegressionTest < Minitest::Test
   end
 
   def test_the_same_input_gives_the_same_output
-    first, again = Array.new(2) { runs(6, [[2, 170_000], [4, 60_000]], seconds: 60, overtake: true) }
+    first, again = Array.new(2) { runs(6, [[2, 170_000], [4, 60_000]], seconds: 60) }
     assert_equal first, again
   end
 
@@ -107,8 +107,8 @@ class SimRegressionTest < Minitest::Test
     long = tokens(3, 30_000)
     replies = nil
     s = simulate([[2, 60_000], [4, 48_000]], reserve: 8000) do |server, _|
-      # The first GPU is busier at the start.
-      Fiber.schedule { server.request(tokens(4, 1000), 1000, key: 'other') }
+      # The first GPU, the only one with room for this, is busier at the start.
+      Fiber.schedule { server.request(tokens(4, 45_000), 1000, key: 'other') }
       sleep 0.1
       first, = together(server, [[long, 200, 'k']])
       sleep 5
